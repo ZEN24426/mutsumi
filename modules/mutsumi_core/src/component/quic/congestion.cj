@@ -50,6 +50,17 @@ public class Congestion {
         return delay
     }
 
+    // PtoUs：RFC 9002 §6.2.1 的探测超时 = smoothed_rtt + max(4*rttvar, 1ms) + max_ack_delay。
+    // 与 LossDelayUs 的区别：LossDelay 只在「已被更大的包号越过」时判丢，PTO 是「一个 ACK 都没回来」
+    // 时的兜底——尾包丢包或反向 ACK 全丢时只有它能把 inflight 救回来。
+    public func PtoUs(): Int64 {
+        var v = srttUs + rttVarUs * 4 + 25000
+        if (v < 1000 + 25000) {
+            v = 1000 + 25000
+        }
+        return v
+    }
+
     public func ConfigureBrutal(rateBps: Int64): Unit {
         if (rateBps <= 0) {
             return

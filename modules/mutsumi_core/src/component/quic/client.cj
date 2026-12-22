@@ -25,6 +25,9 @@ let PollQuicChunk: Int64 = 32
 // 所有待发帧再拼成一个包，拼出来的"包"实测到 16KB~200KB。
 let QuicMaxPacketBytes: Int64 = 1200
 let QuicMaxFrameBytes: Int64 = 1024
+// PTO（RFC 9002 §6.2）：单次探测最多重发 2 个包，退避指数封顶 8（×256）。
+let MaxPtoProbes: Int64 = 2
+let MaxPtoBackoff: Int64 = 8
 
 public class QuicClientOptions {
     public var serverName: String = ""
@@ -103,6 +106,10 @@ public class QuicClient {
     private var lastRecvMs: Int64 = 0
     private var ackPending2: Bool = false
     private var lastAckSentMs: Int64 = 0
+    // PTO（RFC 9002 §6.2）：计时基准取 sent 里最老未确认 ack-eliciting 包的发送时刻，
+    // 不依赖 largestAcked，所以「一个 ACK 都没回来」也能起算；ptoCount 是连续探测次数（退避指数），
+    // 收到任何 ACK 即归零。
+    private var ptoCount: Int64 = 0
     private let newUni: ArrayList<Int64> = ArrayList<Int64>()
     // 复用接收缓冲：每包新建 64KB 数组会带来巨大分配/清零开销。
     private let recvBuf: Array<Byte> = Array<Byte>(65535, repeat: 0)
@@ -583,9 +590,8 @@ public class QuicClient {
                     if (acked > 0) {
                         congestion.OnAck(acked, rtt)
                     }
-                    if (acked > 0) {
-                        congestion.OnAck(acked, rtt)
-                    }
+                    // 收到任何 ACK 都说明对端还在：PTO 退避归零。
+                    ptoCount = 0
                 }
                 continue
             }
@@ -824,6 +830,10 @@ public class QuicClient {
     }
 
     private func sendPending(level: Int64, padInitial: Bool): Unit {
+        sendPending(level, padInitial, 0)
+    }
+
+    private func sendPending(level: Int64, padInitial: Bool, probeBudget: Int64): Unit {
         if (level == 0 && initialKeys.isNone()) {
             return
         }
@@ -853,6 +863,7 @@ public class QuicClient {
         // 队列消费游标：只在整轮末尾出队一次。旧实现每发一包就把剩余队列整份重建，
         // 8MB 上传按 1024B 切帧 ≈ 8192 帧 × 逐包重建 ⇒ O(n²)，实测上行塌到 0.8 MB/s。
         var head: Int64 = 0
+        var probesLeft = probeBudget
         while (true) {
             let pb = PacketBuf(QuicMaxPacketBytes)
             if (first) {
@@ -872,7 +883,11 @@ public class QuicClient {
                 hasData = true
             }
             if (hasData && !congestion.CanSend(inflight, pb.size() + 64)) {
-                break
+                // PTO 探测包必须能顶破窗口发出去：cwnd 已经占满正是它要救的场景。
+                if (probesLeft <= 0) {
+                    break
+                }
+                probesLeft -= 1
             }
             if (level == 0 && padInitial && first) {
                 // 客户端 Initial 至少 1200 字节（含 IP/UDP 由链路保证，这里按 QUIC 包）
@@ -1209,6 +1224,49 @@ public class QuicClient {
             }
             level += 1
         }
+        probeTimeout(nowUs)
+    }
+
+    // RFC 9002 §6.2 PTO：尾包丢包或反向 ACK 全丢时 largestAcked 不再推进，上面两条判据
+    // （时间阈值要求「已被更大的包号越过」、包号阈值要求 largestAcked>=0）一条都不会命中，
+    // sent 里的包就永久占着 inflight ⇒ cwnd 永久占满 ⇒ sendPending 再也发不出去，
+    // 实测形态就是突发丢包后的 sent=64 ok=0 会话僵死。
+    // 计时基准取 sent 里最老未确认包的发送时刻（不依赖 largestAcked，一个 ACK 都没回来也起算），
+    // 到期把最老的两个未确认包当探测重发（必须能顶破 cwnd），指数退避，超过空闲超时即收口。
+    private func probeTimeout(nowUs: Int64): Unit {
+        if (closed || spaces[2].sent.size == 0) {
+            return
+        }
+        let idleMs = Int64(options.idleTimeoutMs)
+        if (idleMs > 0 && lastRecvMs > 0 && nowUs / 1000 - lastRecvMs > idleMs) {
+            lastError = "idle timeout"
+            closed = true
+            recvWake.signal()
+            return
+        }
+        let oldestAt = spaces[2].OldestUnackedSentAtUs()
+        if (oldestAt < 0) {
+            return
+        }
+        var shift = ptoCount
+        if (shift > MaxPtoBackoff) {
+            shift = MaxPtoBackoff
+        }
+        let ptoUs = congestion.PtoUs() << shift
+        if (nowUs - oldestAt < ptoUs) {
+            return
+        }
+        let oldest = spaces[2].OldestAckEliciting(MaxPtoProbes)
+        if (oldest.size == 0) {
+            return
+        }
+        for (pn in oldest) {
+            if (let Some(sp) <- spaces[2].sent.remove(pn)) {
+                pendingFrames[2].add(sp.payload)
+            }
+        }
+        ptoCount += 1
+        sendPending(2, false, MaxPtoProbes)
     }
 
     private func sendInitialWithToken(token: Array<Byte>): Unit {

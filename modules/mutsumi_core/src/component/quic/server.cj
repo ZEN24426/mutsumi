@@ -414,6 +414,11 @@ public class QuicServerConn {
     private var ackDeferred: Bool = false
     private var lastAckMs: Int64 = 0
     private var lastRecvMs: Int64 = 0
+    // PTO（RFC 9002 §6.2）：计时基准取 sent 里最老未确认 ack-eliciting 包的发送时刻，
+    // 不依赖 largestAcked；ptoCount 是连续探测次数（退避指数），收到 ACK 即归零。
+    private var ptoCount: Int64 = 0
+    // 本轮还允许几个探测分片顶破 cwnd（探测包不受拥塞窗口约束）。
+    private var ptoProbesLeft: Int64 = 0
     private var peerMaxData: Int64 = 1048576
     private var peerMaxBidiLocal: Int64 = 262144
     private var peerMaxUni: Int64 = 262144
@@ -660,6 +665,7 @@ public class QuicServerConn {
                         }
                         sendPending(2, false)
                     }
+                    ptoCount = 0
                 }
                 continue
             }
@@ -1129,8 +1135,12 @@ public class QuicServerConn {
                 if (fsize + pb.size() > 1150 && any) { break }
                 // 拥塞窗口：本包累计字节不得超过剩余 cwnd（预留 ~64B 包头/AEAD）。
                 if (pb.size() + fsize + 64 > cwndLeft) {
-                    cwndBlocked = true
-                    break
+                    // PTO 探测分片必须能顶破窗口发出去：cwnd 占满正是它要救的场景。
+                    if (ptoProbesLeft <= 0) {
+                        cwndBlocked = true
+                        break
+                    }
+                    ptoProbesLeft -= 1
                 }
                 if (!rateAllow(fsize)) {
                     rateBlocked = true
@@ -1180,6 +1190,32 @@ public class QuicServerConn {
         return any
     }
 
+    // 把指定的在途包按 offset 重新排进各流的 sendQueue（丢包恢复与 PTO 探测共用）。
+    // 1-RTT 不能重放原始帧：MAX_STREAM_DATA/MAX_DATA 是单调的，重放旧帧会把额度顶回去。
+    private func requeueByPn(pns: ArrayList<Int64>): Unit {
+        for (pn in pns) {
+            if (let Some(sp) <- spaces[2].sent.get(pn)) {
+                sp.declaredLost = true
+            }
+            let _ = spaces[2].sent.remove(pn)
+            if (let Some(rs) <- sentRefs.remove(pn)) {
+                for (ref in rs) {
+                    if (let Some(st) <- streams.get(ref.id)) {
+                        if (let Some(out) <- st.outstanding.get(ref.offset)) {
+                            var dup = false
+                            for (q in st.sendQueue) {
+                                if (q.retransmit && q.offset == ref.offset) { dup = true; break }
+                            }
+                            if (!dup) {
+                                st.sendQueue.add(SrvChunk(ref.offset, out.data, out.fin))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func Tick(): Unit {
         lock.lock()
         try {
@@ -1204,6 +1240,8 @@ public class QuicServerConn {
                 }
                 level += 1
             }
+            // 探测额度只在本次 Tick 内有效，避免残留额度让别的发送路径白顶 cwnd。
+            ptoProbesLeft = 0
             // 1-RTT：按 offset 做流级重传（原始帧重放会破坏 MAX_* 单调性）。
             let lossDelayUs = congestion.LossDelayUs()
             let lostPns = ArrayList<Int64>()
@@ -1220,28 +1258,33 @@ public class QuicServerConn {
             if (lostPns.size > 0) {
                 congestion.OnLoss()
             }
-            for (pn in lostPns) {
-                if (let Some(sp) <- spaces[2].sent.get(pn)) {
-                    sp.declaredLost = true
+            requeueByPn(lostPns)
+            // RFC 9002 §6.2 PTO：与客户端同因——反向 ACK 全丢或尾包丢包时 largestAcked 不再
+            // 推进，上面两条判据都不命中，sent 永久占着 inflight ⇒ cwnd 永久占满。
+            // 计时基准取 sent 里最老未确认包的发送时刻（不依赖 largestAcked，一个 ACK 都没回来也起算）；
+            // 探测包必须能顶破 cwnd（否则救不回来），但不算丢包信号，不触发 OnLoss。
+            let oldestAt = spaces[2].OldestUnackedSentAtUs()
+            if (oldestAt >= 0) {
+                var shift = ptoCount
+                if (shift > MaxPtoBackoff) {
+                    shift = MaxPtoBackoff
                 }
-                let _ = spaces[2].sent.remove(pn)
-                if (let Some(rs) <- sentRefs.remove(pn)) {
-                    for (ref in rs) {
-                        if (let Some(st) <- streams.get(ref.id)) {
-                            if (let Some(out) <- st.outstanding.get(ref.offset)) {
-                                var dup = false
-                                for (q in st.sendQueue) {
-                                    if (q.retransmit && q.offset == ref.offset) { dup = true; break }
-                                }
-                                if (!dup) {
-                                    st.sendQueue.add(SrvChunk(ref.offset, out.data, out.fin))
-                                }
-                            }
+                if (nowUs - oldestAt >= congestion.PtoUs() << shift) {
+                    let probes = ArrayList<Int64>()
+                    for (pn in spaces[2].OldestAckEliciting(MaxPtoProbes)) {
+                        if (sentRefs.contains(pn)) {
+                            probes.add(pn)
                         }
+                    }
+                    if (probes.size > 0) {
+                        requeueByPn(probes)
+                        ptoCount += 1
+                        ptoProbesLeft = MaxPtoProbes
                     }
                 }
             }
             pumpDataLocked()
+            ptoProbesLeft = 0
         } finally {
             lock.unlock()
         }

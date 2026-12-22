@@ -155,6 +155,41 @@ public class PacketNumberSpace {
         return false
     }
 
+    // OldestAckEliciting：最老的 n 个仍在途、带帧载荷的 ack-eliciting 包号（升序）。
+    // PTO 探测重发用；n 固定很小（RFC 9002 §6.2.4 建议 1~2 个）。
+    public func OldestAckEliciting(n: Int64): ArrayList<Int64> {
+        let picked = ArrayList<Int64>()
+        for ((pn, sp) in sent) {
+            if (!sp.ackEliciting || sp.declaredLost || sp.payload.size == 0) {
+                continue
+            }
+            var i = 0
+            while (i < picked.size && picked[i] < pn) {
+                i += 1
+            }
+            picked.add(pn, at: i)
+            if (Int64(picked.size) > n) {
+                picked.remove(at: picked.size - 1)
+            }
+        }
+        return picked
+    }
+
+    // OldestUnackedSentAtUs：最老的仍未确认、可重发的 ack-eliciting 包的发送时刻；没有则 -1。
+    // PTO 的计时基准（RFC 9002 §6.2.1）——不看 largestAcked，所以「一个 ACK 都没回来」也起算。
+    public func OldestUnackedSentAtUs(): Int64 {
+        var oldest: Int64 = -1
+        for ((_, sp) in sent) {
+            if (!sp.ackEliciting || sp.declaredLost || sp.payload.size == 0) {
+                continue
+            }
+            if (oldest < 0 || sp.sentAtUs < oldest) {
+                oldest = sp.sentAtUs
+            }
+        }
+        return oldest
+    }
+
     // DeclareLost 返回超过包阈值仍未确认的在途包（RFC 9002 §6.1.1）。
     public func DeclareLost(packetThreshold: Int64): ArrayList<SentPacket> {
         let lost = ArrayList<SentPacket>()
