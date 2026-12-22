@@ -1597,6 +1597,11 @@ public class QuicServerConn {
     }
 
     // 认证完成后由 Hysteria2 会话设置发送速率（字节/秒，0=不限）。
+    // 速率同时决定拥塞窗口口径，与客户端 client.cj:181 的 ConfigureBrutal 对称：
+    // 只装令牌桶不抬 cwnd 时，服务端下行始终走默认自适应窗口，客户端声明的 rx（up/down 配置）
+    // 就落不到窗口上——实测单流下行被钉在 ~21 MB/s 而 CPU 仅 ~25%。
+    // bps<=0 且从未启用 Brutal 时不碰窗口：DisableBrutal 会把 ssthresh 压到当前 cwnd，
+    // 反过来让慢启动提前退出。
     public func SetSendRateBps(bps: Int64): Unit {
         lock.lock()
         try {
@@ -1604,6 +1609,11 @@ public class QuicServerConn {
                 sendRateBps = bps
                 rateTokens = 0.0
                 rateLastMs = 0
+            }
+            if (bps > 0) {
+                congestion.ConfigureBrutal(bps)
+            } else if (congestion.brutal) {
+                congestion.DisableBrutal()
             }
         } finally {
             lock.unlock()
