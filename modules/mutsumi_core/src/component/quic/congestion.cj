@@ -8,7 +8,12 @@ package mutsumi_core.component.quic
 public class Congestion {
     // 初始窗口对齐参考实现：mihomo SetCongestionController 未配置时取 cwnd=32 包。
     public var cwnd: Int64 = 32 * 1200
-    public var ssthresh: Int64 = 64 * 1024
+    // ssthresh 按 RFC 9002 §7.1 的口径取「慢启动直到首次丢包」，落到数 MB 级天花板而不是 64KB：
+    // 旧值让低 RTT 路径 1~2 个 RTT 就退出慢启动，此后每 RTT 只 +1200B，单流下行被窗口钉死
+    // （实测 ~21 MB/s、CPU 仅 ~26%、重传 0，即阻塞来自窗口而非算力）。
+    // 不取无穷是给 sent 表留顶：判丢与 PTO 每 2ms 线性扫 sent，窗口无上限时在途内存与 Tick
+    // 成本都随吞吐线性膨胀。首次丢包仍按 ×0.7 收敛，小堆/有丢包场景不会一路灌到 2MiB。
+    public var ssthresh: Int64 = 2 * 1024 * 1024
     public var lossEvents: Int64 = 0
     public var maxCwnd: Int64 = 16 * 1024 * 1024
     public var brutal: Bool = false
