@@ -578,26 +578,11 @@ public class QuicClient {
         for (f in frames) {
             if (f.kind == FramePadding || f.kind == FrameAck || f.kind == FrameAckEcn) {
                 if (f.kind == FrameAck || f.kind == FrameAckEcn) {
-                    var acked: Int64 = 0
-                    var largestPn: Int64 = -1
-                    var rtt: Int64 = 0
                     let now = NowUs()
-                    for (r in f.ackRanges) {
-                        var pn = r.start
-                        while (pn <= r.end) {
-                            if (let Some(sp) <- spaces[level].sent.get(pn)) {
-                                acked += sp.size
-                                if (pn > largestPn) {
-                                    largestPn = pn
-                                    if (now >= sp.sentAtUs) {
-                                        rtt = now - sp.sentAtUs
-                                    }
-                                }
-                            }
-                            pn += 1
-                        }
+                    let (acked, rtt, _) = spaces[level].AckInFlight(f.ackRanges, now)
+                    if (acked > 0) {
+                        congestion.OnAck(acked, rtt)
                     }
-                    spaces[level].OnAckReceived(f.ackRanges)
                     if (acked > 0) {
                         congestion.OnAck(acked, rtt)
                     }

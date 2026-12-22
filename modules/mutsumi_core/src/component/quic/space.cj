@@ -106,26 +106,53 @@ public class PacketNumberSpace {
         return false
     }
 
-    public func OnAckReceived(ranges: ArrayList<AckRange>): Unit {
-        var i = 0
-        while (i < ranges.size) {
-            let r = ranges[i]
+    // AckInFlight：拿 sent 的键去和 ACK 区间求交，而不是按区间逐包号扫。
+    // 旧实现对每个区间 for pn in start..end 做 sent.get/remove，区间跨度随连接累计包号线性
+    // 增长（loopback 无丢包时整个连接合并成一段，实测单帧跨度 1.6 万~3 万个包号），
+    // 于是 ACK 处理随已发包数平方增长——8 流比单流慢、越传越慢的根因。
+    // 返回 (已确认字节, 该包的 RTT 样本 µs, 命中的包号列表)；命中的包同时从 sent 摘除。
+    public func AckInFlight(ranges: ArrayList<AckRange>, nowUs: Int64): (Int64, Int64, ArrayList<Int64>) {
+        var acked: Int64 = 0
+        var largestPn: Int64 = -1
+        var rtt: Int64 = 0
+        let hit = ArrayList<Int64>()
+        for ((pn, sp) in sent) {
+            if (!inRanges(ranges, pn)) {
+                continue
+            }
+            hit.add(pn)
+            acked += sp.size
+            if (pn > largestPn) {
+                largestPn = pn
+                if (nowUs >= sp.sentAtUs) {
+                    rtt = nowUs - sp.sentAtUs
+                }
+            }
+        }
+        for (pn in hit) {
+            if (let Some(sp) <- sent.remove(pn)) {
+                if (sp.ackEliciting) {
+                    ackElicitingPending = sent.size > 0
+                }
+            }
+        }
+        for (r in ranges) {
             if (r.end > largestAcked) {
                 largestAcked = r.end
             }
-            var pn = r.start
-            while (pn <= r.end) {
-                let removed = sent.remove(pn)
-                if (removed.isSome()) {
-                    let sp = removed.getOrThrow()
-                    if (sp.ackEliciting) {
-                        ackElicitingPending = sent.size > 0
-                    }
-                }
-                pn += 1
-            }
-            i += 1
         }
+        return (acked, rtt, hit)
+    }
+
+    // 区间是有序的，但这里不做「降序早退」：对端 ACK 的区间顺序不归本端保证，
+    // 顺序假设一旦错就会静默漏确认（丢包恢复直接失效），宁可多比几次。
+    private func inRanges(ranges: ArrayList<AckRange>, pn: Int64): Bool {
+        for (r in ranges) {
+            if (pn >= r.start && pn <= r.end) {
+                return true
+            }
+        }
+        return false
     }
 
     // DeclareLost 返回超过包阈值仍未确认的在途包（RFC 9002 §6.1.1）。

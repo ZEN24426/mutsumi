@@ -638,42 +638,24 @@ public class QuicServerConn {
         for (f in frames) {
             if (f.kind == FramePadding || f.kind == FrameAck || f.kind == FrameAckEcn) {
                 if (f.kind == FrameAck || f.kind == FrameAckEcn) {
-                    // 拥塞控制：OnAckReceived 会清空 sent，需先统计已确认字节与 RTT。
-                    var acked: Int64 = 0
-                    var largestPn: Int64 = -1
-                    var rtt: Int64 = 0
+                    // AckInFlight 按 sent 的键求交：旧实现这里是三遍「按区间逐包号扫」
+                    // （已确认字节统计 / OnAckReceived / sentRefs 清理），区间跨度随连接
+                    // 累计包号线性增长，实测单帧跨度到 3 万，8 流下载时服务端处理批被它吃掉一半。
                     let nowAck = NowUs()
-                    for (r in f.ackRanges) {
-                        var pa = r.start
-                        while (pa <= r.end) {
-                            if (let Some(sp) <- spaces[level].sent.get(pa)) {
-                                acked += sp.size
-                                if (pa > largestPn) {
-                                    largestPn = pa
-                                    if (nowAck >= sp.sentAtUs) {
-                                        rtt = nowAck - sp.sentAtUs
-                                    }
-                                }
-                            }
-                            pa += 1
-                        }
-                    }
-                    spaces[level].OnAckReceived(f.ackRanges)
+                    let (acked, rtt, hit) = spaces[level].AckInFlight(f.ackRanges, nowAck)
                     if (acked > 0) {
                         congestion.OnAck(acked, rtt)
                     }
                     if (level == 2) {
-                        for (r in f.ackRanges) {
-                            var pn = r.start
-                            while (pn <= r.end) {
-                                if (let Some(rs) <- sentRefs.remove(pn)) {
-                                    for (ref in rs) {
-                                        if (let Some(st) <- streams.get(ref.id)) {
-                                            st.outstanding.remove(ref.offset)
-                                        }
+                        // sentRefs 的键恒是 sent 的子集（同一处 add、丢包路径两处一起 remove），
+                        // 所以按命中列表清就够，不必再扫一遍区间。
+                        for (pn in hit) {
+                            if (let Some(rs) <- sentRefs.remove(pn)) {
+                                for (ref in rs) {
+                                    if (let Some(st) <- streams.get(ref.id)) {
+                                        st.outstanding.remove(ref.offset)
                                     }
                                 }
-                                pn += 1
                             }
                         }
                         sendPending(2, false)
