@@ -10,7 +10,7 @@
 
 - **微内核模块化分层**：从单体 `src/` 拆分为 9 个无环静态库模块（**493 个 `.cj` 文件 / 129,428 行**），数据面与控制面解耦，可被外部 CLI 或宿主程序按 `path` 依赖集成。
 - **无锁读侧快照（RuntimeSnapshot）**：`mutsumi_core.tunnel` 的 `ResolveMetadata` 与注册表访问器走不可变快照读取，写侧（`UpdateRules` / `UpdateProxies` / `UpdateListeners` / `UpdateSniffer` / `SetMode` / `SetSniffing`）仍持锁原子换表，容器 getter 返回拷贝，避免就地修改污染全局态。
-- **纯仓颉传输与安全栈**：内置 TLS 1.2/1.3、ECH、uTLS 指纹表、REALITY 双向、QUIC/H3、HTTP/2、WebSocket、smux/sing-mux 等组件。
+- **完整传输与安全栈（仓颉协议层 + QuicTLS 底层）**：内置 TLS 1.2/1.3、ECH、uTLS 指纹表、REALITY 双向、QUIC/H3、HTTP/2、WebSocket、smux/sing-mux 等组件。
 - **完整控制面（`mortis_ctl`）**：提供与 Clash/mihomo 兼容的 REST API 与 WebSocket 推流（含断连取消探针与 RFC6455 Ping/Pong/Close 控制帧处理）、配置热重载、信号泵（`SIGHUP` / `SIGINT` / `SIGTERM`）及 Linux `iptables` TProxy 配置面。
 
 ---
@@ -72,7 +72,7 @@ flowchart TD
 | `mutsumi_proto` | 63 | 805.5 KB | 协议传输实现（`shadowsocks`/`ssr`/`vmess`/`vless`/`trojan`/`hysteria2`/`tuic`/`anytls`/`snell`/`trusttunnel`/`ssh`/`gost`/`shadowtls`/`simpleobfs`/`v2rayplugin`/`smux`/`uot`/`socks4`/`socks5`/`gun`） | `base`, `contract`, `core`, `log` |
 | `mutsumi_outbound` | 38 | 363.3 KB | 出站适配器、代理组（`selector`/`urltest`/`fallback`/`loadbalance`）与 Proxy Provider | `base`, `contract`, `core`, `log`, `proto`, `schema` |
 | `mutsumi_inbound` | 76 | 421.7 KB | 入站适配器、监听配置与各类 Inbound Listener | `base`, `contract`, `core`, `log`, `proto`, `schema` |
-| `mortis_ctl` | 29 | 369.7 KB | 控制面：配置解析（`config`）、运行装配与 `iptables`（`hub.executor`）、CLI 入口与信号泵（`hub.entry`）、REST/WS 控制接口（`hub.route`） | 以上全部 7 个模块 |
+| `mortis_ctl` | 29 | 369.7 KB | 控制面：配置解析（`config`）、运行装配与 `iptables`（`hub.executor`）、CLI 入口与信号泵（`hub.entry`）、REST/WS 控制接口（`hub.route`） | 除 `mutsumi_proto` 外的全部 7 个模块 |
 
 > **命名与布局说明**：受 `cjpm 1.0.6` 约束，workspace 成员需在根 [`cjpm.toml`](cjpm.toml) 中显式列出（不支持 glob），模块名不能含 `.` 或 `-`（故采用下划线 `mutsumi_base` / `mortis_ctl`），且每个包含子包的目录必须有占位 `.cj` 文件。
 
@@ -96,6 +96,8 @@ flowchart TD
 ### 环境要求
 
 - **Cangjie SDK 1.0.6**（所有模块 `cjpm.toml` 均固定 `cjc-version = "1.0.6"`）
+- **验证目标：Linux x86_64**。当前全部编译基线、协议回归与下方的性能基准均在该目标上取得；其他平台（含 OHOS）未做等价验证，OHOS 的 TLS 绑定层仍需改为运行时装载（见 `component/tls/openssl.cj` 头部说明）。
+- **推荐运行时设置 `cjHeapSize=2gb`**。高并发大流量场景的堆占用会到 GB 级——8 流 × 128 MiB 的 Shadowsocks 上行实测单实例峰值 RSS 约 1.3 GiB；下节所有基准数据均在显式设置 `cjHeapSize=2gb` 下取得。
 
 ### 构建内核静态库
 
@@ -120,6 +122,11 @@ main(argv: Array<String>): Int64 {
 }
 ```
 
+链接阶段宿主工程还需自备两项外部依赖（本仓库以纯静态库 workspace 发布，不内置）：
+
+- **QuicTLS 桥**：`mutsumi_core/component/quic/tls_bridge.cj` 声明的是 `@C` 外部函数，C 侧实现（`third_party/quictls/quic_tls_bridge.c`）需由宿主工程一并编译进可执行文件；
+- **OpenSSL 运行时库路径**：TLS / ECH / REALITY 后端在 Linux 上直链系统 `libssl` / `libcrypto`（实测口径 `-l:libssl.so.4 -l:libcrypto.so.4`），需在宿主 `cjpm.toml` 的 `[target.x86_64-unknown-linux-gnu]` 段配置 `link-option` 与库搜索路径，并保证运行期动态链接器能找到这些库（rpath 或 `LD_LIBRARY_PATH`）。
+
 ### CLI 参数与环境变量（`mortis_ctl.hub.entry`）
 
 支持与 mihomo 一致的常用参数与 `CLASH_*` 环境变量覆盖：
@@ -139,6 +146,24 @@ main(argv: Array<String>): Int64 {
 - `-m`：启用 geodata 模式
 - `-v`：输出版本信息
 - `-t`：仅校验配置文件
+
+---
+
+## 性能基准（Linux Loopback）
+
+单位 **MB/s**，Wave 1–2D 收口成绩单：
+
+| 协议 | 单流下行 | 单流上行 | 8 流下行 | 8 流上行 | 单流 / 8 流载荷档位 |
+|---|---:|---:|---:|---:|---|
+| `direct` | 2933 | 2886 | 7254 | 6956 | 512 MiB / 128 MiB |
+| `trojan` | 1398 | 1430 | 3902 | 3880 | 512 MiB / 128 MiB |
+| `shadowsocks` | 728 | 724 | 1591 | 1502 | 512 MiB / 128 MiB |
+| `reality` | 148 | 145 | 405 | 394 | 64 MiB / 16 MiB |
+| `hysteria2` | 137 | 72 | 135 | 72 | 64 MiB 下 · 8 MiB 上 / 16 MiB 下 · 2 MiB 上 |
+
+- **测试口径**：loopback 三级拓扑（客户端 → 出站实例 → 入站实例 → 靶机），收发双端各绑 4 核（入站 `4-7`、出站 `8-11`，压测客户端 `2-3,14-15`、靶机 `0-1,12-13`），`cjHeapSize=2gb`，每档 3 轮取**中位**。
+- **完整性**：TCP 8 流 × 16 MiB 双端逐流 SHA256 一致、`bad=0`；UDP `udp_integrity2`（按序号匹配、对乱序不敏感）`2000/2000`、`corrupt=0 / missing=0`，且在 256 在飞窗口的突发丢包之后**复用同一实例**仍然全通（无僵死）。
+- **Hysteria2 / QUIC 侧的关键修复**：ACK 处理改为与 `sent` 键求交（此前成本随已发包数平方增长）、补齐 RFC 9002 §6.2 PTO（尾包丢包或反向 ACK 全丢不再把在途永久占死）、服务端 `up/down` 配置同时落到 Brutal 拥塞窗口、自适应默认 `ssthresh` 抬到慢启动直到首次丢包、UDP 分片上限按对端通告的 `max_datagram_frame_size` 现算（1280 B 包络）。
 
 ---
 
@@ -164,6 +189,10 @@ main(argv: Array<String>): Int64 {
 - **模块拆分留白**：`resolve` / `geo` / `profile` 暂合入 `mutsumi_core`，后续若需独立拆包，需反向 4 条包级依赖边。
 
 ---
+
+## 相关项目
+
+- [`CLASHIC`](https://github.com/ZEN24426/CLASHIC)：`Clash In Cangjie`，独立客户端。
 
 ## 相关文档
 
