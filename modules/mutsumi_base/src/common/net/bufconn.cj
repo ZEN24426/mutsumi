@@ -12,7 +12,7 @@ private func min64(a: Int64, b: Int64): Int64 {
 // BufferedReader 对齐 Go bufio.Reader 语义：
 // - 粘性错误：fill 记录底层错误，缓冲读空后经 Read/Peek/Discard/ReadByte 报出并清除
 // - (0, None) 无进展的底层读防御性地视为 EOF
-// - Read 不走 Go 的大块直读路径（len(p) >= buf.size 时仍经内部缓冲），多一次拷贝但语义一致
+// - 大块直读：缓冲已空且请求长度 >= buf.size 时直读底层，省掉一次填充与一次拷贝
 public class BufferedReader <: Reader {
     private let rd: Reader
     private var buf: Array<Byte>
@@ -78,6 +78,20 @@ public class BufferedReader <: Reader {
         }
         // 缓冲已空：先报历史错误
         if (err.isSome()) {
+            return (0, readErr())
+        }
+        // 大块直读（对齐 bufio.Reader.Read）：缓冲空且请求不小于内部缓冲时直读底层，
+        // 省掉 fill 的填充拷贝。错误仍按粘性语义延后到无进展时再报。
+        if (length >= buf.size) {
+            let (n, e) = rd.Read(p, offset, length)
+            if (e.isSome()) {
+                err = e
+            } else if (n <= 0) {
+                err = Some(EOFException())
+            }
+            if (n > 0) {
+                return (n, None)
+            }
             return (0, readErr())
         }
         fill()
