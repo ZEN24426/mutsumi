@@ -384,13 +384,10 @@ public func readH3Frame(data: Array<Byte>, pos: Int64): Option<(UInt64, Int64, I
 }
 
 public func EncodeH3Frame(typ: UInt64, payload: Array<Byte>): Array<Byte> {
-    let out = ArrayList<Byte>()
-    AppendVarint(typ, out)
-    AppendVarint(UInt64(payload.size), out)
-    for (b in payload) {
-        out.add(b)
-    }
-    return out.toArray()
+    let hdr = ArrayList<Byte>()
+    AppendVarint(typ, hdr)
+    AppendVarint(UInt64(payload.size), hdr)
+    return joinFrame(hdr, payload)
 }
 
 public func H3SettingsFrame(qpackMaxTable: UInt64): Array<Byte> {

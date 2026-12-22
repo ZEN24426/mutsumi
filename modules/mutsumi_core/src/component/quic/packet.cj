@@ -86,14 +86,14 @@ public func SealLongPacket(firstBase: Byte, version: UInt32, dcid: Array<Byte>, 
     let aad = header.toArray()
     let nonce = NonceFor(keys.iv, packetNumber)
     let ciphertext = GCM(AES(keys.key)).Seal(nonce, frames, aad)
-    let packet = ArrayList<Byte>()
-    for (b in aad) {
-        packet.add(b)
+    // 头 + 密文一次精确分配后整段切片赋值，不再逐字节搬进 ArrayList。
+    let hlen = Int64(aad.size)
+    let clen = Int64(ciphertext.size)
+    let out = Array<Byte>(hlen + clen, repeat: 0)
+    out[0..hlen] = aad
+    if (clen > 0) {
+        out[hlen..(hlen + clen)] = ciphertext
     }
-    for (b in ciphertext) {
-        packet.add(b)
-    }
-    let out = packet.toArray()
     // 样本从 PN 起点 +4 开始，固定 16 字节；PN 长 4 时正好是密文开头。
     let sample = out[pnOff + 4..pnOff + 20]
     let mask = HeaderProtectionMask(keys.hp, sample)
@@ -206,30 +206,28 @@ public class ShortPacket {
 public func SealShortPacket(dcid: Array<Byte>, packetNumber: Int64, frames: Array<Byte>,
     keys: PacketKeys, keyPhase: Bool): Array<Byte> {
     let pnLen: Int64 = 4
-    let header = ArrayList<Byte>()
     var first: Byte = 0x40
     if (keyPhase) {
         first |= 0x04
     }
     first |= UInt8(pnLen - 1)
-    header.add(first)
-    for (b in dcid) {
-        header.add(b)
+    // 短头长度固定可算：1 + dcid + pnLen。头直接写进预分配数组，省掉 ArrayList 往返。
+    let dlen = Int64(dcid.size)
+    let hlen = 1 + dlen + pnLen
+    let pnOff = 1 + dlen
+    let aad = Array<Byte>(hlen, repeat: 0)
+    aad[0] = first
+    if (dlen > 0) {
+        aad[1..(1 + dlen)] = dcid
     }
-    let pnOff = header.size
-    for (b in pnBytes(packetNumber, pnLen)) {
-        header.add(b)
-    }
-    let aad = header.toArray()
+    aad[pnOff..(pnOff + pnLen)] = pnBytes(packetNumber, pnLen)
     let ciphertext = GCM(AES(keys.key)).Seal(NonceFor(keys.iv, packetNumber), frames, aad)
-    let out = ArrayList<Byte>()
-    for (b in aad) {
-        out.add(b)
+    let clen = Int64(ciphertext.size)
+    let packet = Array<Byte>(hlen + clen, repeat: 0)
+    packet[0..hlen] = aad
+    if (clen > 0) {
+        packet[hlen..(hlen + clen)] = ciphertext
     }
-    for (b in ciphertext) {
-        out.add(b)
-    }
-    let packet = out.toArray()
     let sample = packet[pnOff + 4..pnOff + 20]
     let mask = HeaderProtectionMask(keys.hp, sample)
     packet[0] = packet[0] ^ (mask[0] & 0x1f)
@@ -278,4 +276,111 @@ public func OpenShortPacket(packet: Array<Byte>, dcidLen: Int64, keys: PacketKey
     }
     result.frames = plain
     return (result, None)
+}
+
+// 包缓冲：一次预分配 + len 游标，追加走整段切片赋值。
+// 取代 ArrayList<Byte> 逐字节 add——发送侧每包要搬 ~1200B，单元素循环是全链路最热的一段。
+// SDK 1.0.6 的 ArrayList 没有 addAll，dst[a..b] = src 是唯一可用的批量原语
+// （与 quic/bytequeue.cj 同口径）。
+public class PacketBuf {
+    public var buf: Array<Byte>
+    public var len: Int64 = 0
+
+    public init(cap: Int64) {
+        this.buf = Array<Byte>(cap, repeat: 0)
+    }
+
+    public func size(): Int64 {
+        return len
+    }
+
+    public func ensure(need: Int64): Unit {
+        if (Int64(buf.size) - len >= need) {
+            return
+        }
+        var ncap = Int64(buf.size) * 2
+        while (ncap < len + need) {
+            ncap *= 2
+        }
+        let nb = Array<Byte>(ncap, repeat: 0)
+        nb[0..len] = buf[0..len]
+        buf = nb
+    }
+
+    public func put(b: Byte): Unit {
+        ensure(1)
+        buf[len] = b
+        len += 1
+    }
+
+    public func putAll(a: Array<Byte>): Unit {
+        let n = Int64(a.size)
+        if (n == 0) {
+            return
+        }
+        ensure(n)
+        buf[len..(len + n)] = a
+        len += n
+    }
+
+    public func putVarint(v: UInt64): Unit {
+        ensure(8)
+        if (v <= 0x3f) {
+            buf[len] = UInt8(v)
+            len += 1
+        } else if (v <= 0x3fff) {
+            buf[len] = UInt8(0x40 | UInt8(v >> 8))
+            len += 1
+            buf[len] = UInt8(v & 0xff)
+            len += 1
+        } else if (v <= 0x3fffffff) {
+            buf[len] = UInt8(0x80 | UInt8(v >> 24))
+            len += 1
+            buf[len] = UInt8((v >> 16) & 0xff)
+            len += 1
+            buf[len] = UInt8((v >> 8) & 0xff)
+            len += 1
+            buf[len] = UInt8(v & 0xff)
+            len += 1
+        } else {
+            buf[len] = UInt8(0xc0 | UInt8(v >> 56))
+            len += 1
+            var shift: UInt64 = 48
+            while (shift > 0) {
+                buf[len] = UInt8((v >> shift) & 0xff)
+                len += 1
+                shift -= 8
+            }
+            buf[len] = UInt8(v & 0xff)
+            len += 1
+        }
+    }
+
+    // 已写入前缀的别名视图。每个包各建一个 PacketBuf，因此包发出后无人再改这份缓冲，
+    // 交给 SentPacket 作重传载荷是安全的（重传侧只读不写）。
+    public func view(): Array<Byte> {
+        return buf[0..len]
+    }
+}
+
+// 出队前 n 个元素。逐个 remove(at: 0) 的开销随队列长度线性增长，
+// 整批一次重建只付一次拷贝；sendPending 每轮只调一次。
+public func dropQueued(queue: ArrayList<Array<Byte>>, n: Int64): Unit {
+    if (n <= 0) {
+        return
+    }
+    if (n >= Int64(queue.size)) {
+        queue.clear()
+        return
+    }
+    let rest = ArrayList<Array<Byte>>()
+    var j = n
+    while (j < Int64(queue.size)) {
+        rest.add(queue[j])
+        j += 1
+    }
+    queue.clear()
+    for (f in rest) {
+        queue.add(f)
+    }
 }

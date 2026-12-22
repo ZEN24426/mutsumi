@@ -100,7 +100,6 @@ public func EncodeAckFrame(ranges: ArrayList<AckRange>, ackDelay: UInt64, ecn: B
 
 public func EncodeStreamFrame(streamId: Int64, offset: Int64, data: Array<Byte>, fin: Bool,
     withLength: Bool): Array<Byte> {
-    let out = ArrayList<Byte>()
     var kind = FrameStream
     if (fin) {
         kind |= 0x01
@@ -111,41 +110,46 @@ public func EncodeStreamFrame(streamId: Int64, offset: Int64, data: Array<Byte>,
     if (offset > 0) {
         kind |= 0x04
     }
-    out.add(UInt8(kind))
-    AppendVarint(UInt64(streamId), out)
+    let hdr = ArrayList<Byte>()
+    hdr.add(UInt8(kind))
+    AppendVarint(UInt64(streamId), hdr)
     if (offset > 0) {
-        AppendVarint(UInt64(offset), out)
+        AppendVarint(UInt64(offset), hdr)
     }
     if (withLength) {
-        AppendVarint(UInt64(data.size), out)
+        AppendVarint(UInt64(data.size), hdr)
     }
-    for (b in data) {
-        out.add(b)
+    return joinFrame(hdr, data)
+}
+
+// 帧头（≤21B 小列表）+ 载荷：一次精确分配，载荷整段切片赋值。
+// 旧实现对载荷逐字节 out.add，1100B 分片每帧要过一遍单元素循环 + ArrayList 扩容。
+func joinFrame(hdr: ArrayList<Byte>, data: Array<Byte>): Array<Byte> {
+    let hlen = Int64(hdr.size)
+    let dlen = Int64(data.size)
+    let out = Array<Byte>(hlen + dlen, repeat: 0)
+    out[0..hlen] = hdr.toArray()
+    if (dlen > 0) {
+        out[hlen..(hlen + dlen)] = data
     }
-    return out.toArray()
+    return out
 }
 
 public func EncodeCryptoFrame(offset: Int64, data: Array<Byte>): Array<Byte> {
-    let out = ArrayList<Byte>()
-    out.add(UInt8(FrameCrypto))
-    AppendVarint(UInt64(offset), out)
-    AppendVarint(UInt64(data.size), out)
-    for (b in data) {
-        out.add(b)
-    }
-    return out.toArray()
+    let hdr = ArrayList<Byte>()
+    hdr.add(UInt8(FrameCrypto))
+    AppendVarint(UInt64(offset), hdr)
+    AppendVarint(UInt64(data.size), hdr)
+    return joinFrame(hdr, data)
 }
 
 public func EncodeDatagramFrame(data: Array<Byte>, withLength: Bool): Array<Byte> {
-    let out = ArrayList<Byte>()
-    out.add(UInt8(if (withLength) { FrameDatagramLen } else { FrameDatagram }))
+    let hdr = ArrayList<Byte>()
+    hdr.add(UInt8(if (withLength) { FrameDatagramLen } else { FrameDatagram }))
     if (withLength) {
-        AppendVarint(UInt64(data.size), out)
+        AppendVarint(UInt64(data.size), hdr)
     }
-    for (b in data) {
-        out.add(b)
-    }
-    return out.toArray()
+    return joinFrame(hdr, data)
 }
 
 public func EncodeConnectionClose(errorCode: UInt64, frameType: UInt64, reason: String, app: Bool): Array<Byte> {
