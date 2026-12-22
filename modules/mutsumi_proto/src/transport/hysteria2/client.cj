@@ -99,7 +99,7 @@ public class Hysteria2TCPConn {
             if (fin) {
                 break
             }
-            sleep(Duration.millisecond * 2)
+            client.Quic().WaitRecv(Duration.millisecond * 2)
         }
         if (buffer.Size() == 0) {
             if (fin) {
@@ -334,16 +334,17 @@ public class Hysteria2Client {
         auth = Some(h3)
         connMux.unlock()
         // 后台收包/ACK：空闲时也持续驱动 QUIC，避免 ACK 饥饿导致 PTO/RTT 膨胀。
-        // 注意：Poll 全程持 QuicClient 锁，无数据时也零休眠自旋会和出站线程抢锁，实测吞吐崩到 0.4-8 MB/s，
-        // 因此这里必须保留固定轮询间隔。
+        // 这里用阻塞式驱动而不是 Poll()+固定 2ms sleep：阻塞期间线程停在 socket 的
+        // receiveTimeout 上（不持状态锁、不空转抢锁），有包时立刻处理，没包时让出 CPU。
+        // 旧写法必须靠 2ms sleep 是因为 Poll() 抢不到 recvMux 就立刻返回，
+        // 去掉 sleep 会变成 tryLock 自旋并和出站线程争锁（实测吞吐崩到 0.4-8 MB/s）。
         spawn {
             while (!qc.IsClosed()) {
                 try {
-                    qc.Poll()
+                    qc.PollBlocking()
                 } catch (_: Error) {
-                    // 单次 Poll 的运行时错误不应终止收包循环。
+                    // 单次驱动的运行时错误不应终止收包循环。
                 }
-                sleep(Duration.millisecond * 2)
             }
         }
         return None

@@ -173,7 +173,7 @@ public class Hysteria2ServerSession {
             } else if (let Some(dg) <- conn.TakeDatagram()) {
                 handleDatagram(dg)
             } else {
-                sleep(Duration.millisecond * 2)
+                conn.WaitRecv(Duration.millisecond * 2)
             }
         }
     }
@@ -244,7 +244,7 @@ public class Hysteria2ServerSession {
                 }
             }
             if (!progressed && conn.StreamFin(id)) { break }
-            sleep(Duration.millisecond * 2)
+            conn.WaitRecv(Duration.millisecond * 2)
         }
         conn.CloseStream(id)
     }
@@ -301,7 +301,7 @@ public class Hysteria2ServerSession {
             } else if (conn.StreamFin(id)) {
                 break
             } else {
-                sleep(Duration.millisecond * 2)
+                conn.WaitRecv(Duration.millisecond * 2)
             }
         }
         if (!parsed) {
