@@ -4,9 +4,12 @@ package ohos_embed_tests
 // 用外部 pipe 模拟宿主 VPN fd：owns=false 的 Start→Stop 必须毫秒级唤醒退出，
 // 且退出后外部 fd 仍有效（内核绝不 close 宿主交给它的 fd）。
 
+import std.fs
 import std.sync.AtomicInt64
 import std.time.DateTime
 
+import mortis_ctl.hub.entry.{EmbedController, EmbedState}
+import mutsumi_contract.constant
 import mutsumi_core.component.tun
 import mutsumi_core.tunnel
 import mutsumi_inbound.listener
@@ -186,11 +189,83 @@ func testInjectPrecedence(): Unit {
     }
 }
 
+func stName(s: EmbedState): String {
+    return match (s) {
+        case EmbedState.Idle => "idle"
+        case EmbedState.Starting => "starting"
+        case EmbedState.Running => "running"
+        case EmbedState.Failed => "failed"
+        case EmbedState.Stopping => "stopping"
+        case EmbedState.Stopped => "stopped"
+    }
+}
+
+// T5–T9：嵌入式非阻塞生命周期（gaps B-1/B-2/B-3/B-5/B-6/B-8）。
+func testEmbedLifecycle(): Unit {
+    // 隔离 HOME：B-7 口径（fakeip 缓存等写盘都落在沙箱目录）
+    let home = "/tmp/mutsumi-embed-test-home"
+    try {
+        fs.Directory.create(home, recursive: true)
+    } catch (e: Exception) {
+        println("note: create home: ${e.message}")
+    }
+    constant.Path.SetHomeDir(home)
+
+    let cfg1 = "mixed-port: 0\nlog-level: silent\n".toArray()
+    let ctl = EmbedController()
+    check("T5a 初始态 idle", stName(ctl.State()) == "idle")
+    let t0 = nowMs()
+    let serr = ctl.Start(configBytes: cfg1)
+    let dt = nowMs() - t0
+    check("T5b Start 立即返回（${dt}ms，非阻塞、不 ArmSignals）", serr.isNone() && dt < 50)
+    check("T5c Start 在途态 starting", stName(ctl.State()) == "starting" || stName(ctl.State()) == "running")
+    let ready = ctl.WaitReady(8000)
+    check("T5d WaitReady 装配落地", ready)
+    if (let Some(e) <- ctl.LastError()) {
+        println("note: start lastError=${e}")
+    }
+    check("T5e 状态 running", stName(ctl.State()) == "running")
+    // 重复 Start 必须被拒（B-3 单实例语义）
+    let dup = ctl.Start(configBytes: cfg1)
+    check("T5f Running 态重复 Start 被拒", dup.isSome())
+    // Reload：非阻塞提交
+    let cfg2 = "mixed-port: 0\nlog-level: silent\nprofile:\n  store-selected: false\n".toArray()
+    let rerr = ctl.Reload(cfg2)
+    check("T6a Reload 立即返回", rerr.isNone())
+    let ready2 = ctl.WaitReady(8000)
+    check("T6b Reload 完成且仍 running", ready2 && stName(ctl.State()) == "running")
+    let lerr = ctl.LastError()
+    if (let Some(e) <- lerr) {
+        println("note: reload lastError=${e}")
+    }
+    check("T6c Reload 无错误", lerr.isNone())
+    // Stop：收尾清单 + 可证项（B-6）
+    let stopRcpt = ctl.Stop()
+    if (let Some(e) <- stopRcpt) {
+        println("note: stop rcpt=${e.message}")
+    }
+    check("T7a Stop 收据干净（可证项全证毕）", stopRcpt.isNone())
+    check("T7b 状态 stopped", stName(ctl.State()) == "stopped")
+    check("T7c Stop 幂等（二次调用直接成功）", ctl.Stop().isNone())
+    check("T7d tun 已停", !listener.TunActive())
+    // Reload 在 stopped 态必须被拒
+    check("T8a Stopped 态 Reload 被拒", ctl.Reload(cfg1).isSome())
+    // B-3：同进程第二实例必须 throw
+    let second = try {
+        let _ = EmbedController()
+        false
+    } catch (e: Exception) {
+        true
+    }
+    check("T8b 第二实例被拒（B-3 单实例）", second)
+}
+
 main(): Int64 {
     testFdTunWake()
     testEngineStopWake()
     testListenerStopTun()
     testInjectPrecedence()
+    testEmbedLifecycle()
     if (failures > 0) {
         println("OHOS_EMBED_TESTS: FAILED ${failures}")
         return 1

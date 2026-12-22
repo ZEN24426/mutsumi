@@ -491,6 +491,21 @@ func startAll(cfg: Config): Unit {
     }
 }
 
+// CloseServers 摘除全部 REST 控制器监听（HTTP/TLS/Unix）并清空实例引用。
+// 存在理由（gaps B-6）：executor.Shutdown 不覆盖控制器面，嵌入式宿主需要一个
+// 显式、幂等的停止口子来证明"控制器已下线"。二次调用无副作用。
+public func CloseServers(): Unit {
+    closeOptionListener(httpListener)
+    closeOptionListener(tlsListener)
+    closeOptionListener(unixListener)
+    httpServer = None
+    httpListener = None
+    tlsServer = None
+    tlsListener = None
+    unixServer = None
+    unixListener = None
+}
+
 // 路由表缓存：上游在 newServer() 里一次性装配 chi 路由并交给 http.Server，
 // 此前本端口每个请求都重建整棵树（16 个子路由 + 全部 mount + 中间件），实测 ~28us/请求。
 // 失效条件：装配输入（debug/secret/doh/cors/uiPath/embedMode/外部注册表）任一变化。
