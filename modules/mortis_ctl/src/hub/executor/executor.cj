@@ -549,10 +549,32 @@ func patchSelectGroup(proxies: HashMap<String, constant.Proxy>): Unit {
     }
 }
 
-// iptablesFailed 上游是 log.Errorf + os.Exit(2)，此处同形：记错误后以退出码 2 终止进程。
+// iptablesFatal：独立 CLI（mortis_ctl.hub.entry.Main）保持上游 os.Exit(2) 语义
+// （gaps B-5 的对偶：退出码只由顶层决定）；嵌入宿主必须经 SetIptablesFatal(false)
+// 关掉致命退出，iptables/tproxy 配置错误退化为"记错误 + 跳过装规则"。
+var iptablesFatal = true
+var lastIptablesFailure: Option<String> = None
+
+// SetIptablesFatal 设置 iptables 失败时是否以退出码 2 终止进程（默认 true，
+// 与上游 os.Exit(2) 逐行为兼容；嵌入式宿主应在装配前置 false）。
+public func SetIptablesFatal(fatal: Bool): Unit {
+    iptablesFatal = fatal
+}
+
+// LastIptablesFailure 返回最近一次 iptables 失败原因（None = 未发生过）。
+// 仅在非致命模式下有观测意义：exit 路径没有返回可言。
+public func LastIptablesFailure(): Option<String> {
+    lastIptablesFailure
+}
+
+// iptablesFailed 上游是 log.Errorf + os.Exit(2)；致命模式下此处同形。
+// 非致命模式（嵌入）只记错误并返回，由 updateIPTables 的调用点安全降级。
 func iptablesFailed(msg: String): Unit {
     log.Errorln("[IPTABLES] setting iptables failed: ${msg}")
-    env.exit(2)
+    lastIptablesFailure = Some(msg)
+    if (iptablesFatal) {
+        env.exit(2)
+    }
 }
 
 // updateIPTables 装 tproxy 的 netfilter 面（上游 CleanupTProxyIPTables + SetTProxyIPTables）。
