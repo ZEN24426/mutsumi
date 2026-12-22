@@ -33,35 +33,43 @@ func closeWrite(writer: Closer): Unit {
 
 // Copy 将 src 的数据持续拷贝到 dst，直到 src 返回 EOF。
 // 返回 (拷贝字节数, 错误)：EOF 为正常结束（err == None），
-// 非_EOF 读错误或写错误经 err 返回；每轮 buffer 在所有路径上均回池。
+// 非_EOF 读错误或写错误经 err 返回。
+// 缓冲整条连接只取一次，循环内 Reset 复用，finally 归还池中；
+// 写侧可能短写，故必须把缓冲写空再进下一轮，否则尾部字节会被 Reset 丢掉。
 public func Copy(dst: Writer, src: Reader): (Int64, Option<Exception>) {
     var total: Int64 = 0
     var retErr: Option<Exception> = None
-    while (true) {
-        let buffer = buf.New()
-        let (n, rerr) = buffer.ReadOnceFrom(src)
-        if (n > 0) {
-            let (m, werr) = buffer.WriteTo(dst)
-            total += m
-            buffer.Release()
-            if (werr.isSome()) {
-                retErr = werr
+    let buffer = buf.NewRelay()
+    try {
+        while (true) {
+            buffer.Reset()
+            let (n, rerr) = buffer.ReadOnceFrom(src)
+            if (n > 0) {
+                while (buffer.Len() > 0) {
+                    let (m, werr) = buffer.WriteTo(dst)
+                    total += m
+                    if (werr.isSome()) {
+                        return (total, werr)
+                    }
+                    if (m <= 0) {
+                        return (total, Some(Exception("net: Copy 写侧无进展")))
+                    }
+                }
+            }
+            if (n <= 0) {
+                // 源结束：EOF 正常，其余错误上抛
+                match (rerr) {
+                    case Some(e) =>
+                        if (!(e is EOFException)) {
+                            retErr = Some(e)
+                        }
+                    case None => ()
+                }
                 break
             }
-        } else {
-            buffer.Release()
         }
-        if (n <= 0) {
-            // 源结束：EOF 正常，其余错误上抛
-            match (rerr) {
-                case Some(e) =>
-                    if (!(e is EOFException)) {
-                        retErr = Some(e)
-                    }
-                case None => ()
-            }
-            break
-        }
+    } finally {
+        buffer.Release()
     }
     return (total, retErr)
 }

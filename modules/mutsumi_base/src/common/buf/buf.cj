@@ -4,16 +4,24 @@ import std.collection.ArrayList
 import std.sync.{AtomicInt64, Mutex}
 
 import mutsumi_base.common.io
+import mutsumi_base.common.pool
 
 public let BufferSize: Int64 = 8192
 let packetBufferSize: Int64 = 65535
+let relayBufferSize: Int64 = pool.RelayBufferSize
 let maxPooledPerBucket: Int64 = 128
+// 中继桶每块 32KB，按 64 块封顶 = 2MB 常驻；再多也不留，避免连接关闭潮时把堆顶起来。
+let maxPooledRelay: Int64 = 64
+
+// 归还后 data 指向它：容量 0，任何读写都会立刻被 IsFull/Cap 拦住，不需要每次新分配。
+let sharedEmptyData: Array<Byte> = Array<Byte>(0, repeat: 0)
 
 let bufferUidCounter: AtomicInt64 = AtomicInt64(0)
 
 let poolMutex: Mutex = Mutex()
 let normalPool: ArrayList<Array<Byte>> = ArrayList<Array<Byte>>()
 let packetPool: ArrayList<Array<Byte>> = ArrayList<Array<Byte>>()
+let relayPool: ArrayList<Array<Byte>> = ArrayList<Array<Byte>>()
 
 func getPooled(size: Int64): Array<Byte> {
     if (size == BufferSize) {
@@ -40,6 +48,18 @@ func getPooled(size: Int64): Array<Byte> {
         poolMutex.unlock()
         return Array<Byte>(packetBufferSize, repeat: 0)
     }
+    if (size == relayBufferSize) {
+        poolMutex.lock()
+        if (relayPool.size > 0) {
+            let idx = relayPool.size - 1
+            let a = relayPool.get(idx).getOrThrow()
+            relayPool.remove(idx..(idx + 1))
+            poolMutex.unlock()
+            return a
+        }
+        poolMutex.unlock()
+        return Array<Byte>(relayBufferSize, repeat: 0)
+    }
     return Array<Byte>(size, repeat: 0)
 }
 
@@ -57,6 +77,12 @@ func putPooled(data: Array<Byte>, size: Int64): Unit {
         poolMutex.lock()
         if (packetPool.size < maxPooledPerBucket) {
             packetPool.add(data)
+        }
+        poolMutex.unlock()
+    } else if (size == relayBufferSize) {
+        poolMutex.lock()
+        if (relayPool.size < maxPooledRelay) {
+            relayPool.add(data)
         }
         poolMutex.unlock()
     }
@@ -321,10 +347,10 @@ public class Buffer {
             return
         }
         released = true
-        if (allocatedSize == BufferSize || allocatedSize == packetBufferSize) {
+        if (allocatedSize == BufferSize || allocatedSize == packetBufferSize || allocatedSize == relayBufferSize) {
             putPooled(data, allocatedSize)
         }
-        data = Array<Byte>(0, repeat: 0)
+        data = sharedEmptyData
         start = 0
         end = 0
     }
@@ -339,6 +365,11 @@ func minInt64(a: Int64, b: Int64): Int64 {
 
 public func New(): Buffer {
     return Buffer(getPooled(BufferSize), 0, 0, BufferSize)
+}
+
+// TCP 中继专用：32KB 单块，摊薄每轮 read/write 的 syscall 次数。
+public func NewRelay(): Buffer {
+    return Buffer(getPooled(relayBufferSize), 0, 0, relayBufferSize)
 }
 
 public func NewPacket(): Buffer {
