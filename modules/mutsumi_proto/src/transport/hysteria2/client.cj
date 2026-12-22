@@ -181,8 +181,9 @@ public class Hysteria2UDPConn {
         msg.fragmentCount = 1
         msg.address = address
         msg.data = payload
-        // QUIC 客户端不解析对端传输参数，故 frameCeiling 传 0（只受本端包络约束）。
-        let maxFrag = MaxFragmentPayload(Int64(msg.address.toArray().size), 0)
+        // frameCeiling 取对端通告的 max_datagram_frame_size（0＝对端没带，只受本端包络约束）。
+        let maxFrag = MaxFragmentPayload(Int64(msg.address.toArray().size),
+            client.Quic().PeerMaxDatagramFrameSize())
         for (frag in FragmentUDPMessage(msg, maxFrag)) {
             if (!client.Quic().SendDatagram(SerializeUDPMessage(frag))) {
                 return false

@@ -110,6 +110,8 @@ public class QuicClient {
     // 不依赖 largestAcked，所以「一个 ACK 都没回来」也能起算；ptoCount 是连续探测次数（退避指数），
     // 收到任何 ACK 即归零。
     private var ptoCount: Int64 = 0
+    // 对端（服务端）通告的 max_datagram_frame_size；0＝对端没带这个参数。
+    private var peerDatagramMax: Int64 = 0
     private let newUni: ArrayList<Int64> = ArrayList<Int64>()
     // 复用接收缓冲：每包新建 64KB 数组会带来巨大分配/清零开销。
     private let recvBuf: Array<Byte> = Array<Byte>(65535, repeat: 0)
@@ -350,6 +352,38 @@ public class QuicClient {
     // 共享 pendingFrames/inboundDatagrams，必须与其余公开入口一样持锁：
     // 一边 add 一边 iterate+clear 会让 size 与 backing buffer 脱节（IndexOutOfBounds/段错误）。
     // Go 侧对应 quic-go datagram_queue.go 的 sendMx/rcvMx。
+    // 只取 0x20（max_datagram_frame_size）：客户端其余对端传输参数本实现不消费。
+    private func parsePeerDatagramMax(pp: Array<Byte>): Unit {
+        var pos: Int64 = 0
+        while (pos < pp.size) {
+            let idOpt = ReadVarint(pp, pos)
+            if (idOpt.isNone()) { break }
+            let (pid, p1) = idOpt.getOrThrow()
+            let lenOpt = ReadVarint(pp, p1)
+            if (lenOpt.isNone()) { break }
+            let (plen, p2) = lenOpt.getOrThrow()
+            let end = p2 + Int64(plen)
+            if (end > pp.size) { break }
+            if (pid == 0x20) {
+                if (let Some((v, _)) <- ReadVarint(pp, p2)) {
+                    peerDatagramMax = Int64(v)
+                }
+                return
+            }
+            pos = end
+        }
+    }
+
+    // 对端通告的 max_datagram_frame_size；0＝对端没带这个参数。
+    public func PeerMaxDatagramFrameSize(): Int64 {
+        lock.lock()
+        try {
+            return peerDatagramMax
+        } finally {
+            lock.unlock()
+        }
+    }
+
     public func SendDatagram(payload: Array<Byte>): Bool {
         lock.lock()
         try {
@@ -774,6 +808,9 @@ public class QuicClient {
             }
             if (t.IsDone() && !handshakeDone) {
                 handshakeDone = true
+                if (let Some(pp) <- t.TakePeerTransportParams()) {
+                    parsePeerDatagramMax(pp)
+                }
                 sendPending(2, false)
             }
             let alert = t.AlertCode()
