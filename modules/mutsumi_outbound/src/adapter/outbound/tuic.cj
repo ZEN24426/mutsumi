@@ -13,7 +13,7 @@ import mutsumi_contract.constant
 import mutsumi_log.log.Warnln
 import mutsumi_proto.transport.tuic as tuic
 
-class TuicOutAddr <: net.Addr {
+class TuicOutAddr <: net.ProxyAddr {
     private let text: String
 
     init(text: String) {
@@ -21,6 +21,10 @@ class TuicOutAddr <: net.Addr {
     }
 
     public func Network(): String {
+        return "tuic"
+    }
+
+    public func ProxyKind(): String {
         return "tuic"
     }
 

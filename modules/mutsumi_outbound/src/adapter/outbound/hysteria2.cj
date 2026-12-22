@@ -18,7 +18,7 @@ import mutsumi_contract.constant
 import mutsumi_log.log.Warnln
 import mutsumi_proto.transport.hysteria2 as hy
 
-class Hy2Addr <: net.Addr {
+class Hy2Addr <: net.ProxyAddr {
     private let text: String
 
     init(text: String) {
@@ -26,6 +26,10 @@ class Hy2Addr <: net.Addr {
     }
 
     public func Network(): String {
+        return "hysteria2"
+    }
+
+    public func ProxyKind(): String {
         return "hysteria2"
     }
 

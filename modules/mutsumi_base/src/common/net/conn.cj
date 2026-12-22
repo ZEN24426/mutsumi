@@ -24,6 +24,13 @@ public interface Addr <: ToString {
     func Network(): String
 }
 
+// ProxyAddr：代理出站自定义地址（hysteria2 / tuic 等）的标记接口。
+// 隧道 UDP 回包热路径据此识别"协议层的正常地址"，不再逐包告警；
+// 地址本身仍按 oAddrPort 兜底替换，NAT 还原语义不变。
+public interface ProxyAddr <: Addr {
+    func ProxyKind(): String
+}
+
 public class UDPAddr <: Addr {
     public let IP: netip.Addr
     public let Port: UInt16

@@ -229,6 +229,7 @@ func handleUDPToRemote(packet: constant.UDPPacket, pc: constant.PacketConn, addr
 // （对齐 Go defer 链；公开供 verify 测试直查）。
 public func HandleUDPToLocal(writeBack: constant.WriteBack, pc: constant.PacketConn, sender: constant.PacketSender,
     key: String, oAddrPort: netip.AddrPort): Unit {
+    var warnedUnknownAddr = false
     try {
         while (true) {
             pc.SetReadDeadline(nowMs() + udpTimeoutMs)
@@ -245,7 +246,12 @@ public func HandleUDPToLocal(writeBack: constant.WriteBack, pc: constant.PacketC
                     fromUDPAddr = ua
                 case None =>
                     fromUDPAddr = net.UDPAddrFromAddrPort(oAddrPort)
-                    Warnln("server return a [${r.Addr.toString()}](${r.Addr.toString()}) which isn't a UDPAddr, force replace to (${oAddrPort.toString()}), this may be caused by a wrongly implemented server")
+                    // 代理出站的自定义地址（hysteria2/tuic）是协议层的正常回包地址，
+                    // 逐包告警会打出十万行日志；只有真不认识的地址才告警，且每连接至多一次。
+                    if (!warnedUnknownAddr && !(r.Addr is net.ProxyAddr)) {
+                        warnedUnknownAddr = true
+                        Warnln("server return a [${r.Addr.toString()}](${r.Addr.toString()}) which isn't a UDPAddr, force replace to (${oAddrPort.toString()}), this may be caused by a wrongly implemented server")
+                    }
             }
 
             var fromAddrPort = netip.AddrPortFrom(fromUDPAddr.IP, fromUDPAddr.Port)
