@@ -105,7 +105,8 @@ public class SysTCPConn <: Conn {
             if (offset == 0 && length == buffer.size) {
                 sock.write(buffer)
             } else {
-                sock.write(buffer[offset..offset + length].toArray())
+                // 区间下标是零拷贝视图（实测写穿透），std.net 按视图长度整块写出，无需 toArray
+                sock.write(buffer[offset..offset + length])
             }
             return (length, None)
         } catch (e: SocketTimeoutException) {
@@ -181,7 +182,7 @@ public class SysUDPConn <: Conn {
             if (offset == 0 && length == buffer.size) {
                 sock.send(buffer)
             } else {
-                sock.send(buffer[offset..offset + length].toArray())
+                sock.send(buffer[offset..offset + length])
             }
             return (length, None)
         } catch (e: SocketTimeoutException) {
@@ -254,7 +255,7 @@ public class SysPacketConn <: PacketConn {
             case ua: UDPAddr =>
                 try {
                     let sa = SysAddrFromUDPAddr(ua)
-                    let payload = buffer[offset..offset + length].toArray()
+                    let payload = buffer[offset..offset + length]
                     this.writeMu.lock()
                     try {
                         sock.sendTo(sa, payload)
