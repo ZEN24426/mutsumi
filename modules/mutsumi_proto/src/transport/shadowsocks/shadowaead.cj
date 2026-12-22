@@ -115,12 +115,19 @@ public class AeadWriter <: io.Writer {
     private let aead: AEAD
     private let nonce: Array<Byte>
     private let writeLock: Mutex
+    // 每连接复用一次：长度块明文与「长度块+载荷块」密文拼接缓冲（按最大块预留）。
+    // Seal 仍按 AEAD 契约返回新数组，但明文不再另拷一份、拼接不再每块分配。
+    private let lenBuf: Array<Byte>
+    private let outBuf: Array<Byte>
 
     public init(w: io.Writer, aead: AEAD) {
         this.w = w
         this.aead = aead
         this.nonce = Array<Byte>(aead.NonceSize(), repeat: 0)
         this.writeLock = Mutex()
+        let tag = aead.Overhead()
+        this.lenBuf = Array<Byte>(2, repeat: 0)
+        this.outBuf = Array<Byte>(2 + tag + payloadSizeMask + tag, repeat: 0)
     }
 
     public func Write(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
@@ -144,22 +151,18 @@ public class AeadWriter <: io.Writer {
                     nr = length - n
                 }
                 // 长度块：BE16(nr)
-                let lenBuf = Array<Byte>(2, repeat: 0)
                 lenBuf[0] = UInt8((UInt32(nr) >> 8) & 0xff)
                 lenBuf[1] = UInt8(UInt32(nr) & 0xff)
                 let sealedLen = aead.Seal(nonce, lenBuf, emptyBytes())
                 increment(nonce)
-                // 载荷块
-                let payload = Array<Byte>(nr, repeat: 0)
-                payload[0..nr] = buffer[(offset + n)..(offset + n + nr)]
-                let sealedPay = aead.Seal(nonce, payload, emptyBytes())
+                // 载荷块：直接对调用方缓冲的视图加密，省掉一次明文整块拷贝
+                let sealedPay = aead.Seal(nonce, buffer[(offset + n)..(offset + n + nr)], emptyBytes())
                 increment(nonce)
                 // 对照 Go：长度块与载荷块同一次 Write 写出
-                let out = Array<Byte>(sealedLen.size + sealedPay.size, repeat: 0)
-                out[0..sealedLen.size] = sealedLen[0..sealedLen.size]
-                out[sealedLen.size..(sealedLen.size + sealedPay.size)] =
+                outBuf[0..sealedLen.size] = sealedLen[0..sealedLen.size]
+                outBuf[sealedLen.size..(sealedLen.size + sealedPay.size)] =
                     sealedPay[0..sealedPay.size]
-                let (_, err) = w.Write(out, 0, out.size)
+                let (_, err) = w.Write(outBuf, 0, sealedLen.size + sealedPay.size)
                 if (err.isSome()) {
                     return (n, err)
                 }
