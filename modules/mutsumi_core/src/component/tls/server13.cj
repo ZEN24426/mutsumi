@@ -198,10 +198,16 @@ public class Tls13ServerConn <: net.Conn {
     }
 
     func writeAll(data: Array<Byte>): Bool {
-        var off: Int64 = 0
-        while (off < data.size) {
-            let at = off
-            let (n, e) = inner.Write(data, at, data.size - at)
+        writeAllFrom(data, 0, Int64(data.size))
+    }
+
+    /// writeAll 的区间版本（记录层把密文写进每方向复用缓冲，只需交出有效长度）。
+    func writeAllFrom(data: Array<Byte>, off: Int64, len: Int64): Bool {
+        var at = off
+        let end = off + len
+        while (at < end) {
+            let from = at
+            let (n, e) = inner.Write(data, from, end - at)
             match (e) {
                 case Some(ex) =>
                     cfg.lastError = "write: ${ex.message}"
@@ -212,7 +218,7 @@ public class Tls13ServerConn <: net.Conn {
                 cfg.lastError = "write made no progress"
                 return false
             }
-            off = off + n
+            at = at + n
         }
         true
     }
@@ -824,9 +830,9 @@ public class Tls13ServerConn <: net.Conn {
                 // inner 的末字节就是真实内容类型（掩护记录传 [0x17,0x00] 时它是 0）
                 let ctype = if (inner.size > 0) { Int64(inner[inner.size - 1]) } else { CT_HANDSHAKE }
                 let out = if (total > 0) {
-                    sealRecordSized(w.aead(), w.iv, w.seq, inner, total)
+                    sealRecordSized(w.engine(), w.iv, w.seq, inner, total)
                 } else {
-                    sealRecord(w.aead(), w.iv, w.seq, ctype,
+                    sealRecord(w.engine(), w.iv, w.seq, ctype,
                         Array<Byte>(inner.size - 1, { i => inner[i] }))
                 }
                 w.seq = w.seq + 1
@@ -925,13 +931,11 @@ public class Tls13ServerConn <: net.Conn {
         match (wLayer) {
             case None => (0, Some(Exception("tls13-server: no application keys")))
             case Some(l) =>
-                let from = offset
-                let payload = Array<Byte>(length, { i => buffer[from + i] })
                 let w = l.write
-                // RFC 8446 §5.1：单条记录明文上限 16384，大写入必须切片
-                let wire = sealFragments(w.aead(), w.iv, w.seq, CT_APP_DATA, payload, MAX_PLAINTEXT)
-                w.seq = w.seq + 1 + (payload.size - 1) / MAX_PLAINTEXT
-                if (writeAll(wire)) {
+                // RFC 8446 §5.1：单条记录明文上限 16384，大写入必须切片。
+                // 就地分片封装进写方向复用缓冲，省掉一次等长明文拷贝。
+                let (wire, wn) = w.sealWire(CT_APP_DATA, buffer, offset, length, MAX_PLAINTEXT)
+                if (writeAllFrom(wire, 0, wn)) {
                     (Int64(length), None)
                 } else {
                     (0, Some(Exception("tls13-server: ${cfg.lastError}")))

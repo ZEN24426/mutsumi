@@ -1,0 +1,291 @@
+package mutsumi_base.common.crypto
+
+// EvpAead：libcrypto EVP-AEAD 的「就地加解密」封装（TLS 1.3 记录层与 Shadowsocks
+// AEAD 分块读写共用）。
+//
+// 与 opensslgcm.cj 的分工：那边是 AEAD 契约（返回新数组）的 AES-GCM 快路径实现；
+// 这里只解决一件事——把密文/明文直接写进调用方已有的缓冲，省掉「每帧一次明文拷贝 +
+// 每次一次密文数组分配 + 一次切片再拷贝」。密码学行为与 AEAD 契约逐字节等价：
+// 同样的 12 字节 nonce、同样的 ciphertext||tag 布局、同样的认证失败语义。
+//
+// 符号面：只用 libcrypto 已有的 EVP_* 导出（EVP_aes_{128,192,256}_gcm /
+// EVP_chacha20_poly1305 / EVP_*Init_ex / EVP_*Update / EVP_*Final_ex /
+// EVP_CIPHER_CTX_ctrl），不碰 C 桥（libquictlsbridge.so）的任何导出符号，
+// 也不新增动态库依赖（libcrypto 已由 component/tls 与 opensslgcm 引入）。
+//
+// 同包已声明的 EVP 绑定（opensslgcm.cj：EVP_CIPHER_CTX_new/free、
+// EVP_aes_128/256_gcm、EVP_{Encrypt,Decrypt}{Init,Update,Final}_ex、
+// EVP_CIPHER_CTX_ctrl、EVP_CTRL_GCM_GET_TAG/SET_TAG）直接复用，这里只补缺的两个
+// 算法构造函数与 IV 长度控制字。
+
+@C
+foreign func EVP_aes_192_gcm(): CPointer<Unit>
+
+@C
+foreign func EVP_chacha20_poly1305(): CPointer<Unit>
+
+let EVP_CTRL_AEAD_SET_IVLEN: Int32 = 0x9
+
+/// EVP-AEAD 的 tag 长度控制字（GCM/ChaCha20-Poly1305 同值，见 opensslgcm.cj）。
+let evpTagGet: Int32 = EVP_CTRL_GCM_GET_TAG
+
+let evpTagSet: Int32 = EVP_CTRL_GCM_SET_TAG
+
+/// 两种 EVP-AEAD 家族。GCM 与 ChaCha20-Poly1305 在本层的调用序完全相同
+/// （OpenSSL 的 AEAD 控制字是共用的），差别只在绑到的 EVP_CIPHER。
+public enum EvpAeadFamily {
+    /// AES-GCM（按密钥长度 16/24/32 选 128/192/256）。
+    | AesGcm
+    /// ChaCha20-Poly1305（IETF，密钥 32 / nonce 12）。
+    | ChaChaPoly
+}
+
+/// 就地 AEAD 引擎。一个实例绑定一个密钥，可跨任意多条记录/分块复用。
+/// 实例本身无可变状态（key 只读、输出长度槽每次现场分配），因此同一密钥的引擎
+/// 可以被读写两个方向甚至多个调用方并发持有；内部不持有跨调用的 C 资源
+/// （每次操作现场 new/free EVP_CTX），所以没有生命周期/泄漏问题。
+public class EvpAead {
+    public static let NonceLen: Int64 = 12
+
+    public static let TagLen: Int64 = 16
+
+    private let cipher: CPointer<Unit>
+    private let key: Array<Byte>
+
+    private init(cipher: CPointer<Unit>, key: Array<Byte>) {
+        this.cipher = cipher
+        this.key = copyBytes(key)
+    }
+
+    /// 按家族+密钥绑定 EVP_CIPHER。不支持的组合返回 None，由调用方回退到纯仓颉实现。
+    public static func tryNew(family: EvpAeadFamily, key: Array<Byte>): Option<EvpAead> {
+        let c = match (family) {
+            case EvpAeadFamily.AesGcm =>
+                if (key.size == 16) {
+                    unsafe { EVP_aes_128_gcm() }
+                } else if (key.size == 24) {
+                    unsafe { EVP_aes_192_gcm() }
+                } else if (key.size == 32) {
+                    unsafe { EVP_aes_256_gcm() }
+                } else {
+                    return None
+                }
+            case EvpAeadFamily.ChaChaPoly =>
+                if (key.size == 32) {
+                    unsafe { EVP_chacha20_poly1305() }
+                } else {
+                    return None
+                }
+        }
+        if (c.isNull()) {
+            return None
+        }
+        return Some(EvpAead(c, key))
+    }
+
+    public func NonceSize(): Int64 {
+        return EvpAead.NonceLen
+    }
+
+    public func Overhead(): Int64 {
+        return EvpAead.TagLen
+    }
+
+    /// 加密：把 src[srcOff..srcOff+srcLen) 的明文加密封成 ciphertext||tag 写入
+    /// dst[dstOff..dstOff+srcLen+16)，返回写入字节数（恒为 srcLen + 16）。
+    /// 前置条件：dst 与 src 不重叠（重叠时结果未定义）、
+    /// dst.size >= dstOff + srcLen + Overhead()、nonce.size == NonceSize()。
+    public func SealInto(nonce: Array<Byte>, src: Array<Byte>, srcOff: Int64, srcLen: Int64,
+        aad: Array<Byte>, aadOff: Int64, aadLen: Int64, dst: Array<Byte>, dstOff: Int64): Int64 {
+        checkRanges(nonce, src, srcOff, srcLen, aad, aadOff, aadLen, dst, dstOff,
+            srcLen + EvpAead.TagLen)
+        // 输出长度槽现场分配（AEAD 下 Update 恒返回 inl、Final 恒返回 0，
+        // 这个值我们不消费，只是 EVP 要求给一个可写的 Int32 地址）。
+        let outl = Array<Int32>(1, repeat: 0)
+        let ctx = unsafe { EVP_CIPHER_CTX_new() }
+        if (ctx.isNull()) {
+            throw Exception("openssl: EVP_CIPHER_CTX_new failed")
+        }
+        let hk = unsafe { acquireArrayRawData(key) }
+        let hn = unsafe { acquireArrayRawData(nonce) }
+        let hd = unsafe { acquireArrayRawData(dst) }
+        let hl = unsafe { acquireArrayRawData(outl) }
+        var hs: Option<CPointerHandle<Byte>> = None
+        var ha: Option<CPointerHandle<Byte>> = None
+        try {
+            if (srcLen > 0) {
+                hs = Some(unsafe { acquireArrayRawData(src) })
+            }
+            if (aadLen > 0) {
+                ha = Some(unsafe { acquireArrayRawData(aad) })
+            }
+            let sp = match (hs) {
+                case Some(h) => h.pointer
+                case None => CPointer<UInt8>()
+            }
+            let ap = match (ha) {
+                case Some(h) => h.pointer
+                case None => CPointer<UInt8>()
+            }
+            return sealPinned(ctx, hk.pointer, hn.pointer, sp, srcOff, srcLen, ap, aadOff, aadLen,
+                hd.pointer, hl.pointer, dstOff)
+        } finally {
+            match (ha) {
+                case Some(h) => unsafe { releaseArrayRawData(h) }
+                case None => ()
+            }
+            match (hs) {
+                case Some(h) => unsafe { releaseArrayRawData(h) }
+                case None => ()
+            }
+            unsafe { releaseArrayRawData(hl) }
+            unsafe { releaseArrayRawData(hd) }
+            unsafe { releaseArrayRawData(hn) }
+            unsafe { releaseArrayRawData(hk) }
+            unsafe { EVP_CIPHER_CTX_free(ctx) }
+        }
+    }
+
+    /// 解密：把 src[srcOff..srcOff+srcLen)（ciphertext||tag）解到 dst[dstOff..]，
+    /// 成功返回 Some(明文字节数 == srcLen - 16)，认证失败/长度非法返回 None。
+    /// 前置条件同 SealInto（dst 与 src 不重叠、dst.size >= dstOff + srcLen - 16）。
+    public func OpenInto(nonce: Array<Byte>, src: Array<Byte>, srcOff: Int64, srcLen: Int64,
+        aad: Array<Byte>, aadOff: Int64, aadLen: Int64, dst: Array<Byte>, dstOff: Int64): Option<Int64> {
+        if (srcLen < EvpAead.TagLen) {
+            return None
+        }
+        checkRanges(nonce, src, srcOff, srcLen, aad, aadOff, aadLen, dst, dstOff,
+            srcLen - EvpAead.TagLen)
+        let ctx = unsafe { EVP_CIPHER_CTX_new() }
+        if (ctx.isNull()) {
+            return None
+        }
+        let outl = Array<Int32>(1, repeat: 0)
+        let hk = unsafe { acquireArrayRawData(key) }
+        let hn = unsafe { acquireArrayRawData(nonce) }
+        let hd = unsafe { acquireArrayRawData(dst) }
+        let hs = unsafe { acquireArrayRawData(src) }
+        let hl = unsafe { acquireArrayRawData(outl) }
+        var ha: Option<CPointerHandle<Byte>> = None
+        try {
+            if (aadLen > 0) {
+                ha = Some(unsafe { acquireArrayRawData(aad) })
+            }
+            let ap = match (ha) {
+                case Some(h) => h.pointer
+                case None => CPointer<UInt8>()
+            }
+            let n = openPinned(ctx, hk.pointer, hn.pointer, hs.pointer, srcOff, srcLen, ap, aadOff,
+                aadLen, hd.pointer, hl.pointer, dstOff)
+            if (n < 0) {
+                return None
+            }
+            return Some(n)
+        } finally {
+            match (ha) {
+                case Some(h) => unsafe { releaseArrayRawData(h) }
+                case None => ()
+            }
+            unsafe { releaseArrayRawData(hs) }
+            unsafe { releaseArrayRawData(hl) }
+            unsafe { releaseArrayRawData(hd) }
+            unsafe { releaseArrayRawData(hn) }
+            unsafe { releaseArrayRawData(hk) }
+            unsafe { EVP_CIPHER_CTX_free(ctx) }
+        }
+    }
+
+    // 公共区间校验 + 目标容量校验（Seal 需要 srcLen+16，Open 只需要 srcLen-16）。
+    private func checkRanges(nonce: Array<Byte>, src: Array<Byte>, srcOff: Int64, srcLen: Int64,
+        aad: Array<Byte>, aadOff: Int64, aadLen: Int64, dst: Array<Byte>, dstOff: Int64,
+        dstNeed: Int64): Unit {
+        if (nonce.size != EvpAead.NonceLen) {
+            throw IllegalArgumentException("evp_aead: nonce must be 12 bytes")
+        }
+        if (srcOff < 0 || srcLen < 0 || srcOff + srcLen > src.size) {
+            throw IllegalArgumentException("evp_aead: src range out of bounds")
+        }
+        if (aadOff < 0 || aadLen < 0 || aadOff + aadLen > aad.size) {
+            throw IllegalArgumentException("evp_aead: aad range out of bounds")
+        }
+        if (dstOff < 0 || dstOff + dstNeed > dst.size) {
+            throw IllegalArgumentException("evp_aead: dst buffer too small")
+        }
+    }
+
+    private func sealPinned(ctx: CPointer<Unit>, kp: CPointer<UInt8>, np: CPointer<UInt8>,
+        sp: CPointer<UInt8>, srcOff: Int64, srcLen: Int64, ap: CPointer<UInt8>, aadOff: Int64,
+        aadLen: Int64, dp: CPointer<UInt8>, lp: CPointer<Int32>, dstOff: Int64): Int64 {
+        // 三段式初始化：先绑算法，再钉 IV 长度，最后灌 key/iv。单段式初始化在
+        // 某些 libcrypto 构建上会用算法默认 IV 长度，ChaCha20-Poly1305 尤其如此。
+        if (unsafe { EVP_EncryptInit_ex(ctx, cipher, CPointer<Unit>(), CPointer<UInt8>(),
+            CPointer<UInt8>()) } != 1) {
+            throw Exception("openssl: EVP_EncryptInit_ex(cipher) failed")
+        }
+        if (unsafe { EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN,
+            Int32(EvpAead.NonceLen), CPointer<UInt8>()) } != 1) {
+            throw Exception("openssl: EVP_CTRL_AEAD_SET_IVLEN failed")
+        }
+        if (unsafe { EVP_EncryptInit_ex(ctx, CPointer<Unit>(), CPointer<Unit>(), kp, np) } != 1) {
+            throw Exception("openssl: EVP_EncryptInit_ex(key/iv) failed")
+        }
+        if (aadLen > 0) {
+            if (unsafe { EVP_EncryptUpdate(ctx, CPointer<UInt8>(), lp, ap + aadOff,
+                Int32(aadLen)) } != 1) {
+                throw Exception("openssl: EVP_EncryptUpdate(aad) failed")
+            }
+        }
+        if (srcLen > 0) {
+            if (unsafe { EVP_EncryptUpdate(ctx, dp + dstOff, lp, sp + srcOff,
+                Int32(srcLen)) } != 1) {
+                throw Exception("openssl: EVP_EncryptUpdate failed")
+            }
+        }
+        if (unsafe { EVP_EncryptFinal_ex(ctx, dp + dstOff + srcLen, lp) } != 1) {
+            throw Exception("openssl: EVP_EncryptFinal_ex failed")
+        }
+        if (unsafe { EVP_CIPHER_CTX_ctrl(ctx, evpTagGet, Int32(EvpAead.TagLen),
+            dp + dstOff + srcLen) } != 1) {
+            throw Exception("openssl: evpTagGet failed")
+        }
+        return srcLen + EvpAead.TagLen
+    }
+
+    private func openPinned(ctx: CPointer<Unit>, kp: CPointer<UInt8>, np: CPointer<UInt8>,
+        sp: CPointer<UInt8>, srcOff: Int64, srcLen: Int64, ap: CPointer<UInt8>, aadOff: Int64,
+        aadLen: Int64, dp: CPointer<UInt8>, lp: CPointer<Int32>, dstOff: Int64): Int64 {
+        let ctLen = srcLen - EvpAead.TagLen
+        if (unsafe { EVP_DecryptInit_ex(ctx, cipher, CPointer<Unit>(), CPointer<UInt8>(),
+            CPointer<UInt8>()) } != 1) {
+            throw Exception("openssl: EVP_DecryptInit_ex(cipher) failed")
+        }
+        if (unsafe { EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN,
+            Int32(EvpAead.NonceLen), CPointer<UInt8>()) } != 1) {
+            throw Exception("openssl: EVP_CTRL_AEAD_SET_IVLEN failed")
+        }
+        if (unsafe { EVP_DecryptInit_ex(ctx, CPointer<Unit>(), CPointer<Unit>(), kp, np) } != 1) {
+            throw Exception("openssl: EVP_DecryptInit_ex(key/iv) failed")
+        }
+        if (aadLen > 0) {
+            if (unsafe { EVP_DecryptUpdate(ctx, CPointer<UInt8>(), lp, ap + aadOff,
+                Int32(aadLen)) } != 1) {
+                throw Exception("openssl: EVP_DecryptUpdate(aad) failed")
+            }
+        }
+        if (ctLen > 0) {
+            if (unsafe { EVP_DecryptUpdate(ctx, dp + dstOff, lp, sp + srcOff,
+                Int32(ctLen)) } != 1) {
+                return -1
+            }
+        }
+        // SET_TAG 必须在 Final 之前，且直接指向 src 尾部的 tag（不另拷一份）。
+        if (unsafe { EVP_CIPHER_CTX_ctrl(ctx, evpTagSet, Int32(EvpAead.TagLen),
+            sp + srcOff + ctLen) } != 1) {
+            return -1
+        }
+        if (unsafe { EVP_DecryptFinal_ex(ctx, dp + dstOff + ctLen, lp) } != 1) {
+            return -1
+        }
+        return ctLen
+    }
+}

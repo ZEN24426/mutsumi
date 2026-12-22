@@ -211,10 +211,17 @@ public class Tls13Conn <: net.Conn {
     }
 
     func writeAll(data: Array<Byte>): Bool {
-        var off: Int64 = 0
-        while (off < data.size) {
-            let at = off
-            let (n, e) = inner.Write(data, at, data.size - at)
+        writeAllFrom(data, 0, Int64(data.size))
+    }
+
+    /// writeAll 的区间版本：记录层现在把密文写进每方向复用的 wire 缓冲，
+    /// 只需要交出有效长度即可，不必再为每次 Write 拷一份等长的 wire 数组。
+    func writeAllFrom(data: Array<Byte>, off: Int64, len: Int64): Bool {
+        var at = off
+        let end = off + len
+        while (at < end) {
+            let from = at
+            let (n, e) = inner.Write(data, from, end - at)
             match (e) {
                 case Some(ex) =>
                     cfg.lastError = "write: ${ex.message}"
@@ -225,7 +232,7 @@ public class Tls13Conn <: net.Conn {
                 cfg.lastError = "write made no progress"
                 return false
             }
-            off = off + n
+            at = at + n
         }
         true
     }
@@ -933,16 +940,14 @@ public class Tls13Conn <: net.Conn {
         match (layer) {
             case None => (0, Some(Exception("tls13: no application keys")))
             case Some(l) =>
-                let from = offset
-                let payload = Array<Byte>(length, { i => buffer[from + i] })
                 // RFC 8446 §5.1 的单条记录明文上限是 16384：即使没配 max-fragment-size
                 // 也必须按 16384 切，否则大写入会发出一条约 32KB 的非法记录，
                 // 服务端直接回 alert 并 reset（实测如此）。
                 let cap = if (cfg.maxFragment > 0) { cfg.maxFragment } else { MAX_PLAINTEXT }
-                let wire = sealFragments(l.write.aead(), l.write.iv, l.write.seq, CT_APP_DATA,
-                    payload, cap)
-                l.write.seq = l.write.seq + 1 + (payload.size - 1) / cap
-                if (writeAll(wire)) {
+                // 就地分片封装进写方向复用缓冲：旧写法先 Array<Byte>(length) 拷一份明文，
+                // 再让记录层每帧各拷一轮；现在只剩记录层组装 inner 的那一次。
+                let (wire, wn) = l.write.sealWire(CT_APP_DATA, buffer, offset, length, cap)
+                if (writeAllFrom(wire, 0, wn)) {
                     (Int64(length), None)
                 } else {
                     (0, Some(Exception("tls13: ${cfg.lastError}")))
