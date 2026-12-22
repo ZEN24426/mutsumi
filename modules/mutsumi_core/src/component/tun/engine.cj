@@ -20,6 +20,7 @@ public class TunEngine {
     private let state = Mutex()
     private var started: Bool = false
     private var closed: Bool = false
+    private var loopExited: Bool = false
     private let udpCount = atomic.NewInt64(0)
     private let tcpCount = atomic.NewInt64(0)
     private let otherCount = atomic.NewInt64(0)
@@ -45,6 +46,9 @@ public class TunEngine {
         this.state.unlock()
         spawn {
             this.loop()
+            this.state.lock()
+            this.loopExited = true
+            this.state.unlock()
         }
     }
 
@@ -56,8 +60,18 @@ public class TunEngine {
         }
         this.closed = true
         this.state.unlock()
-        // 关闭 fd 以唤醒阻塞读
+        // 唤醒阻塞读：owns=true 由 Close 关 fd；owns=false（外部 fd）由
+        // FdTun 的唤醒管道字节毫秒级打断 poll，不碰宿主 fd（gaps G-3）。
         this.ioV.Close()
+    }
+
+    /// Exited 读循环是否已退出。Stop 后该值变 true 证明"纤程没有悬住"
+    /// （外部 fd 场景的停止验证点）。
+    public func Exited(): Bool {
+        this.state.lock()
+        let e = this.loopExited
+        this.state.unlock()
+        return e
     }
 
     func isClosed(): Bool {

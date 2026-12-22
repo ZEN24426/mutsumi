@@ -1,0 +1,21 @@
+[package]
+cjc-version = "1.0.6"
+name = "ohos_embed_tests"
+description = "mutsumi OHOS/embed kernel-side gap closure tests (tun wake-stop, embed lifecycle, platform seams)"
+version = "0.1.0"
+output-type = "executable"
+compile-option = "-O2"
+
+[dependencies]
+mortis_ctl = { path = "../../modules/mortis_ctl" }
+mutsumi_base = { path = "../../modules/mutsumi_base" }
+mutsumi_contract = { path = "../../modules/mutsumi_contract" }
+mutsumi_core = { path = "../../modules/mutsumi_core" }
+mutsumi_inbound = { path = "../../modules/mutsumi_inbound" }
+mutsumi_log = { path = "../../modules/mutsumi_log" }
+mutsumi_outbound = { path = "../../modules/mutsumi_outbound" }
+mutsumi_proto = { path = "../../modules/mutsumi_proto" }
+mutsumi_schema = { path = "../../modules/mutsumi_schema" }
+
+[target.x86_64-unknown-linux-gnu]
+link-option = "-l:libssl.so.4 -l:libcrypto.so.4 -L/home/zen/MiaoMeng/third_party/quictls -l:libquictlsbridge.so -rpath=/home/zen/MiaoMeng/third_party/quictls"
