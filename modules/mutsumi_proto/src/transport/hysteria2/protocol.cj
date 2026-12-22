@@ -22,6 +22,37 @@ public let HeaderCCRX: String = "Hysteria-CC-RX"
 public let HeaderPadding: String = "Hysteria-Padding"
 public let StatusAuthOK: Int64 = 233
 
+// 分片预算的在线字节口径：一条 hy2 UDP 消息要整条装进一个 DATAGRAM 帧、该帧独占一个 QUIC 包，
+// 否则片数翻倍＝丢包暴露面翻倍（UDP 转发丢一片整包就废）。
+//   在线字节 = QUIC 短头 1 + DCID(≤20，RFC 9000 §17.2) + 包号 4 + AEAD tag 16
+//            + DATAGRAM 帧头 1 + 长度 varint(≤2)
+//            + UDP 消息头 4(sessionId)+2(packetId)+1(fragId)+1(fragCount)+ 地址长度 varint + 地址串
+//            + 分片载荷。
+// 上限取 1280（RFC 9000 §14 的最小路径 MTU），与本实现已在用的包络一致：
+// 流路径帧预算 1200B + 头尾 29B = 1229B，且对外通告 max_udp_payload_size=1350。
+public let QuicPacketCeiling: Int64 = 1280
+public let QuicShortHeaderMax: Int64 = 1 + 20 + 4 + 16
+public let DatagramFrameHeaderMax: Int64 = 1 + 2
+public let UdpMessageHeaderFixed: Int64 = 4 + 2 + 1 + 1
+public let MinFragmentPayload: Int64 = 1000
+
+// MaxFragmentPayload：按地址长度现算分片上限。frameCeiling 是对端通告的
+// max_datagram_frame_size（未知传 0＝只受本端包络约束）。
+public func MaxFragmentPayload(addrLen: Int64, frameCeiling: Int64): Int64 {
+    let fixed = QuicShortHeaderMax + DatagramFrameHeaderMax + UdpMessageHeaderFixed +
+        VarintLen(UInt64(addrLen)) + addrLen
+    var budget = QuicPacketCeiling - fixed
+    if (frameCeiling > 0 && frameCeiling - fixed < budget) {
+        budget = frameCeiling - fixed
+    }
+    // 地址长到连头都塞不下包络时（上限 MaxAddressLength=2048）分片再小也救不了，
+    // 退回旧值 1000，至少不比现状差。
+    if (budget < MinFragmentPayload) {
+        return MinFragmentPayload
+    }
+    return budget
+}
+
 public func WriteTCPRequest(addr: String, payload: Array<Byte>, padding: Array<Byte>): Array<Byte> {
     let out = ArrayList<Byte>()
     AppendVarint(FrameTypeTCPRequest, out)

@@ -13,7 +13,7 @@ public class TransportParams {
     public var initialMaxStreamDataUni: UInt64 = 16777216
     public var initialMaxStreamsBidi: UInt64 = 100
     public var initialMaxStreamsUni: UInt64 = 100
-    public var maxDatagramFrameSize: UInt64 = 1200
+    public var maxDatagramFrameSize: UInt64 = 1280
     public var activeConnectionIdLimit: UInt64 = 2
     public var disableActiveMigration: Bool = true
     public var initialSourceConnectionId: Array<Byte> = Array<Byte>(0, repeat: 0)

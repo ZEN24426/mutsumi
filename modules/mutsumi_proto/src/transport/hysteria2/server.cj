@@ -404,7 +404,8 @@ public class Hysteria2ServerSession {
         msg.fragmentCount = 1
         msg.address = addr
         msg.data = data
-        for (frag in FragmentUDPMessage(msg, 1000)) {
+        let maxFrag = MaxFragmentPayload(Int64(msg.address.toArray().size), conn.PeerMaxDatagramFrameSize())
+        for (frag in FragmentUDPMessage(msg, maxFrag)) {
             let _ = conn.SendDatagram(SerializeUDPMessage(frag))
         }
     }

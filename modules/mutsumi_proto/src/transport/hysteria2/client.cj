@@ -161,7 +161,6 @@ public class Hysteria2UDPConn {
     private let inbox: Hy2UdpInbox
     private var packetId: UInt16 = 0
     private let reassembler: UDPReassembler = UDPReassembler()
-    private let maxFragmentPayload: Int64 = 1000
 
     init(client: Hysteria2Client, sessionId: UInt32, inbox: Hy2UdpInbox) {
         this.client = client
@@ -182,7 +181,9 @@ public class Hysteria2UDPConn {
         msg.fragmentCount = 1
         msg.address = address
         msg.data = payload
-        for (frag in FragmentUDPMessage(msg, maxFragmentPayload)) {
+        // QUIC 客户端不解析对端传输参数，故 frameCeiling 传 0（只受本端包络约束）。
+        let maxFrag = MaxFragmentPayload(Int64(msg.address.toArray().size), 0)
+        for (frag in FragmentUDPMessage(msg, maxFrag)) {
             if (!client.Quic().SendDatagram(SerializeUDPMessage(frag))) {
                 return false
             }

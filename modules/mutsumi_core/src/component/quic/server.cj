@@ -28,7 +28,7 @@ public class QuicServerOptions {
     public var clientCaPem: String = ""
     public var requireClientCert: Bool = false
     public var maxIdleTimeoutMs: Int64 = 30000
-    public var maxDatagramSize: Int64 = 1200
+    public var maxDatagramSize: Int64 = 1280
     public var maxStreamWindow: Int64 = 16777216
     public var maxConnWindow: Int64 = 67108864
     public var maxStreams: Int64 = 1000
@@ -1545,6 +1545,16 @@ public class QuicServerConn {
             st.peerMax = peerMaxUni
             streams.add(id, st)
             return id
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    // 对端通告的 max_datagram_frame_size；0＝对端没带这个参数。
+    public func PeerMaxDatagramFrameSize(): Int64 {
+        lock.lock()
+        try {
+            return peerDatagramMax
         } finally {
             lock.unlock()
         }
