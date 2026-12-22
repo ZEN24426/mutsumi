@@ -237,11 +237,10 @@ public class SysPacketConn <: PacketConn {
             return (0, UDPAddr(netip.MustParseAddr("0.0.0.0"), 0), None)
         }
         try {
-            let tmp = Array<Byte>(length, repeat: 0)
-            let (from, n) = sock.receiveFrom(tmp)
-            for (i in 0..n) {
-                buffer[offset + i] = tmp[i]
-            }
+            // 区间下标是零拷贝视图，std.net 收进视图起点并按视图长度截断
+            // （实测：视图前后零污染、300B 数据报收进 100B 视图返回 100），
+            // 省掉每包一块临时数组与逐字节回拷。
+            let (from, n) = sock.receiveFrom(buffer[offset..offset + length])
             return (n, UDPAddrFromSys(from), None)
         } catch (e: SocketTimeoutException) {
             return (0, UDPAddr(netip.MustParseAddr("0.0.0.0"), 0), Some(NetTimeoutException(e.message)))

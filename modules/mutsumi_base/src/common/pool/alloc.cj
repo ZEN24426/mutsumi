@@ -1,7 +1,7 @@
 package mutsumi_base.common.pool
 
 import std.sync.Mutex
-import std.collection.HashMap
+import std.collection.{ArrayList, HashMap}
 
 public let RelayBufferSize: Int64 = 32 * 1024
 
@@ -56,14 +56,39 @@ class FreeStack {
     }
 }
 
+// 固定档位：命中即按下标取栈，绕过全局 mapMu 的 HashMap 查找。
+let tierSizes: Array<Int64> = [2048, 4096, 8192, 16384, 32768, 65536]
+
+func tierIndex(n: Int64): Int64 {
+    match (n) {
+        case 2048 => 0
+        case 4096 => 1
+        case 8192 => 2
+        case 16384 => 3
+        case 32768 => 4
+        case 65536 => 5
+        case _ => -1
+    }
+}
+
 class DefaultAllocatorImpl <: Allocator {
     let mapMu: Mutex = Mutex()
     let free: HashMap<Int64, FreeStack> = HashMap<Int64, FreeStack>()
+    let tiers: Array<FreeStack>
 
     init() {
+        let t = ArrayList<FreeStack>()
+        for (_ in 0..tierSizes.size) {
+            t.add(FreeStack())
+        }
+        tiers = t.toArray()
     }
 
     func stackFor(n: Int64): FreeStack {
+        let ti = tierIndex(n)
+        if (ti >= 0) {
+            return tiers[ti]
+        }
         mapMu.lock()
         let st = free.get(n)
         match (st) {
