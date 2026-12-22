@@ -946,56 +946,84 @@ public class QuicServerConn {
         if (level == 2 && appWrite.isNone()) { return }
         if (level == 1 && hsWrite.isNone()) { return }
         let space = spaces[level]
-        let frames = ArrayList<Byte>()
-        var hasAck = false
+        let queue = pendingFrames[level]
+        var ackFrame: Option<Array<Byte>> = None
         if (space.ackRanges.size > 0) {
             if (let Some(ack) <- space.BuildAckFrame(UInt64(0), false)) {
-                for (b in ack) { frames.add(b) }
-                hasAck = true
+                ackFrame = Some(ack)
             }
         }
-        var hasData = false
-        for (f in pendingFrames[level]) {
-            for (b in f) { frames.add(b) }
-            hasData = true
-        }
-        pendingFrames[level].clear()
-        let refs = ArrayList<SrvSentRef>()
-        if (level == 2) {
-            hasData = packStreams(frames, hasData, refs)
-        }
-        if (frames.size == 0) { return }
-        if (level == 0) {
-            while (frames.size + 64 < 1200) { frames.add(0) }
-        }
-        let pn = space.NextPacketNumber()
-        var packet = Array<Byte>(0, repeat: 0)
-        if (level == 0) {
-            packet = SealLongPacket(0xc0, UInt32(1), peerCid, localCid, Array<Byte>(0, repeat: 0), pn,
-                frames.toArray(), initialWrite)
-        } else if (level == 1) {
-            if (let Some(k) <- hsWrite) {
-                packet = SealLongPacket(0xe0, UInt32(1), peerCid, localCid, Array<Byte>(0, repeat: 0), pn,
-                    frames.toArray(), k)
+        // 一个包内的帧明文字节预算与客户端一致（QuicMaxPacketBytes）：待发帧积压时
+        // 拆成多个包按序发出，避免拼出超长包在真实链路上吃 IP 分片。
+        var taken: Int64 = 0
+        var first = true
+        while (true) {
+            let frames = ArrayList<Byte>()
+            var hasAck = false
+            if (first) {
+                if (let Some(ack) <- ackFrame) {
+                    for (b in ack) { frames.add(b) }
+                    hasAck = true
+                }
             }
+            var hasData = false
+            while (taken < Int64(queue.size)) {
+                let f = queue[taken]
+                // 首帧无条件进（已编码的帧不再切分），其余按预算整帧判定
+                if (frames.size > 0 && frames.size + Int64(f.size) > QuicMaxPacketBytes) {
+                    break
+                }
+                for (b in f) { frames.add(b) }
+                taken += 1
+                hasData = true
+            }
+            let refs = ArrayList<SrvSentRef>()
+            if (level == 2) {
+                hasData = packStreams(frames, hasData, refs)
+            }
+            if (frames.size == 0) { break }
+            if (level == 0) {
+                while (frames.size + 64 < 1200) { frames.add(0) }
+            }
+            let pn = space.NextPacketNumber()
+            var packet = Array<Byte>(0, repeat: 0)
+            if (level == 0) {
+                packet = SealLongPacket(0xc0, UInt32(1), peerCid, localCid, Array<Byte>(0, repeat: 0), pn,
+                    frames.toArray(), initialWrite)
+            } else if (level == 1) {
+                if (let Some(k) <- hsWrite) {
+                    packet = SealLongPacket(0xe0, UInt32(1), peerCid, localCid, Array<Byte>(0, repeat: 0), pn,
+                        frames.toArray(), k)
+                }
+            } else {
+                if (let Some(k) <- appWrite) {
+                    packet = SealShortPacket(peerCid, pn, frames.toArray(), k, writeKeyPhase)
+                }
+            }
+            if (packet.size == 0) { break }
+            let eliciting = hasData || (level < 2 && !hasAck) || (level == 2 && hasData)
+            if (eliciting) {
+                space.sent.add(pn, SentPacket(pn, NowUs(), true,
+                    packet.size, frames.toArray()))
+                if (level == 2 && refs.size > 0) {
+                    sentRefs.add(pn, refs)
+                }
+            }
+            listener.SendTo(packet, remote)
+            if (level == 2 && hasAck) {
+                lastAckMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
+                ackPending2 = false
+            }
+            first = false
+            if (taken >= Int64(queue.size)) { break }
+        }
+        // 只摘掉已装进包的帧；本轮没装下的留在队列里等下一次 sendPending。
+        if (taken >= Int64(queue.size)) {
+            queue.clear()
         } else {
-            if (let Some(k) <- appWrite) {
-                packet = SealShortPacket(peerCid, pn, frames.toArray(), k, writeKeyPhase)
+            for (_ in 0..taken) {
+                queue.remove(at: 0)
             }
-        }
-        if (packet.size == 0) { return }
-        let eliciting = hasData || (level < 2 && !hasAck) || (level == 2 && hasData)
-        if (eliciting) {
-            space.sent.add(pn, SentPacket(pn, NowUs(), true,
-                packet.size, frames.toArray()))
-            if (level == 2 && refs.size > 0) {
-                sentRefs.add(pn, refs)
-            }
-        }
-        listener.SendTo(packet, remote)
-        if (level == 2 && hasAck) {
-            lastAckMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
-            ackPending2 = false
         }
     }
 
