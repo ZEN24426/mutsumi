@@ -17,6 +17,10 @@ package mortis_ctl.hub.entry
 //
 // B-3 口径：内核全局状态散在包顶层 var，Stop→Start 一律按**冷启**对待，
 // Start 在 Stopped 态会打告警，由宿主自行核验装配结果。
+//
+// P1 平台隔离缝（同批落地，OHOS 侧按需装配前调用）：
+//   executor.SetNetfilterAllowed(false) / executor.SetNetCmdRunner(...)
+//   listener.SetTunAutoSetup(false)     / listener.SetTunCmdRunner(...)
 
 import std.collection.ArrayList
 import std.sync.Mutex

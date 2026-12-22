@@ -4,11 +4,13 @@ package ohos_embed_tests
 // 用外部 pipe 模拟宿主 VPN fd：owns=false 的 Start→Stop 必须毫秒级唤醒退出，
 // 且退出后外部 fd 仍有效（内核绝不 close 宿主交给它的 fd）。
 
+import std.collection.ArrayList
 import std.fs
 import std.sync.AtomicInt64
 import std.time.DateTime
 
-import mortis_ctl.hub.entry.{EmbedController, EmbedState}
+import mortis_ctl.hub.entry.{EmbedController, EmbedState, Main}
+import mortis_ctl.hub.executor
 import mutsumi_contract.constant
 import mutsumi_core.component.tun
 import mutsumi_core.tunnel
@@ -258,6 +260,116 @@ func testEmbedLifecycle(): Unit {
         true
     }
     check("T8b 第二实例被拒（B-3 单实例）", second)
+
+    // T11：B-5 端到端——"tun 启用 + iptables 启用"冲突组合在嵌入式下
+    // 必须只记错误、绝不杀死宿主进程（旧行为：env.exit(2) 直接带走宿主）。
+    let badCfg = "mixed-port: 0\nlog-level: silent\ntun:\n  enable: true\n  auto-route: false\niptables:\n  enable: true\n".toArray()
+    let serr2 = ctl.Start(configBytes: badCfg)
+    check("T11a Stopped 态再 Start（冷启口径）立即返回", serr2.isNone())
+    let ready3 = ctl.WaitReady(8000)
+    check("T11b 冲突配置未杀死进程（嵌入式无 env.exit(2)）", ready3)
+    if (let Some(e) <- executor.LastIptablesFailure()) {
+        println("note: iptables failure recorded: ${e}")
+    }
+    check("T11c iptablesFailed 只记错误（LastIptablesFailure 有值）", executor.LastIptablesFailure().isSome())
+    check("T11d 之后仍可干净停止", ctl.Stop().isNone() && stName(ctl.State()) == "stopped")
+}
+
+// T9：iptables P1 缝——注入 runner 后零真实进程执行；总闸关闭安全降级。
+var iptLog = ArrayList<String>()
+
+func fakeNetCmd(args: Array<String>): (Bool, String) {
+    var s = ""
+    for (a in args) {
+        s = s + " " + a
+    }
+    iptLog.add(s)
+    return (true, "")
+}
+
+func testIptablesSeam(): Unit {
+    executor.SetNetCmdRunner(fakeNetCmd)
+    executor.SetNetfilterAllowed(true)
+    iptLog = ArrayList<String>()
+    let err = executor.setTProxyIPTables("lo", [], 7893, true, 15353)
+    check("T9a 注入 runner 下装规则成功（返回 None）", err.isNone())
+    check("T9b 命令全部走注入缝（${iptLog.size} 条）", iptLog.size > 20)
+    check("T9c 探测 `iptables -V` 也走缝", iptLog.size > 0 && iptLog[0].contains("iptables -V"))
+    var hasTproxy = false
+    for (c in iptLog) {
+        if (c.contains("TPROXY")) {
+            hasTproxy = true
+        }
+    }
+    check("T9d TPROXY 规则已记录", hasTproxy)
+    let before = iptLog.size
+    executor.cleanupTProxyIPTables()
+    check("T9e 清理同样走缝", iptLog.size > before)
+    executor.SetNetfilterAllowed(false)
+    let after = iptLog.size
+    let err2 = executor.setTProxyIPTables("lo", [], 7893, false, 0)
+    check("T9f 总闸关闭 ⇒ 明确报错不执行", err2.isSome() && iptLog.size == after)
+    executor.cleanupTProxyIPTables()
+    check("T9g 总闸关闭 ⇒ 清理零外发", iptLog.size == after)
+    executor.ResetNetCmdRunner()
+    executor.SetNetfilterAllowed(true)
+}
+
+// T10：tun auto-route P1 缝——注入 runner 后无真实 shell；总闸关闭 ⇒ 零发令。
+var tunLog = ArrayList<String>()
+
+func fakeTunCmd(cmd: String): Int32 {
+    tunLog.add(cmd)
+    return 0
+}
+
+func testTunCmdSeam(): Unit {
+    listener.SetTunCmdRunner(fakeTunCmd)
+    listener.SetTunAutoSetup(true)
+    tunLog = ArrayList<String>()
+    let conf = LC.Tun()
+    conf.Enable = true
+    conf.AutoRoute = true
+    conf.Device = "tun-embed-t10"
+    listener.ReCreateTun(conf, tunnel.Tunnel)
+    let opened = listener.TunActive()
+    if (opened) {
+        check("T10a auto-route 命令全部走注入缝（${tunLog.size} 条）", tunLog.size > 0)
+        var hasRule = false
+        for (c in tunLog) {
+            if (c.contains("ip rule") || c.contains("ip -6 rule")) {
+                hasRule = true
+            }
+        }
+        check("T10b 策略路由命令被记录（未真跑）", hasRule)
+    } else {
+        check("T10a 无权限开 /dev/net/tun ⇒ 安全降级不崩且零发令", tunLog.size == 0)
+    }
+    let clean = listener.StopTunAndWait(2000)
+    check("T10c 停止验证退出", clean)
+    if (opened) {
+        var hasDel = false
+        for (c in tunLog) {
+            if (c.contains(" del ")) {
+                hasDel = true
+            }
+        }
+        check("T10d teardown 也走缝", hasDel)
+    }
+    tunLog = ArrayList<String>()
+    listener.SetTunAutoSetup(false)
+    listener.ReCreateTun(conf, tunnel.Tunnel)
+    check("T10e auto-route 总闸关闭 ⇒ 零外发命令", tunLog.size == 0)
+    let clean2 = listener.StopTunAndWait(2000)
+    check("T10f 关闭态停止依旧干净", clean2)
+    listener.ResetTunCmdRunner()
+    listener.SetTunAutoSetup(true)
+}
+
+// T12：红线 3 冒烟——独立 CLI 入口 Main(argv) 公开面与默认行为不受嵌入改动影响。
+func testCliCompat(): Unit {
+    let rc = Main(["mortis-cli", "-v"], block: false)
+    check("T12 Main(-v) 返回 0（CLI 模板路径不变）", rc == 0)
 }
 
 main(): Int64 {
@@ -265,7 +377,10 @@ main(): Int64 {
     testEngineStopWake()
     testListenerStopTun()
     testInjectPrecedence()
+    testIptablesSeam()
+    testTunCmdSeam()
     testEmbedLifecycle()
+    testCliCompat()
     if (failures > 0) {
         println("OHOS_EMBED_TESTS: FAILED ${failures}")
         return 1

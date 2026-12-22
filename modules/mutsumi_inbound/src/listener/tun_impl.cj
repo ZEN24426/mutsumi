@@ -48,11 +48,47 @@ var tunPolicy: Option<tun.TunPolicy> = None
 // 重连锁定的 fd 覆盖掉；stopTunLocked 统一清零。
 var tunInjectedFd: Int32 = 0
 
-func runCmd(cmd: String): Int32 {
+// ===== 平台隔离点（P1，gaps §3.1：沙箱内 shell 语义/iproute2 不可用）=====
+
+// tunCmdRunner：auto-route/teardown/看门狗所用 shell 命令的执行缝。默认走
+// libc system()（独立 Linux 行为不变）；宿主可注入"记录/拒绝"实现，注入后
+// 本文件不再产生任何真实 shell 执行。
+var tunCmdRunner: (String) -> Int32 = defaultTunCmdRunner
+
+func defaultTunCmdRunner(cmd: String): Int32 {
     let c = unsafe { LibC.mallocCString(cmd) }
     let rc = unsafe { system(c) }
     unsafe { free(c) }
     return rc
+}
+
+// SetTunCmdRunner 注入 shell 命令执行实现（P1 平台隔离点）。
+public func SetTunCmdRunner(runner: (String) -> Int32): Unit {
+    tunCmdRunner = runner
+}
+
+// ResetTunCmdRunner 恢复默认 libc system() 执行。
+public func ResetTunCmdRunner(): Unit {
+    tunCmdRunner = defaultTunCmdRunner
+}
+
+// tunAutoSetupAllowed：auto-route（iprule/iproute 改动 + kill -0 看门狗）总闸。
+// 默认 true 保持现行为；OHOS 由 VpnExtension 装路由 ⇒ 宿主装配前置 false，
+// applyAutoRoute 直接跳过并说明原因，不再产生任何外部命令。
+var tunAutoSetupAllowed = true
+
+// SetTunAutoSetup 开/关 auto-route 外部改动面（false=安全降级，不崩不卡）。
+public func SetTunAutoSetup(allowed: Bool): Unit {
+    tunAutoSetupAllowed = allowed
+}
+
+// IsTunAutoSetupAllowed 当前 auto-route 总闸状态。
+public func IsTunAutoSetupAllowed(): Bool {
+    return tunAutoSetupAllowed
+}
+
+func runCmd(cmd: String): Int32 {
+    return tunCmdRunner(cmd)
 }
 
 func safeToken(s: String, allowSlash: Bool): Bool {
@@ -211,6 +247,11 @@ func buildTunPolicy(tunConf: LC.Tun): (Option<tun.TunPolicy>, Option<String>) {
 }
 
 func applyAutoRoute(tunConf: LC.Tun, dev: String, policy: Option<tun.TunPolicy>): Unit {
+    // P1 总闸：受限宿主（OHOS/无 CAP_NET_ADMIN）直接跳过，路由由 VpnExtension 装。
+    if (!tunAutoSetupAllowed) {
+        log.Warnln("[TUN] auto-route skipped: iproute2 mutations are disabled by the host (P1 platform isolation)")
+        return
+    }
     var tableIdx = tunConf.IPRoute2TableIndex
     if (tableIdx <= 0) { tableIdx = autoRouteTableDefault }
     var pref = tunConf.IPRoute2RuleIndex
