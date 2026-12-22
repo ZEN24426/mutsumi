@@ -1142,7 +1142,10 @@ public class QuicServerConn {
                     }
                     ptoProbesLeft -= 1
                 }
-                if (!rateAllow(fsize)) {
+                // 计费口径：按「真正上线的帧字节」扣令牌，即帧头 + 载荷。
+                // 原先只扣 fsize（帧头 5~7B），1100B 载荷几乎不计费 ⇒ 125MB/s 的桶
+                // 实际放出去的是它的 100 多倍，配置里的 up/down 封顶形同不存在。
+                if (!rateAllow(fsize + take)) {
                     rateBlocked = true
                     break
                 }
