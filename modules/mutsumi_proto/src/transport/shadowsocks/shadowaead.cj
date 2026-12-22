@@ -19,10 +19,16 @@ import mutsumi_base.common.crypto.GCM
 import mutsumi_base.common.crypto.AES
 import mutsumi_base.common.crypto.ChaCha20Poly1305
 import mutsumi_base.common.crypto.XChaCha20Poly1305
+import mutsumi_base.common.crypto.EvpAead
+import mutsumi_base.common.crypto.EvpAeadFamily
 import mutsumi_base.common.crypto.cryptoRand
 import mutsumi_base.common.crypto.hkdfSHA1
 import mutsumi_base.common.io
 import mutsumi_base.common.net
+
+// AeadPack/AeadUnpack/AeadWriter/AeadReader 共用的空 AAD（对照 Go 的 nil extra）。
+// 只读使用，且 EvpAead 在 aadLen==0 时整段跳过 Update，不会碰它的指针。
+let ssEmpty: Array<Byte> = Array<Byte>(0, repeat: 0)
 
 // payloadSizeMask：单块明文上限（16K-1，对照 Go payloadSizeMask）。
 public let payloadSizeMask: Int64 = 0x3FFF
@@ -43,14 +49,103 @@ public interface AeadCipher {
     func Decrypter(salt: Array<Byte>): AEAD
 }
 
+// AeadEvp：把 EvpAead（就地 EVP 路径）套上 AEAD 契约。
+//
+// 为什么要多这一层而不是改 AeadCipher 接口：snell.cj 里的 SnellAeadCipher 在边界外
+// 实现同一接口，动签名就越界了。类型判据放在这里，热路径自己识别（见 AeadWriter.init），
+// 所有既有调用点（含 server.cj）一行不改就能享受快路径。
+//
+// 真正的收益是「子密钥直接交给 libcrypto」：GCM(AES(k)) 每次构造都要做纯仓颉 AES 轮密钥
+// 展开 + 一次 E(K,0^128) 求 H + evpAvailable() 的 ctx 新建/释放，而 UDP 每个包都要重建一次
+// ——这就是 ss udp p50 的主要固定开销。就地版还顺带支持 AES-192（GCM 的 useEvp 只认 16/32）。
+class AeadEvp <: AEAD {
+    let eng: EvpAead
+    let failMsg: String
+
+    init(eng: EvpAead, failMsg: String) {
+        this.eng = eng
+        this.failMsg = failMsg
+    }
+
+    public func NonceSize(): Int64 {
+        return eng.NonceSize()
+    }
+
+    public func Overhead(): Int64 {
+        return eng.Overhead()
+    }
+
+    // nonce 长度判据与 GCM/chachapoly 同形：只认 12，其余抛 IllegalArgumentException
+    // （调用方按 Exception 处理，不改变控制流）。
+    private func checkNonce(nonce: Array<Byte>): Unit {
+        if (nonce.size != EvpAead.NonceLen) {
+            throw IllegalArgumentException(
+                "crypto/cipher: incorrect nonce length given to AEAD (only 12 supported)")
+        }
+    }
+
+    public func Seal(nonce: Array<Byte>, plaintext: Array<Byte>,
+        additional: Array<Byte>): Array<Byte> {
+        checkNonce(nonce)
+        let out = Array<Byte>(plaintext.size + eng.Overhead(), repeat: 0)
+        let n = eng.SealInto(nonce, plaintext, 0, Int64(plaintext.size), additional, 0,
+            Int64(additional.size), out, 0)
+        if (n != Int64(out.size)) {
+            throw Exception("ss: evp seal length drift ${n}/${out.size}")
+        }
+        return out
+    }
+
+    public func Open(nonce: Array<Byte>, ciphertext: Array<Byte>,
+        additional: Array<Byte>): (Array<Byte>, Option<Exception>) {
+        checkNonce(nonce)
+        let pt = Array<Byte>(if (ciphertext.size > 16) {
+            ciphertext.size - 16
+        } else {
+            0
+        }, repeat: 0)
+        match (eng.OpenInto(nonce, ciphertext, 0, Int64(ciphertext.size), additional, 0,
+            Int64(additional.size), pt, 0)) {
+            case Some(_) => (pt, None)
+            case None => (Array<Byte>(0, repeat: 0), Some(Exception(failMsg)))
+        }
+    }
+}
+
+func evpFailMsg(family: EvpAeadFamily): String {
+    match (family) {
+        case EvpAeadFamily.ChaChaPoly => return "chacha20poly1305: message authentication failed"
+        case EvpAeadFamily.AesGcm => return "crypto/cipher: message authentication failed"
+    }
+}
+
 // AeadMetaCipher：psk + makeAEAD 工厂（对照 Go metaCipher）。
+// family 为 Some 时优先走 EVP（失败自动退回 makeAEAD，语义不变）；
+// 默认 None ⇒ core.cj 里那几个错误分支占位工厂行为逐字不变。
 public class AeadMetaCipher <: AeadCipher {
     private let psk: Array<Byte>
     private let makeAEAD: (Array<Byte>) -> AEAD
+    private let family: Option<EvpAeadFamily>
 
-    public init(psk: Array<Byte>, makeAEAD: (Array<Byte>) -> AEAD) {
+    public init(psk: Array<Byte>, makeAEAD: (Array<Byte>) -> AEAD,
+        family!: Option<EvpAeadFamily> = None) {
         this.psk = psk
         this.makeAEAD = makeAEAD
+        this.family = family
+    }
+
+    // 派生子密钥并挑引擎（Encrypter/Decrypter 在协议上就是同一个密钥）。
+    private func build(salt: Array<Byte>): AEAD {
+        let subkey = hkdfSHA1(salt, psk, ssSubkeyInfo, psk.size)
+        match (family) {
+            case Some(f) =>
+                match (EvpAead.tryNew(f, subkey)) {
+                    case Some(e) => return AeadEvp(e, evpFailMsg(f))
+                    case None => ()
+                }
+            case None => ()
+        }
+        return makeAEAD(subkey)
     }
 
     public func KeySize(): Int64 {
@@ -65,32 +160,31 @@ public class AeadMetaCipher <: AeadCipher {
     }
 
     public func Encrypter(salt: Array<Byte>): AEAD {
-        let subkey = hkdfSHA1(salt, psk, ssSubkeyInfo, psk.size)
-        return makeAEAD(subkey)
+        return build(salt)
     }
 
     public func Decrypter(salt: Array<Byte>): AEAD {
-        let subkey = hkdfSHA1(salt, psk, ssSubkeyInfo, psk.size)
-        return makeAEAD(subkey)
+        return build(salt)
     }
 }
 
 // NewAesGcmCipher：AES-128/192/256-GCM（key 16/24/32）。
 public func NewAesGcmCipher(psk: Array<Byte>): (AeadMetaCipher, Option<Exception>) {
     if (psk.size != 16 && psk.size != 24 && psk.size != 32) {
-        return (AeadMetaCipher(psk, { k => GCM(AES(k)) }),
+        return (AeadMetaCipher(psk, { k => GCM(AES(k)) }, family: Some(EvpAeadFamily.AesGcm)),
             Some(Exception("crypto/aes: invalid key size ${psk.size}")))
     }
-    return (AeadMetaCipher(psk, { k => GCM(AES(k)) }), None)
+    return (AeadMetaCipher(psk, { k => GCM(AES(k)) }, family: Some(EvpAeadFamily.AesGcm)), None)
 }
 
 // NewChacha20Poly1305Cipher：CHACHA20-IETF-POLY1305（key 32）。
 public func NewChacha20Poly1305Cipher(psk: Array<Byte>): (AeadMetaCipher, Option<Exception>) {
     if (psk.size != 32) {
-        return (AeadMetaCipher(psk, { k => ChaCha20Poly1305(k) }),
-            Some(Exception(keySizeErrorMessage(32))))
+        return (AeadMetaCipher(psk, { k => ChaCha20Poly1305(k) },
+            family: Some(EvpAeadFamily.ChaChaPoly)), Some(Exception(keySizeErrorMessage(32))))
     }
-    return (AeadMetaCipher(psk, { k => ChaCha20Poly1305(k) }), None)
+    return (AeadMetaCipher(psk, { k => ChaCha20Poly1305(k) },
+        family: Some(EvpAeadFamily.ChaChaPoly)), None)
 }
 
 // NewXchacha20Poly1305Cipher：XCHACHA20-IETF-POLY1305（key 32）。
@@ -115,10 +209,11 @@ public class AeadWriter <: io.Writer {
     private let aead: AEAD
     private let nonce: Array<Byte>
     private let writeLock: Mutex
-    // 每连接复用一次：长度块明文与「长度块+载荷块」密文拼接缓冲（按最大块预留）。
-    // Seal 仍按 AEAD 契约返回新数组，但明文不再另拷一份、拼接不再每块分配。
+    // 长度块明文与「长度块+载荷块」密文缓冲（按最大块预留，每连接一次）。
     private let lenBuf: Array<Byte>
     private let outBuf: Array<Byte>
+    // Some ⇒ 就地封装（EVP）：两块密文直接写进 outBuf，不再有「Seal 返回值 + 拷回」。
+    private let evp: Option<AeadEvp>
 
     public init(w: io.Writer, aead: AEAD) {
         this.w = w
@@ -128,6 +223,10 @@ public class AeadWriter <: io.Writer {
         let tag = aead.Overhead()
         this.lenBuf = Array<Byte>(2, repeat: 0)
         this.outBuf = Array<Byte>(2 + tag + payloadSizeMask + tag, repeat: 0)
+        this.evp = match (aead) {
+            case x: AeadEvp => Some(x)
+            case _ => None
+        }
     }
 
     public func Write(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
@@ -135,15 +234,25 @@ public class AeadWriter <: io.Writer {
         try {
             if (length == 0) {
                 // snell 兼容：空载荷也要写一个加密长度块 [0,0]
-                let sealed = aead.Seal(nonce, zeroLen2(), emptyBytes())
+                lenBuf[0] = 0
+                lenBuf[1] = 0
+                var wn = Int64(0)
+                match (evp) {
+                    case Some(e) =>
+                        wn = e.eng.SealInto(nonce, lenBuf, 0, 2, ssEmpty, 0, 0, outBuf, 0)
+                    case None =>
+                        let sealed = aead.Seal(nonce, lenBuf, ssEmpty)
+                        outBuf[0..sealed.size] = sealed
+                        wn = sealed.size
+                }
                 increment(nonce)
-                let out = sealed
-                let (_, err) = w.Write(out, 0, out.size)
+                let (_, err) = w.Write(outBuf, 0, wn)
                 if (err.isSome()) {
                     return (0, err)
                 }
                 return (0, None)
             }
+            let tag = aead.Overhead()
             var n: Int64 = 0
             while (n < length) {
                 var nr = payloadSizeMask
@@ -153,16 +262,31 @@ public class AeadWriter <: io.Writer {
                 // 长度块：BE16(nr)
                 lenBuf[0] = UInt8((UInt32(nr) >> 8) & 0xff)
                 lenBuf[1] = UInt8(UInt32(nr) & 0xff)
-                let sealedLen = aead.Seal(nonce, lenBuf, emptyBytes())
-                increment(nonce)
-                // 载荷块：直接对调用方缓冲的视图加密，省掉一次明文整块拷贝
-                let sealedPay = aead.Seal(nonce, buffer[(offset + n)..(offset + n + nr)], emptyBytes())
-                increment(nonce)
+                var at: Int64 = 0
+                match (evp) {
+                    case Some(e) =>
+                        // 就地：长度块写在 0，载荷块紧接其后，全程零中间数组
+                        at = e.eng.SealInto(nonce, lenBuf, 0, 2, ssEmpty, 0, 0, outBuf, 0)
+                        increment(nonce)
+                        at = at + e.eng.SealInto(nonce, buffer, offset + n, nr, ssEmpty, 0, 0,
+                            outBuf, at)
+                        increment(nonce)
+                    case None =>
+                        let sealedLen = aead.Seal(nonce, lenBuf, ssEmpty)
+                        increment(nonce)
+                        // 载荷块：直接取调用方缓冲的视图加密，省掉一次明文整块拷贝
+                        let sealedPay = aead.Seal(nonce, buffer[(offset + n)..(offset + n + nr)],
+                            ssEmpty)
+                        increment(nonce)
+                        outBuf[0..sealedLen.size] = sealedLen
+                        outBuf[sealedLen.size..(sealedLen.size + sealedPay.size)] = sealedPay
+                        at = sealedLen.size + sealedPay.size
+                }
                 // 对照 Go：长度块与载荷块同一次 Write 写出
-                outBuf[0..sealedLen.size] = sealedLen[0..sealedLen.size]
-                outBuf[sealedLen.size..(sealedLen.size + sealedPay.size)] =
-                    sealedPay[0..sealedPay.size]
-                let (_, err) = w.Write(outBuf, 0, sealedLen.size + sealedPay.size)
+                if (at != 2 + nr + 2 * tag) {
+                    return (n, Some(Exception("ss: writer frame accounting drift ${at}")))
+                }
+                let (_, err) = w.Write(outBuf, 0, at)
                 if (err.isSome()) {
                     return (n, err)
                 }
@@ -181,8 +305,18 @@ public class AeadReader <: io.Reader {
     private let reader: io.Reader
     private let aead: AEAD
     private let nonce: Array<Byte>
-    private var buf: Option<Array<Byte>>
+    // 三块复用缓冲：长度块密文（定长 2+tag）、载荷块密文、明文。
+    // 明文缓冲可以直接当「未消费完的残留」用——下一次进解密分支时残留必已消费完
+    // （have==false），所以不存在「边复用边被上层持有」的窗口。
+    private let sealedLen: Array<Byte>
+    private var sealedPay: Array<Byte>
+    private var plain: Array<Byte>
+    private var plainLen: Int64
     private var offset: Int64
+    private var have: Bool
+    private let tag: Int64
+    private let evp: Option<AeadEvp>
+    private let failMsg: String
 
     // nonceInit：服务端试解成功后从既有 nonce 状态继续（默认全零）。
     public init(reader: io.Reader, aead: AEAD, nonceInit!: Option<Array<Byte>> = None) {
@@ -198,59 +332,122 @@ public class AeadReader <: io.Reader {
             case None =>
                 ()
         }
-        this.buf = None
+        let tag = aead.Overhead()
+        this.sealedLen = Array<Byte>(2 + tag, repeat: 0)
+        this.sealedPay = Array<Byte>(0, repeat: 0)
+        this.plain = Array<Byte>(0, repeat: 0)
+        this.plainLen = 0
         this.offset = 0
+        this.have = false
+        this.evp = match (aead) {
+            case x: AeadEvp => Some(x)
+            case _ => None
+        }
+        // 认证失败文案必须与各实现的 Open 逐字一致（上层日志/测试会比对）
+        this.failMsg = match (aead) {
+            case x: AeadEvp => x.failMsg
+            case _: GCM => "crypto/cipher: message authentication failed"
+            case _: XChaCha20Poly1305 => "xchacha20poly1305: message authentication failed"
+            case _ => "chacha20poly1305: message authentication failed"
+        }
+        this.tag = tag
+    }
+
+    private func ensurePay(n: Int64): Unit {
+        if (sealedPay.size < n) {
+            sealedPay = Array<Byte>(n, repeat: 0)
+        }
+    }
+
+    private func ensurePlain(n: Int64): Unit {
+        if (plain.size < n) {
+            plain = Array<Byte>(n, repeat: 0)
+        }
     }
 
     public func Read(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
-        if (let Some(b) <- buf) {
-            let avail = b.size - this.offset
+        if (have) {
+            let avail = plainLen - this.offset
             let n = if (length < avail) { length } else { avail }
-            buffer[offset..(offset + n)] = b[this.offset..(this.offset + n)]
+            buffer[offset..(offset + n)] = plain[this.offset..(this.offset + n)]
             this.offset += n
-            if (this.offset == b.size) {
-                this.buf = None
+            if (this.offset == plainLen) {
+                have = false
             }
             return (n, None)
         }
 
-        let tag = aead.Overhead()
-        // 长度块：2 + tag
-        let sealedLen = Array<Byte>(2 + tag, repeat: 0)
+        // 长度块：2 + tag，缓冲常驻
         let (_, err) = io.ReadFull(reader, sealedLen, 0, sealedLen.size)
         if (err.isSome()) {
             return (0, err)
         }
-        let (lenPlain, oerr) = aead.Open(nonce, sealedLen, emptyBytes())
+        var lp = Int64(0)
+        var oerr: Option<Exception> = None
+        match (evp) {
+            case Some(e) =>
+                ensurePlain(2)
+                match (e.eng.OpenInto(nonce, sealedLen, 0, sealedLen.size, ssEmpty, 0, 0, plain,
+                    0)) {
+                    case Some(got) => lp = got
+                    case None => oerr = Some(Exception(failMsg))
+                }
+            case None =>
+                let (p, e2) = aead.Open(nonce, sealedLen[0..sealedLen.size], ssEmpty)
+                if (e2.isSome()) {
+                    oerr = e2
+                } else {
+                    ensurePlain(Int64(p.size))
+                    plain[0..p.size] = p
+                    lp = p.size
+                }
+        }
         increment(nonce)
         if (oerr.isSome()) {
-            return (0, Some(oerr.getOrThrow()))
+            return (0, oerr)
         }
-        if (lenPlain.size < 2) {
+        if (lp < 2) {
             return (0, Some(Exception("short length chunk")))
         }
-        let size = ((Int64(lenPlain[0]) << 8) + Int64(lenPlain[1])) & payloadSizeMask
+        let size = ((Int64(plain[0]) << 8) + Int64(plain[1])) & payloadSizeMask
         if (size == 0) {
             return (0, Some(Exception("zero chunk")))
         }
         // 载荷块：size + tag
-        let sealedPay = Array<Byte>(size + tag, repeat: 0)
-        let (_, err2) = io.ReadFull(reader, sealedPay, 0, sealedPay.size)
+        let need = size + tag
+        ensurePay(need)
+        let (_, err2) = io.ReadFull(reader, sealedPay, 0, need)
         if (err2.isSome()) {
             return (0, err2)
         }
-        let (plain, oerr2) = aead.Open(nonce, sealedPay, emptyBytes())
+        var plen = Int64(0)
+        var oerr2: Option<Exception> = None
+        match (evp) {
+            case Some(e) =>
+                ensurePlain(size)
+                match (e.eng.OpenInto(nonce, sealedPay, 0, need, ssEmpty, 0, 0, plain, 0)) {
+                    case Some(got) => plen = got
+                    case None => oerr2 = Some(Exception(failMsg))
+                }
+            case None =>
+                let (p, e3) = aead.Open(nonce, sealedPay[0..need], ssEmpty)
+                if (e3.isSome()) {
+                    oerr2 = e3
+                } else {
+                    ensurePlain(Int64(p.size))
+                    plain[0..p.size] = p
+                    plen = p.size
+                }
+        }
         increment(nonce)
         if (oerr2.isSome()) {
-            return (0, Some(oerr2.getOrThrow()))
+            return (0, oerr2)
         }
-        let n = if (length < plain.size) { length } else { plain.size }
+        let n = if (length < plen) { length } else { plen }
         buffer[offset..(offset + n)] = plain[0..n]
-        if (length >= plain.size) {
-            return (n, None)
-        }
         this.offset = n
-        this.buf = Some(plain)
+        this.plainLen = plen
+        this.have = n < plen
         return (n, None)
     }
 }
@@ -263,17 +460,6 @@ func increment(b: Array<Byte>): Unit {
             return
         }
     }
-}
-
-func zeroLen2(): Array<Byte> {
-    let b = Array<Byte>(2, repeat: 0)
-    b[0] = 0
-    b[1] = 0
-    return b
-}
-
-func emptyBytes(): Array<Byte> {
-    return Array<Byte>(0, repeat: 0)
 }
 
 // AeadConn：net.Conn 的 AEAD 包装（对照 Go shadowaead.Conn）。
@@ -359,20 +545,38 @@ public class AeadConn <: net.Conn {
     }
 }
 
-// AeadPack：UDP 打包 salt || Seal(zerNonce, plaintext)（对照 Go Pack；
+// AeadPack：UDP 打包 salt || Seal(zeroNonce, plaintext)（对照 Go Pack；
 // salt 随机生成）。
+//
+// salt 仍留独立小数组而不是「写进 out 再取 out[0..saltSize] 视图」：形参是
+// AeadCipher 接口，SnellAeadCipher 在边界外、无法证明它不会攥住这个盐，
+// 而就地封装紧接着就要覆写 out。32 字节的分配换掉一个跨实现的悬垂风险，值。
 public func AeadPack(plaintext: Array<Byte>, cipher: AeadCipher): (Array<Byte>, Option<Exception>) {
     let salt = cryptoRand(cipher.SaltSize())
     let aead = cipher.Encrypter(salt)
     let nonce = Array<Byte>(aead.NonceSize(), repeat: 0)
-    let sealed = aead.Seal(nonce, plaintext, emptyBytes())
-    let out = Array<Byte>(salt.size + sealed.size, repeat: 0)
-    out[0..salt.size] = salt[0..salt.size]
-    out[salt.size..(salt.size + sealed.size)] = sealed[0..sealed.size]
+    let overhead = aead.Overhead()
+    let out = Array<Byte>(salt.size + plaintext.size + overhead, repeat: 0)
+    out[0..salt.size] = salt
+    match (aead) {
+        // 就地：密文||tag 直接落在 salt 之后，省掉 sealed 中间数组与一次整包拷贝
+        case x: AeadEvp =>
+            let n = x.eng.SealInto(nonce, plaintext, 0, Int64(plaintext.size), ssEmpty, 0, 0, out,
+                Int64(salt.size))
+            if (n != Int64(out.size) - Int64(salt.size)) {
+                return (Array<Byte>(0, repeat: 0), Some(Exception("ss: pack frame drift ${n}")))
+            }
+        case _ =>
+            let sealed = aead.Seal(nonce, plaintext, ssEmpty)
+            out[salt.size..(salt.size + sealed.size)] = sealed
+    }
     return (out, None)
 }
 
 // AeadUnpack：UDP 解包（对照 Go Unpack；过短报 "short packet"）。
+//
+// 密文段不再拷成 body：仓颉的 arr[a..b] 在取值位置是**别名**（实测），传视图零成本，
+// 而三个 AEAD 实现的 Open 都只读密文、明文写进自己新分配的缓冲。
 public func AeadUnpack(pkt: Array<Byte>, cipher: AeadCipher): (Array<Byte>, Option<Exception>) {
     let saltSize = cipher.SaltSize()
     if (pkt.size < saltSize) {
@@ -381,11 +585,21 @@ public func AeadUnpack(pkt: Array<Byte>, cipher: AeadCipher): (Array<Byte>, Opti
     let salt = Array<Byte>(saltSize, repeat: 0)
     salt[0..saltSize] = pkt[0..saltSize]
     let aead = cipher.Decrypter(salt)
-    if (pkt.size < saltSize + aead.Overhead()) {
+    let overhead = aead.Overhead()
+    if (pkt.size < saltSize + overhead) {
         return (Array<Byte>(0, repeat: 0), Some(Exception("short packet")))
     }
-    let body = Array<Byte>(pkt.size - saltSize, repeat: 0)
-    body[0..body.size] = pkt[saltSize..pkt.size]
     let nonce = Array<Byte>(aead.NonceSize(), repeat: 0)
-    return aead.Open(nonce, body, emptyBytes())
+    let ctOff = Int64(saltSize)
+    let ctLen = Int64(pkt.size) - ctOff
+    match (aead) {
+        case x: AeadEvp =>
+            let out = Array<Byte>(ctLen - overhead, repeat: 0)
+            match (x.eng.OpenInto(nonce, pkt, ctOff, ctLen, ssEmpty, 0, 0, out, 0)) {
+                case Some(_) => (out, None)
+                case None => (Array<Byte>(0, repeat: 0), Some(Exception(x.failMsg)))
+            }
+        case _ =>
+            return aead.Open(nonce, pkt[ctOff..pkt.size], ssEmpty)
+    }
 }
