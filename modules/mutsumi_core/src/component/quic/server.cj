@@ -12,6 +12,12 @@ import std.time.DateTime
 
 import mutsumi_base.common.crypto.{blake2b, cryptoRand}
 
+// 纯 ACK 包的最小间隔。RFC 9000 §13.2.1 要求「至少每两个 ack-eliciting 包回一个 ACK」，
+// 且不得晚于 max_ack_delay。我方 LossDelayUs 的下限是 25ms（congestion.cj:47），
+// 2ms 的 ACK 延迟远在其内，不会让对端把在途包误判成丢包。
+let AckMinIntervalMs: Int64 = 2
+
+
 public class QuicServerOptions {
     public var certFile: String = ""
     public var keyFile: String = ""
@@ -403,6 +409,9 @@ public class QuicServerConn {
     private var handlerStarted: Bool = false
     private var closed: Bool = false
     private var ackPending2: Bool = false
+    private var ackElicitingCount: Int64 = 0
+    // 本轮 sendPending 因 ACK 节流而什么都没发：pumpDataLocked 据此停止空转。
+    private var ackDeferred: Bool = false
     private var lastAckMs: Int64 = 0
     private var lastRecvMs: Int64 = 0
     private var peerMaxData: Int64 = 1048576
@@ -428,6 +437,9 @@ public class QuicServerConn {
     // 无 cwnd 约束；批量内联抽干会把在途顶到 UDP 缓冲溢出→丢包→截断（curl rc=18）。
     private let congestion: Congestion = Congestion()
     private var cwndBlocked: Bool = false
+    // 事件唤醒（取代 2ms 轮询）：收侧等流数据、写侧等流控额度。
+    private let recvWake: Wakeup = Wakeup()
+    private let sendWake: Wakeup = Wakeup()
 
     // 在途未确认字节（含各 space），与 client.inflightBytes 同口径。
     private func inflightBytes(): Int64 {
@@ -491,6 +503,9 @@ public class QuicServerConn {
     func MarkClosed(): Unit {
         lock.lock()
         try { closed = true } finally { lock.unlock() }
+        // 连接关闭后两侧等待者都应立刻退出，而不是各自睡满 2ms。
+        recvWake.signal()
+        sendWake.signal()
     }
 
     private func dbgOff(): Unit {}
@@ -704,12 +719,19 @@ public class QuicServerConn {
             // 纯 ACK/PADDING 包不触发 ACK，避免 Initial/Handshake 乒乓
             if (ackEliciting) { sendPending(level, false) }
         } else {
-            if (ackEliciting) { ackPending2 = true }
+            if (ackEliciting) {
+                ackPending2 = true
+                ackElicitingCount += 1
+            }
             if (pendingFrames[2].size > 0) {
+                // 控制帧（MAX_DATA/MAX_STREAM_DATA 等）需要尽快发出。
+                // ackPending2 交给 sendPending 在真正挂上 ACK 时清，被节流推迟时必须保留。
                 sendPending(2, false)
-                ackPending2 = false
             }
         }
+        // 收到任何包都可能腾出写侧额度（ACK 释放 cwnd、MAX_DATA/MAX_STREAM_DATA 抬高流控），
+        // 叫醒阻塞在 WriteStream 里的线程；多余的唤醒只是让等待侧多查一次额度，无害。
+        sendWake.signal()
     }
 
     private func onStreamFrame(f: QuicFrame): Unit {
@@ -775,6 +797,8 @@ public class QuicServerConn {
             if (fo > st.finOffset) { st.finOffset = fo }
             if (st.recvOffset >= st.finOffset) { st.fin = true }
         }
+        // 有新流 / 新数据 / FIN：叫醒 ReadStreamBlocking 与 hy2 上层的读等待。
+        recvWake.signal()
     }
 
     private func streamState(id: Int64): SrvStream {
@@ -928,16 +952,20 @@ public class QuicServerConn {
     private func flushAcks(): Unit {
         lock.lock()
         try {
-            if (closed) { return }
-            let now = DateTime.now().toUnixTimeStamp().toMilliseconds()
-            if (ackPending2 && now - lastAckMs >= 2) {
-                ackPending2 = false
-                lastAckMs = now
-                sendPending(2, false)
-            }
+            if (closed || !ackPending2) { return }
+            // ACK 是否真发由 sendPending 统一节流判定；这里不再自行清 ackPending2，
+            // 否则被推迟的那次会把待发标记抹掉，ACK 就再也不会补发了。
+            sendPending(2, false)
         } finally {
             lock.unlock()
         }
+    }
+
+    private func hasStreamData(): Bool {
+        for ((_, st) in streams) {
+            if (!st.closed && st.sendQueue.size > 0) { return true }
+        }
+        return false
     }
 
     private func sendPending(level: Int64, padInitial: Bool): Unit {
@@ -947,6 +975,20 @@ public class QuicServerConn {
         if (level == 1 && hsWrite.isNone()) { return }
         let space = spaces[level]
         let queue = pendingFrames[level]
+        ackDeferred = false
+        // ACK 合并：只有 ACK 可发时，攒够 2 个 ack-eliciting 包或距上次 ACK 满 AckMinIntervalMs
+        // 才单独发一个纯 ACK 包。旧实现只要 ackRanges 非空就在每次 sendPending 里挂 ACK，
+        // 而 sendPending 会被「收到对端 ACK / MAX_DATA / MAX_STREAM_DATA / 控制帧」等十余处调用，
+        // 于是对端每来一包就回一个 32~63B 的纯 ACK 小包（实测上行方向这类包占比极高）。
+        // 带数据帧的包照旧捎带 ACK（不额外占包），被推迟的 ACK 由 ackPending2 驱动
+        // flushAcks 在下一轮 Tick 补发，不影响丢包恢复。
+        if (level == 2 && queue.size == 0 && !hasStreamData()) {
+            let nowAck = DateTime.now().toUnixTimeStamp().toMilliseconds()
+            if (ackElicitingCount < 2 && nowAck - lastAckMs < AckMinIntervalMs) {
+                ackDeferred = true
+                return
+            }
+        }
         var ackFrame: Option<Array<Byte>> = None
         if (space.ackRanges.size > 0) {
             if (let Some(ack) <- space.BuildAckFrame(UInt64(0), false)) {
@@ -958,11 +1000,11 @@ public class QuicServerConn {
         var taken: Int64 = 0
         var first = true
         while (true) {
-            let frames = ArrayList<Byte>()
+            let pb = PacketBuf(QuicMaxPacketBytes)
             var hasAck = false
             if (first) {
                 if (let Some(ack) <- ackFrame) {
-                    for (b in ack) { frames.add(b) }
+                    pb.putAll(ack)
                     hasAck = true
                 }
             }
@@ -970,41 +1012,42 @@ public class QuicServerConn {
             while (taken < Int64(queue.size)) {
                 let f = queue[taken]
                 // 首帧无条件进（已编码的帧不再切分），其余按预算整帧判定
-                if (frames.size > 0 && frames.size + Int64(f.size) > QuicMaxPacketBytes) {
+                if (pb.size() > 0 && pb.size() + Int64(f.size) > QuicMaxPacketBytes) {
                     break
                 }
-                for (b in f) { frames.add(b) }
+                pb.putAll(f)
                 taken += 1
                 hasData = true
             }
             let refs = ArrayList<SrvSentRef>()
             if (level == 2) {
-                hasData = packStreams(frames, hasData, refs)
+                hasData = packStreams(pb, hasData, refs)
             }
-            if (frames.size == 0) { break }
+            if (pb.size() == 0) { break }
             if (level == 0) {
-                while (frames.size + 64 < 1200) { frames.add(0) }
+                while (pb.size() + 64 < 1200) { pb.put(0) }
             }
             let pn = space.NextPacketNumber()
+            let frames = pb.view()
             var packet = Array<Byte>(0, repeat: 0)
             if (level == 0) {
                 packet = SealLongPacket(0xc0, UInt32(1), peerCid, localCid, Array<Byte>(0, repeat: 0), pn,
-                    frames.toArray(), initialWrite)
+                    frames, initialWrite)
             } else if (level == 1) {
                 if (let Some(k) <- hsWrite) {
                     packet = SealLongPacket(0xe0, UInt32(1), peerCid, localCid, Array<Byte>(0, repeat: 0), pn,
-                        frames.toArray(), k)
+                        frames, k)
                 }
             } else {
                 if (let Some(k) <- appWrite) {
-                    packet = SealShortPacket(peerCid, pn, frames.toArray(), k, writeKeyPhase)
+                    packet = SealShortPacket(peerCid, pn, frames, k, writeKeyPhase)
                 }
             }
             if (packet.size == 0) { break }
             let eliciting = hasData || (level < 2 && !hasAck) || (level == 2 && hasData)
             if (eliciting) {
                 space.sent.add(pn, SentPacket(pn, NowUs(), true,
-                    packet.size, frames.toArray()))
+                    packet.size, frames))
                 if (level == 2 && refs.size > 0) {
                     sentRefs.add(pn, refs)
                 }
@@ -1013,18 +1056,13 @@ public class QuicServerConn {
             if (level == 2 && hasAck) {
                 lastAckMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
                 ackPending2 = false
+                ackElicitingCount = 0
             }
             first = false
             if (taken >= Int64(queue.size)) { break }
         }
         // 只摘掉已装进包的帧；本轮没装下的留在队列里等下一次 sendPending。
-        if (taken >= Int64(queue.size)) {
-            queue.clear()
-        } else {
-            for (_ in 0..taken) {
-                queue.remove(at: 0)
-            }
-        }
+        dropQueued(queue, taken)
     }
 
     // 本包该服务哪条流。原先固定取 HashMap 顺序里第一条有数据的流：一个 application 包
@@ -1061,7 +1099,7 @@ public class QuicServerConn {
         return best
     }
 
-    private func packStreams(frames: ArrayList<Byte>, hadData: Bool,
+    private func packStreams(pb: PacketBuf, hadData: Bool,
         refs: ArrayList<SrvSentRef>): Bool {
         var any = hadData
         let cwndLeft = congestion.cwnd - inflightBytes()
@@ -1091,28 +1129,49 @@ public class QuicServerConn {
                     continue
                 }
                 if (take <= 0 && !entry.fin) { break }
-                let chunk = if (take > 0) { entry.data[entry.pos..entry.pos + take] } else {
-                    Array<Byte>(0, repeat: 0)
-                }
                 let fin = entry.fin
-                let frame = EncodeStreamFrame(id, offset, chunk, fin, true)
-                if (frame.size + frames.size > 1150 && any) { break }
+                // STREAM 帧头直接写进包缓冲，载荷从 sendQueue 原数组整段切片赋值。
+                // 旧路径先 EncodeStreamFrame 出一个新数组、再逐字节搬进 frames，
+                // 同一份字节要过两遍单元素循环 + 两次分配。
+                var kind = FrameStream | 0x02
+                if (fin) {
+                    kind |= 0x01
+                }
+                if (offset > 0) {
+                    kind |= 0x04
+                }
+                var fsize: Int64 = 1 + VarintLen(UInt64(id)) + VarintLen(UInt64(take))
+                if (offset > 0) {
+                    fsize += VarintLen(UInt64(offset))
+                }
+                if (fsize + pb.size() > 1150 && any) { break }
                 // 拥塞窗口：本包累计字节不得超过剩余 cwnd（预留 ~64B 包头/AEAD）。
-                if (frames.size + frame.size + 64 > cwndLeft) {
+                if (pb.size() + fsize + 64 > cwndLeft) {
                     cwndBlocked = true
                     break
                 }
-                if (!rateAllow(Int64(frame.size))) {
+                if (!rateAllow(fsize)) {
                     rateBlocked = true
                     break
                 }
-                for (b in frame) { frames.add(b) }
+                pb.put(UInt8(kind))
+                pb.putVarint(UInt64(id))
+                if (offset > 0) {
+                    pb.putVarint(UInt64(offset))
+                }
+                pb.putVarint(UInt64(take))
+                let chunk = if (take > 0) { entry.data[entry.pos..(entry.pos + take)] } else {
+                    Array<Byte>(0, repeat: 0)
+                }
+                pb.putAll(chunk)
                 if (isNew) {
                     st.sendOffset += take
                     st.sent += take
                     connSent += take
                     let keep = Array<Byte>(take, repeat: 0)
-                    for (i in 0..take) { keep[i] = entry.data[entry.pos + i] }
+                    if (take > 0) {
+                        keep[0..take] = chunk
+                    }
                     st.outstanding.add(offset, SrvOutRef(keep, fin))
                 }
                 if (fin) {
@@ -1206,6 +1265,8 @@ public class QuicServerConn {
         }
         pumpTls()
         flushAcks()
+        // Tick 里的丢包判定与重传会改变在途字节，额度可能因此腾出。
+        sendWake.signal()
     }
 
     // ACK 一到就把腾出的窗口用掉，不必等 2ms 的 Tick。批 161 实测 L2 未因此变化
@@ -1236,7 +1297,8 @@ public class QuicServerConn {
             sendPending(2, false)
             guard += 1
             // 令牌/拥塞窗口耗尽：本轮不再空转（ACK 已随上一包带走）。
-            if (rateBlocked || cwndBlocked) { break }
+            // ackDeferred：纯 ACK 被节流推迟，本轮无事可做，继续转也只是空转。
+            if (rateBlocked || cwndBlocked || ackDeferred) { break }
         }
     }
 
@@ -1309,13 +1371,18 @@ public class QuicServerConn {
             let r = ReadStream(id)
             if (r.isSome()) { return r }
             if (IsClosed()) { return Some(Array<Byte>(0, repeat: 0)) }
-            sleep(Duration.millisecond * 2)
+            recvWake.wait(Duration.millisecond * 2)
         }
         return None
     }
 
-    public func StreamFin(id: Int64): Bool {
-        lock.lock()
+    // 应用层等流事件（新流 / 新数据 / FIN / 新数据报）用：取代固定 2ms 轮询。
+    // 等待侧不得持有本连接的状态锁。
+    public func WaitRecv(timeout: Duration): Unit {
+        recvWake.wait(timeout)
+    }
+
+    public func StreamFin(id: Int64): Bool {        lock.lock()
         try {
             if (let Some(st) <- streams.get(id)) {
                 return st.fin && st.recvData.Size() == 0
@@ -1364,7 +1431,7 @@ public class QuicServerConn {
                              peerMaxData - connSent - connQueued)
             if (credit <= 0) {
                 lock.unlock()
-                sleep(Duration.millisecond * 2)
+                sendWake.wait(Duration.millisecond * 2)
                 lock.lock()
                 rounds += 1
                 if (closed || appWrite.isNone() || rounds > writeWaitRounds) {
@@ -1489,6 +1556,8 @@ public class QuicServerConn {
         } finally {
             lock.unlock()
         }
+        recvWake.signal()
+        sendWake.signal()
         listener.Unregister(this)
     }
 

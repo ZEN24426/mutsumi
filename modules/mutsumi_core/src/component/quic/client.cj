@@ -98,6 +98,8 @@ public class QuicClient {
     // lock 只保护「解密 / 发送 / 连接状态」。收侧的 receiveFrom 会阻塞到 receiveTimeout，
     // 把它留在 lock 里，出站线程的 WriteStream/ReadStream 就得排队等它。
     private let recvMux: Mutex = Mutex()
+    // 事件唤醒（取代 2ms 轮询）：流有新数据/FIN 时叫醒 hy2 上层的读等待。
+    private let recvWake: Wakeup = Wakeup()
     private var lastRecvMs: Int64 = 0
     private var ackPending2: Bool = false
     private var lastAckSentMs: Int64 = 0
@@ -255,6 +257,8 @@ public class QuicClient {
         } finally {
             lock.unlock()
         }
+        // 关闭后让阻塞在读侧的线程立刻退出，而不是各自睡满 2ms。
+        recvWake.signal()
     }
 
 
@@ -722,6 +726,8 @@ public class QuicClient {
                 ackPending2 = false
             }
         }
+        // 本包可能带来流数据 / FIN / 新数据报：叫醒阻塞在读侧的线程。
+        recvWake.signal()
     }
 
     // 乱序 CRYPTO：只追加连续部分；重复/重叠字节丢弃。
@@ -845,12 +851,10 @@ public class QuicClient {
         let space = spaces[level]
         // ACK 只进本批第一个包
         var hasAck = false
-        let ackBytes = ArrayList<Byte>()
+        var ackBytes = Array<Byte>(0, repeat: 0)
         if (space.ackRanges.size > 0) {
             if (let Some(ack) <- space.BuildAckFrame(UInt64(0), false)) {
-                for (b in ack) {
-                    ackBytes.add(b)
-                }
+                ackBytes = ack
                 hasAck = true
             }
         }
@@ -861,81 +865,70 @@ public class QuicClient {
         let queue = pendingFrames[level]
         var inflight = inflightBytes()
         var first = true
+        // 队列消费游标：只在整轮末尾出队一次。旧实现每发一包就把剩余队列整份重建，
+        // 8MB 上传按 1024B 切帧 ≈ 8192 帧 × 逐包重建 ⇒ O(n²)，实测上行塌到 0.8 MB/s。
+        var head: Int64 = 0
         while (true) {
-            let frames = ArrayList<Byte>()
+            let pb = PacketBuf(QuicMaxPacketBytes)
             if (first) {
-                for (b in ackBytes) {
-                    frames.add(b)
-                }
+                pb.putAll(ackBytes)
             }
             var hasData = false
             var taken: Int64 = 0
-            while (taken < Int64(queue.size)) {
-                let f = queue[taken]
+            while (head + taken < Int64(queue.size)) {
+                let f = queue[head + taken]
                 // 首帧无条件进（已编码的帧不再切分），其余按预算整帧判定，
                 // 否则包会攒到 1200 + 1024，真实链路上吃 IP 分片。
-                if (frames.size > 0 && frames.size + Int64(f.size) > QuicMaxPacketBytes) {
+                if (pb.size() > 0 && pb.size() + Int64(f.size) > QuicMaxPacketBytes) {
                     break
                 }
-                for (b in f) {
-                    frames.add(b)
-                }
+                pb.putAll(f)
                 taken += 1
                 hasData = true
             }
-            if (hasData && !congestion.CanSend(inflight, frames.size + 64)) {
+            if (hasData && !congestion.CanSend(inflight, pb.size() + 64)) {
                 break
             }
             if (level == 0 && padInitial && first) {
                 // 客户端 Initial 至少 1200 字节（含 IP/UDP 由链路保证，这里按 QUIC 包）
                 var overhead: Int64 = 1 + 4 + 1 + dcid.size + 1 + scid.size + 2 + 2 + 4 + 16
-                var need = 1280 - overhead - frames.size
+                var need = 1280 - overhead - pb.size()
                 while (need > 0) {
-                    frames.add(0)
+                    pb.put(0)
                     need -= 1
                 }
             }
-            if (frames.size == 0) {
-                return
+            if (pb.size() == 0) {
+                break
             }
             let pn = space.NextPacketNumber()
+            let frames = pb.view()
             var packet = Array<Byte>(0, repeat: 0)
             if (level == 0) {
                 if (let Some(k) <- initialKeys) {
                     packet = SealLongPacket(0xc0, UInt32(1), dcid, scid, Array<Byte>(0, repeat: 0), pn,
-                        frames.toArray(), k)
+                        frames, k)
                 }
             } else if (level == 1) {
                 if (let Some(k) <- hsWrite) {
                     packet = SealLongPacket(0xe0, UInt32(1), dcid, scid, Array<Byte>(0, repeat: 0), pn,
-                        frames.toArray(), k)
+                        frames, k)
                 }
             } else {
                 if (let Some(k) <- appWrite) {
-                    packet = SealShortPacket(dcid, pn, frames.toArray(), k, writeKeyPhase)
+                    packet = SealShortPacket(dcid, pn, frames, k, writeKeyPhase)
                 }
             }
             if (packet.size == 0) {
                 // 密钥缺失（本函数入口已各自挡过）或封装失败：不要把帧留在"已发出"的错觉里
-                return
+                break
             }
-            if (taken > 0) {
-                // ArrayList.remove(index) 在这版 SDK 里只匹配 Range 重载，改用「取余 + 重建」
-                let rest = ArrayList<Array<Byte>>()
-                var j = taken
-                while (j < Int64(queue.size)) {
-                    rest.add(queue[j])
-                    j += 1
-                }
-                queue.clear()
-                for (f in rest) {
-                    queue.add(f)
-                }
-            }
+            // 本包确实发出去了才推进游标：拥塞窗口挡住的那批帧必须原样留在队列里。
+            head += taken
             // ACK-only 包不是 ack-eliciting：不计入在途/拥塞窗口，也不等待其 ACK。
             let ackEliciting = hasData || (padInitial && level == 0)
             if (ackEliciting) {
-                space.sent.add(pn, SentPacket(pn, NowUs(), true, packet.size, frames.toArray()))
+                space.sent.add(pn, SentPacket(pn, NowUs(), true, packet.size, frames))
                 inflight += packet.size
             }
             if (level == 2 && hasAck && first) {
@@ -944,11 +937,13 @@ public class QuicClient {
             }
             sendUdp(packet)
             first = false
-            if (Int64(queue.size) == 0) {
-                return
+            if (head >= Int64(queue.size)) {
+                break
             }
         }
+        dropQueued(queue, head)
     }
+
 
     public func OpenStream(): Int64 {
         lock.lock()
@@ -1195,6 +1190,18 @@ public class QuicClient {
 
     public func Poll(): Unit {
         drive(PollQuicDrain, false)
+    }
+
+    // 阻塞式驱动：给后台收包线程用。recvMux 上排队（而不是 tryLock 后立刻返回再空转），
+    // 拿到后阻塞在 socket 的 receiveTimeout 上——收侧阻塞期间不持状态锁，出站线程照常发包。
+    // 与 Poll() 的区别正是 hy2 后台循环此前必须靠 2ms sleep 规避的那个自旋争锁。
+    public func PollBlocking(): Unit {
+        drive(PollQuicDrain, true)
+    }
+
+    // 读侧事件等待：上层用它取代固定 2ms 轮询。
+    public func WaitRecv(timeout: Duration): Unit {
+        recvWake.wait(timeout)
     }
 
     private func retransmitExpired(): Unit {
