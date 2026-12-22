@@ -1,63 +1,171 @@
-# miaomeng — mihomo 内核的仓颉（Cangjie）实现
+# mutsumi — 模块化仓颉（Cangjie）代理微内核
 
-A Cangjie-language implementation of the [mihomo](https://github.com/MetaCubeX/mihomo)
-(Clash Meta) proxy kernel.
+`mutsumi` 是一个用 **Cangjie（仓颉）1.0.6** 编写的模块化代理微内核，基于 [mihomo](https://github.com/MetaCubeX/mihomo)（Clash Meta）逐协议移植并对齐行为。项目采用 9 模块 `cjpm` workspace 架构，拆分为核心数据面 **`mutsumi_*`** 与独立控制面 **`mortis_ctl`**。
 
-> **License / 许可**：本项目按 mihomo 的行为逐协议移植（derivative work），
-> 上游以 **GPL-3.0** 发布，因此本仓库同样以 **GPL-3.0** 授权，版权与许可证声明见
-> [`LICENSE`](LICENSE)。上游：Copyright (C) MetaCubeX and mihomo contributors.
+> **License / 许可**：本项目是 mihomo 的衍生作品（derivative work），上游以 **GPL-3.0** 发布，因此本仓库同样以 **GPL-3.0** 授权，详见 [`LICENSE`](LICENSE)。上游版权：Copyright (C) MetaCubeX and mihomo contributors.
 
-## 目标 / Goal
+---
 
-不是"照着写一个代理"，而是**与上游逐字节对齐**：同一个配置、同一段流量，
-在真实上游进程面前互通，错误文案逐字一致。每条协议都以 Go 侧为 oracle 做
-字节级对拍，并保留可复跑的回归。
+## 核心特性
 
-## 已覆盖的协议 / Protocol coverage
+- **微内核模块化分层**：从单体 `src/` 拆分为 9 个无环静态库模块（**493 个 `.cj` 文件 / 129,428 行**），数据面与控制面解耦，可被外部 CLI 或宿主程序按 `path` 依赖集成。
+- **无锁读侧快照（RuntimeSnapshot）**：`mutsumi_core.tunnel` 的 `ResolveMetadata` 与注册表访问器走不可变快照读取，写侧（`UpdateRules` / `UpdateProxies` / `UpdateListeners` / `UpdateSniffer` / `SetMode` / `SetSniffing`）仍持锁原子换表，容器 getter 返回拷贝，避免就地修改污染全局态。
+- **纯仓颉传输与安全栈**：内置 TLS 1.2/1.3、ECH、uTLS 指纹表、REALITY 双向、QUIC/H3、HTTP/2、WebSocket、smux/sing-mux 等组件。
+- **完整控制面（`mortis_ctl`）**：提供与 Clash/mihomo 兼容的 REST API 与 WebSocket 推流（含断连取消探针与 RFC6455 Ping/Pong/Close 控制帧处理）、配置热重载、信号泵（`SIGHUP` / `SIGINT` / `SIGTERM`）及 Linux `iptables` TProxy 配置面。
 
-| 方向 | 已实现 |
+---
+
+## 模块架构
+
+本仓库是纯静态库 workspace（各模块均为 `output-type = "static"`），依赖严格无环（DAG）：
+
+```mermaid
+flowchart TD
+    mortis_ctl["mortis_ctl (控制面: config / hub / entry / executor / route)"]
+    mutsumi_inbound["mutsumi_inbound (入站适配与监听)"]
+    mutsumi_outbound["mutsumi_outbound (出站适配 / 代理组 / Provider)"]
+    mutsumi_proto["mutsumi_proto (协议传输层)"]
+    mutsumi_core["mutsumi_core (tunnel / dns / rules / component / ntp)"]
+    mutsumi_schema["mutsumi_schema (yaml / json / structure / convert)"]
+    mutsumi_contract["mutsumi_contract (constant / context / callback)"]
+    mutsumi_log["mutsumi_log (log)"]
+    mutsumi_base["mutsumi_base (common 工具 / crypto / net / signal / sync)"]
+
+    mortis_ctl --> mutsumi_inbound
+    mortis_ctl --> mutsumi_outbound
+    mortis_ctl --> mutsumi_core
+    mortis_ctl --> mutsumi_schema
+    mortis_ctl --> mutsumi_contract
+    mortis_ctl --> mutsumi_log
+    mortis_ctl --> mutsumi_base
+
+    mutsumi_inbound --> mutsumi_proto
+    mutsumi_outbound --> mutsumi_proto
+    mutsumi_inbound --> mutsumi_core
+    mutsumi_outbound --> mutsumi_core
+    mutsumi_inbound --> mutsumi_schema
+    mutsumi_outbound --> mutsumi_schema
+
+    mutsumi_proto --> mutsumi_core
+    mutsumi_proto --> mutsumi_contract
+    mutsumi_proto --> mutsumi_log
+    mutsumi_proto --> mutsumi_base
+
+    mutsumi_core --> mutsumi_schema
+    mutsumi_core --> mutsumi_contract
+    mutsumi_core --> mutsumi_log
+    mutsumi_core --> mutsumi_base
+
+    mutsumi_schema --> mutsumi_log
+    mutsumi_schema --> mutsumi_base
+    mutsumi_contract --> mutsumi_base
+    mutsumi_log --> mutsumi_base
+```
+
+| 模块 | 文件数 | 体积 | 主要职责 | 直接依赖 |
+|---|---:|---:|---|---|
+| `mutsumi_base` | 94 | 710.5 KB | 底层基础设施：`arc` / `atomic` / `buf` / `crypto` / `dnsmsg` / `hpack` / `net` / `netip` / `lru` / `pool` / `signal` / `singleflight` / `sockopt` 等 | 无 |
+| `mutsumi_log` | 4 | 14.1 KB | 日志接口与订阅分发 | `mutsumi_base` |
+| `mutsumi_contract` | 22 | 68.3 KB | 跨层契约：`constant`、`constant.provider`、`constant.sniffer`、`context`、`common.callback` | `mutsumi_base` |
+| `mutsumi_schema` | 11 | 251.0 KB | `yaml`、`json`、`structure` 编解码与订阅/配置 `convert` | `mutsumi_base`, `mutsumi_log` |
+| `mutsumi_core` | 156 | 1,457.4 KB | `tunnel`（含 `statistic`）、`dns`、`rules`（含 `provider`/`logic`）、`ntp`、`component`（`tls`/`ech`/`quic`/`http2`/`tun`/`sniffer`/`fakeip`/`geodata`/`mmdb`/`resolver`/`dialer`/`profile` 等） | `base`, `contract`, `log`, `schema` |
+| `mutsumi_proto` | 63 | 805.5 KB | 协议传输实现（`shadowsocks`/`ssr`/`vmess`/`vless`/`trojan`/`hysteria2`/`tuic`/`anytls`/`snell`/`trusttunnel`/`ssh`/`gost`/`shadowtls`/`simpleobfs`/`v2rayplugin`/`smux`/`uot`/`socks4`/`socks5`/`gun`） | `base`, `contract`, `core`, `log` |
+| `mutsumi_outbound` | 38 | 363.3 KB | 出站适配器、代理组（`selector`/`urltest`/`fallback`/`loadbalance`）与 Proxy Provider | `base`, `contract`, `core`, `log`, `proto`, `schema` |
+| `mutsumi_inbound` | 76 | 421.7 KB | 入站适配器、监听配置与各类 Inbound Listener | `base`, `contract`, `core`, `log`, `proto`, `schema` |
+| `mortis_ctl` | 29 | 369.7 KB | 控制面：配置解析（`config`）、运行装配与 `iptables`（`hub.executor`）、CLI 入口与信号泵（`hub.entry`）、REST/WS 控制接口（`hub.route`） | 以上全部 7 个模块 |
+
+> **命名与布局说明**：受 `cjpm 1.0.6` 约束，workspace 成员需在根 [`cjpm.toml`](cjpm.toml) 中显式列出（不支持 glob），模块名不能含 `.` 或 `-`（故采用下划线 `mutsumi_base` / `mortis_ctl`），且每个包含子包的目录必须有占位 `.cj` 文件。
+
+---
+
+## 协议与能力覆盖
+
+| 类别 | 已实现模块/协议 |
 |---|---|
-| 出站 | shadowsocks(2022-blake3 / AEAD / classic) · vless · vmess · trojan · hysteria2 · tuic v5 · anytls · snell v1–v6 · gost-relay(over WS) · simple-obfs · v2ray-plugin · shadow-tls v1/v2/v3 |
-| 入站 | http · socks · mixed · redir · tproxy · tun · shadowsocks(2022 + 多用户) · vless · vmess · trojan · hysteria2(含 realm) · tuic · anytls · snell · reality · shadow-tls |
-| 传输/安全 | TLS 1.2/1.3 纯仓颉记录层与握手状态机 · uTLS 指纹表（17 个 ClientHelloID 字节级复现）· REALITY 双向 · QUIC/H3 · WebSocket(含 0-RTT 早期数据) · mux |
-| 规则/内核 | 配置解析 · 地理数据(远端下载 + ETag) · 嗅探 · fake-ip DNS 池 ·  provider/代理组调度 · REST API(control panel) · 信号热重载 · TUN |
+| **出站（Outbound）** | `direct` · `reject` · `dns` · `http` · `socks5` · `shadowsocks` · `shadowsocksr` · `vmess` · `vless` · `trojan` · `hysteria2` · `tuic` · `anytls` · `snell` · `ssh` · `trusttunnel` · `gost_relay` · `rematch` · `singmux`（另含 `reality_opts` / `tls_client`） |
+| **入站（Inbound）** | `http` · `socks` · `mixed` · `redir` · `tunnel` · `shadowsocks` · `vmess` · `vless` · `trojan` · `hysteria2` · `tuic` · `anytls` · `snell` · `reality` · `trusttunnel` · `auth`（另含 `listener.inner` / `listener.shadowtls` / `component.tun`） |
+| **代理组与调度** | `selector` · `urltest` · `fallback` · `loadbalance` · Proxy Provider · Rule Provider |
+| **传输与安全** | TLS 1.2/1.3 · ECH · uTLS · REALITY · QUIC/H3 · HTTP/2 · WebSocket · `smux` · `uot` · `shadowtls` · `simpleobfs` · `v2rayplugin` · `gun` |
+| **规则引擎** | `domain` · `ip` · `geoip` · `geosite` · `ipasn` · `process` · `simple` · `logic` · `provider` · `wrapper` |
+| **DNS 与网络组件** | `dns` 栈 · `fakeip` · `hosts` · `sniffer` · `mmdb` · `geodata` · `dhcp` · `ntp` · `nat` · `ratelimit` · `mptcp` |
 
-## 结构 / Layout
+---
 
-```
-src/
-  adapter/{inbound,outbound}/   出入站适配层与协议选项解析
-  transport/                    各协议传输层（shadowtls / snell / hysteria2 / gost / …）
-  listener/                     入站监听与配置
-  component/tls/                纯仓颉 TLS：记录层、1.3 状态机、指纹表、REALITY
-  common/{crypto,net}/          算法（BLAKE2b/3、Argon2id…）与连接抽象
-  hub/                          REST 控制接口
-  dns/  rule/  profile/  …      解析、规则、订阅
-cjpm.toml                       包定义（output-type = static）
-```
+## 构建与集成
 
-## 构建 / Build
+### 环境要求
 
-需要 [Cangjie SDK](https://github.com/cang-lang)（本项目在 1.2.1 / SDK 26.0 上开发）。
+- **Cangjie SDK 1.0.6**（所有模块 `cjpm.toml` 均固定 `cjc-version = "1.0.6"`）
+
+### 构建内核静态库
 
 ```sh
 source <cangjie-sdk>/envsetup.sh
-cjpm build                       # 产物在 target/release/
+cjpm build
 ```
 
-Linux x86_64 之外的目标（如 `aarch64-linux-ohos`）用
-`cjpm build --target aarch64-linux-ohos`，需设置 `DEVECO_OH_NATIVE_HOME`。
+产物位于 `target/release/`（静态库 `.a` 文件）。
 
-## 验证方式 / How it is verified
+### 在外部宿主工程中接入
 
-回归工程与内核源码分开维护：数百个用例直接对拍 Go 侧生成的向量、
-在真上游进程（mihomo / uTLS / gost / hysteria 等）双向打流量，并把
-"上游会打印什么日志、返回什么错误串"也写成断言。任何改动都要跑过
-同一构建的连续三轮全量才算完成。
+本仓库不包含 `main()`，需要由外部可执行工程通过 `path` 依赖引入 9 个模块（按需引用），并在 `main()` 中调用 `mortis_ctl.hub.entry`：
 
-## 状态 / Status
+```cangjie
+import mortis_ctl.hub.entry
 
-仍在按批次推进，逐条对齐上游 post-v1.19.35 的变更；
-未尽项（ECH 客户端、Mieru/Sudoku 入站、WireGuard/SSH 等长尾出站、
-v3 数据面吞吐、无根证书库下的严格校验等）尚未在这里逐条列出，
-后续会补一份 parity 清单。
+main(argv: Array<String>): Int64 {
+    // 必须在 main 的第一条语句调用，确保信号掩码贴在线程组组长上
+    entry.ArmSignals()
+    return Int64(entry.Main(argv))
+}
+```
+
+### CLI 参数与环境变量（`mortis_ctl.hub.entry`）
+
+支持与 mihomo 一致的常用参数与 `CLASH_*` 环境变量覆盖：
+
+- `-d <dir>` / `CLASH_HOME_DIR`：工作目录
+- `-f <file>` / `CLASH_CONFIG_FILE`：配置文件路径
+- `-config <base64>` / `CLASH_CONFIG_STRING`：内联配置字符串
+- `-age-secret-key <key>` / `CLASH_AGE_SECRET_KEY`：age 解密密钥参数
+- `-ext-ui <dir>` / `CLASH_OVERRIDE_EXTERNAL_UI_DIR`：外部面板静态目录
+- `-ext-ctl <addr>` / `CLASH_OVERRIDE_EXTERNAL_CONTROLLER`：REST/WS 控制监听地址
+- `-ext-ctl-tls <addr>` / `CLASH_OVERRIDE_EXTERNAL_CONTROLLER_TLS`：TLS 控制监听地址
+- `-ext-ctl-unix <path>` / `CLASH_OVERRIDE_EXTERNAL_CONTROLLER_UNIX`：Unix Socket 控制地址
+- `-ext-ctl-pipe <path>` / `CLASH_OVERRIDE_EXTERNAL_CONTROLLER_PIPE`：Windows Named Pipe 参数（**未移植**）
+- `-ext-ctl-routing-mark <n>` / `CLASH_OVERRIDE_EXTERNAL_CONTROLLER_ROUTING_MARK`：控制面 routing mark
+- `-secret <token>` / `CLASH_OVERRIDE_SECRET`：API 鉴权密钥
+- `-post-up <cmd>` / `-post-down <cmd>`：启动/退出钩子参数（**未移植，仅告警**）
+- `-m`：启用 geodata 模式
+- `-v`：输出版本信息
+- `-t`：仅校验配置文件
+
+---
+
+## 控制面 REST / WS 接口（`mortis_ctl.hub.route`）
+
+- 基础与监控：`GET /` · `GET /version` · `GET /logs`（支持 WS 与 `?format=structured`）· `GET /traffic`（支持 WS）· `GET /memory`（支持 WS）
+- 配置与控制：`/configs` · `/restart` · `/upgrade` · `/cache` · `/storage` · `/dns`
+- 代理与规则：`/proxies` · `/group` · `/rules` · `/connections`（支持 WS）· `/providers/proxies` · `/providers/rules`
+- 静态面板：`GET /ui` · `GET /ui/*`
+- 可选：`dohRouter()`（DoH 路由挂载）
+- **支持监听方式**：HTTP、HTTPS/TLS、Unix Socket；支持 CORS 与 Bearer/WS `token` 鉴权。
+
+---
+
+## 已知差异与待办
+
+全仓目前保留 **265 处 `[-]` 移植差异声明**（详见各文件头部注释与 [`PROGRESS.md`](PROGRESS.md)），主要包括：
+
+- **控制面未移植项**：Windows Named Pipe 控制器、`/debug`（`pprof` / `FreeOSMemory`）、子命令 `convert-ruleset` / `generate` / `age`、`post-up` / `post-down` 脚本、`maxprocs`、GeoAutoUpdate 定时器。
+- **HTTP pipelining**：`httpserver.cj` 中断连探针在 HTTP pipelining 场景下可能抢读下一个请求体（当前面板客户端不使用 pipelining）。
+- **UDP 阻塞风险**：`mutsumi_core/src/tunnel/connection.cj` 中 `ResolveUDP` 可能长时间阻塞 `Process` 循环（代码内已有 `TODO` 标注）。
+- **快照代际语义**：`tunnel.ResolveMetadata` 入口单次 load 快照，`Rematch` 重扫使用同一代规则表，配置重载对**下一条连接**生效。
+- **模块拆分留白**：`resolve` / `geo` / `profile` 暂合入 `mutsumi_core`，后续若需独立拆包，需反向 4 条包级依赖边。
+
+---
+
+## 相关文档
+
+- [`PROGRESS.md`](PROGRESS.md)：微内核拆包、编译基线、缺陷修复批次（M1–M6）与 `cjpm` / Cangjie 1.0.6 踩坑记录。
+- [`LICENSE`](LICENSE)：GNU General Public License v3.0。
