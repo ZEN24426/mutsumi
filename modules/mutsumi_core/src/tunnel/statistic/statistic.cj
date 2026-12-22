@@ -1,0 +1,469 @@
+package mutsumi_core.tunnel.statistic
+
+// 对齐 mihomo tunnel/statistic（manager.go + tracker.go）。
+// 差异：
+//   - Go 的包级 init（DefaultManager + go handle()）改为顶层 let 初始化 +
+//     spawn 后台 ticker（Cangjie 顶层初始化器支持表达式求值）；
+//   - os.Getpid 由调用方/宿主注入或以 /proc/self 探测——std 无 getpid，
+//     Memory() 首次调用时延迟扫描 /proc/self/stat（即本进程，Linux 下
+//     /proc/self 恒指向当前进程，无需 pid）；
+//   - TrackerInfo 的原子字段直接暴露 AtomicInt64。
+
+import std.collection.ArrayList
+import std.fs
+import std.sync.AtomicInt64
+import std.time.DateTime
+
+import mutsumi_base.common.atomic
+import mutsumi_base.common.buf
+import mutsumi_base.common.context
+import mutsumi_base.common.net
+import mutsumi_base.common.utils
+import mutsumi_base.common.xsync
+import mutsumi_core.component.memory
+import mutsumi_contract.constant
+
+// Tracker：连接追踪器（TCP/UDP 通用）。
+public interface Tracker {
+    func ID(): String
+    func Info(): TrackerInfo
+}
+
+// TrackerInfo：单连接统计信息。
+public class TrackerInfo {
+    public let UUID: utils.UUID
+    public let Metadata: constant.Metadata
+    public let UploadTotal: AtomicInt64
+    public let DownloadTotal: AtomicInt64
+    public let Start: DateTime
+    public var Chain: constant.Chain
+    public var ProviderChain: constant.Chain
+    public var Rule: String
+    public var RulePayload: String
+
+    public init(uuid: utils.UUID, metadata: constant.Metadata, uploadTotal: Int64, downloadTotal: Int64,
+        start: DateTime, chain: constant.Chain, providerChain: constant.Chain) {
+        this.UUID = uuid
+        this.Metadata = metadata
+        this.UploadTotal = atomic.NewInt64(uploadTotal)
+        this.DownloadTotal = atomic.NewInt64(downloadTotal)
+        this.Start = start
+        this.Chain = chain
+        this.ProviderChain = providerChain
+        this.Rule = ""
+        this.RulePayload = ""
+    }
+}
+
+// Snapshot：全局统计快照。
+public class Snapshot {
+    public let DownloadTotal: Int64
+    public let UploadTotal: Int64
+    public let Connections: Array<TrackerInfo>
+    public let Memory: UInt64
+
+    public init(downloadTotal: Int64, uploadTotal: Int64, connections: Array<TrackerInfo>, mem: UInt64) {
+        this.DownloadTotal = downloadTotal
+        this.UploadTotal = uploadTotal
+        this.Connections = connections
+        this.Memory = mem
+    }
+}
+
+public class Manager {
+    let connections = xsync.New<String, Tracker>()
+    let uploadTemp: AtomicInt64 = atomic.NewInt64(0)
+    let downloadTemp: AtomicInt64 = atomic.NewInt64(0)
+    let uploadBlip: AtomicInt64 = atomic.NewInt64(0)
+    let downloadBlip: AtomicInt64 = atomic.NewInt64(0)
+    let uploadTotal: AtomicInt64 = atomic.NewInt64(0)
+    let downloadTotal: AtomicInt64 = atomic.NewInt64(0)
+    var mem: UInt64 = 0
+
+    public init() {
+    }
+
+    public func Join(c: Tracker): Unit {
+        connections.Store(c.ID(), c)
+    }
+
+    public func Leave(c: Tracker): Unit {
+        connections.Delete(c.ID())
+    }
+
+    public func Get(id: String): Option<Tracker> {
+        return connections.Load(id)
+    }
+
+    public func Range(f: (Tracker) -> Bool): Unit {
+        connections.Range({ _: String, value: Tracker => f(value) })
+    }
+
+    public func PushUploaded(size: Int64): Unit {
+        uploadTemp.fetchAdd(size)
+        uploadTotal.fetchAdd(size)
+    }
+
+    public func PushDownloaded(size: Int64): Unit {
+        downloadTemp.fetchAdd(size)
+        downloadTotal.fetchAdd(size)
+    }
+
+    public func Now(): (Int64, Int64) {
+        return (uploadBlip.load(), downloadBlip.load())
+    }
+
+    public func Total(): (Int64, Int64) {
+        return (uploadTotal.load(), downloadTotal.load())
+    }
+
+    public func Memory(): UInt64 {
+        updateMemory()
+        return mem
+    }
+
+    public func MakeSnapshot(): Snapshot {
+        let list = ArrayList<TrackerInfo>()
+        Range({ c: Tracker =>
+            list.add(c.Info())
+            true
+        })
+        return Snapshot(downloadTotal.load(), uploadTotal.load(), list.toArray(), mem)
+    }
+
+    public func ResetStatistic(): Unit {
+        uploadTemp.store(0)
+        uploadBlip.store(0)
+        uploadTotal.store(0)
+        downloadTemp.store(0)
+        downloadBlip.store(0)
+        downloadTotal.store(0)
+    }
+
+    func updateMemory(): Unit {
+        // /proc/self/stat 即本进程（std 无 getpid）
+        match (getSelfMemoryInfo()) {
+            case Some(stat) =>
+                mem = stat.RSS
+            case None =>
+                ()
+        }
+    }
+
+    func handle(): Unit {
+        while (true) {
+            sleep(Duration.second)
+            uploadBlip.store(uploadTemp.swap(0))
+            downloadBlip.store(downloadTemp.swap(0))
+        }
+    }
+}
+
+// getSelfMemoryInfo：读 /proc/self/statm（std 无 getpid，
+// Linux /proc/self 恒指向当前进程）。
+func getSelfMemoryInfo(): Option<memory.MemoryInfoStat> {
+    let bytes: Array<Byte>
+    try {
+        bytes = fs.File.readFrom("/proc/self/statm")
+    } catch (e: Exception) {
+        return None
+    }
+    let fields = String.fromUtf8(bytes).split(" ")
+    if (fields.size < 2) {
+        return None
+    }
+    var vms: UInt64 = 0
+    var rss: UInt64 = 0
+    for (i in 0..2) {
+        var v: UInt64 = 0
+        var ok = true
+        for (c in fields[i].toArray()) {
+            if (c < 48 || c > 57) {
+                ok = false
+                break
+            }
+            v = v * 10 + UInt64(c - 48)
+        }
+        if (!ok) {
+            return None
+        }
+        if (i == 0) {
+            vms = v
+        } else {
+            rss = v
+        }
+    }
+    return Some(memory.MemoryInfoStat(rss * 4096, vms * 4096))
+}
+
+// ---- TCP tracker ----
+
+public class TCPTracker <: Tracker & constant.Conn {
+    let conn: constant.Conn
+    let info: TrackerInfo
+    let manager: Manager
+    let pushToManager: Bool
+
+    init(conn: constant.Conn, manager: Manager, info: TrackerInfo, pushToManager: Bool) {
+        this.conn = conn
+        this.manager = manager
+        this.info = info
+        this.pushToManager = pushToManager
+    }
+
+    public func ID(): String {
+        return info.UUID.toString()
+    }
+
+    public func Info(): TrackerInfo {
+        return info
+    }
+
+    public func Read(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
+        let (n, err) = conn.Read(b, offset, length)
+        if (pushToManager) {
+            manager.PushDownloaded(n)
+        }
+        info.DownloadTotal.fetchAdd(n)
+        return (n, err)
+    }
+
+    public func ReadBuffer(buffer: buf.Buffer): Option<Exception> {
+        let err = conn.ReadBuffer(buffer)
+        let download = Int64(buffer.Len())
+        if (pushToManager) {
+            manager.PushDownloaded(download)
+        }
+        info.DownloadTotal.fetchAdd(download)
+        return err
+    }
+
+    public func Write(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
+        let (n, err) = conn.Write(b, offset, length)
+        if (pushToManager) {
+            manager.PushUploaded(n)
+        }
+        info.UploadTotal.fetchAdd(n)
+        return (n, err)
+    }
+
+    public func WriteBuffer(buffer: buf.Buffer): Option<Exception> {
+        let upload = Int64(buffer.Len())
+        let err = conn.WriteBuffer(buffer)
+        if (pushToManager) {
+            manager.PushUploaded(upload)
+        }
+        info.UploadTotal.fetchAdd(upload)
+        return err
+    }
+
+    public func Close(): Unit {
+        manager.Leave(this)
+        conn.Close()
+    }
+
+    public func Upstream(): Any {
+        return conn
+    }
+
+    public func ReaderReplaceable(): Bool {
+        return conn.ReaderReplaceable()
+    }
+
+    public func WriterReplaceable(): Bool {
+        return conn.WriterReplaceable()
+    }
+
+    public func LocalAddr(): net.Addr {
+        return conn.LocalAddr()
+    }
+
+    public func RemoteAddr(): net.Addr {
+        return conn.RemoteAddr()
+    }
+
+    public func SetDeadline(t: Int64): Unit {
+        conn.SetDeadline(t)
+    }
+
+    public func SetReadDeadline(t: Int64): Unit {
+        conn.SetReadDeadline(t)
+    }
+
+    public func SetWriteDeadline(t: Int64): Unit {
+        conn.SetWriteDeadline(t)
+    }
+
+    public func Chains(): constant.Chain {
+        return info.Chain
+    }
+
+    public func ProviderChains(): constant.Chain {
+        return info.ProviderChain
+    }
+
+    public func AppendToChains(adapter: constant.ProxyAdapter): Unit {
+        conn.AppendToChains(adapter)
+    }
+
+    public func RemoteDestination(): String {
+        return conn.RemoteDestination()
+    }
+}
+
+public func NewTCPTracker(conn: constant.Conn, manager: Manager, metadata: constant.Metadata,
+    rule: Option<constant.Rule>, uploadTotal: Int64, downloadTotal: Int64, pushToManager: Bool): TCPTracker {
+    metadata.RemoteDst = conn.RemoteDestination()
+
+    let info = TrackerInfo(utils.NewUUIDV4(), metadata, uploadTotal, downloadTotal,
+        DateTime.now(), conn.Chains(), conn.ProviderChains())
+
+    if (pushToManager) {
+        if (uploadTotal > 0) {
+            manager.PushUploaded(uploadTotal)
+        }
+        if (downloadTotal > 0) {
+            manager.PushDownloaded(downloadTotal)
+        }
+    }
+
+    if (rule.isSome()) {
+        info.Rule = rule.getOrThrow().RuleType().toString()
+        info.RulePayload = rule.getOrThrow().Payload()
+    }
+
+    let t = TCPTracker(conn, manager, info, pushToManager)
+    manager.Join(t)
+    return t
+}
+
+// ---- UDP tracker ----
+
+public class UDPTracker <: Tracker & constant.PacketConn {
+    let conn: constant.PacketConn
+    let info: TrackerInfo
+    let manager: Manager
+    let pushToManager: Bool
+
+    init(conn: constant.PacketConn, manager: Manager, info: TrackerInfo, pushToManager: Bool) {
+        this.conn = conn
+        this.manager = manager
+        this.info = info
+        this.pushToManager = pushToManager
+    }
+
+    public func ID(): String {
+        return info.UUID.toString()
+    }
+
+    public func Info(): TrackerInfo {
+        return info
+    }
+
+    public func ReadFrom(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, net.Addr, Option<Exception>) {
+        let (n, addr, err) = conn.ReadFrom(buffer, offset, length)
+        if (pushToManager) {
+            manager.PushDownloaded(n)
+        }
+        info.DownloadTotal.fetchAdd(n)
+        return (n, addr, err)
+    }
+
+    public func WaitReadFrom(): net.WaitReadFromResult {
+        let r = conn.WaitReadFrom()
+        let download = Int64(r.Data.size)
+        if (pushToManager) {
+            manager.PushDownloaded(download)
+        }
+        info.DownloadTotal.fetchAdd(download)
+        return r
+    }
+
+    public func WriteTo(buffer: Array<Byte>, offset: Int64, length: Int64, addr: net.Addr): (Int64, Option<Exception>) {
+        let (n, err) = conn.WriteTo(buffer, offset, length, addr)
+        if (pushToManager) {
+            manager.PushUploaded(n)
+        }
+        info.UploadTotal.fetchAdd(n)
+        return (n, err)
+    }
+
+    public func Close(): Unit {
+        manager.Leave(this)
+        conn.Close()
+    }
+
+    public func Upstream(): Any {
+        return conn
+    }
+
+    public func LocalAddr(): net.Addr {
+        return conn.LocalAddr()
+    }
+
+    public func SetDeadline(t: Int64): Unit {
+        conn.SetDeadline(t)
+    }
+
+    public func SetReadDeadline(t: Int64): Unit {
+        conn.SetReadDeadline(t)
+    }
+
+    public func SetWriteDeadline(t: Int64): Unit {
+        conn.SetWriteDeadline(t)
+    }
+
+    public func Chains(): constant.Chain {
+        return info.Chain
+    }
+
+    public func ProviderChains(): constant.Chain {
+        return info.ProviderChain
+    }
+
+    public func AppendToChains(adapter: constant.ProxyAdapter): Unit {
+        conn.AppendToChains(adapter)
+    }
+
+    public func RemoteDestination(): String {
+        return conn.RemoteDestination()
+    }
+
+    public func ResolveUDP(ctx: context.Context, metadata: constant.Metadata): Unit {
+        conn.ResolveUDP(ctx, metadata)
+    }
+}
+
+public func NewUDPTracker(conn: constant.PacketConn, manager: Manager, metadata: constant.Metadata,
+    rule: Option<constant.Rule>, uploadTotal: Int64, downloadTotal: Int64, pushToManager: Bool): UDPTracker {
+    metadata.RemoteDst = conn.RemoteDestination()
+
+    let info = TrackerInfo(utils.NewUUIDV4(), metadata, uploadTotal, downloadTotal,
+        DateTime.now(), conn.Chains(), conn.ProviderChains())
+
+    if (pushToManager) {
+        if (uploadTotal > 0) {
+            manager.PushUploaded(uploadTotal)
+        }
+        if (downloadTotal > 0) {
+            manager.PushDownloaded(downloadTotal)
+        }
+    }
+
+    if (rule.isSome()) {
+        info.Rule = rule.getOrThrow().RuleType().toString()
+        info.RulePayload = rule.getOrThrow().Payload()
+    }
+
+    let ut = UDPTracker(conn, manager, info, pushToManager)
+    manager.Join(ut)
+    return ut
+}
+
+// DefaultManager：全局统计管理器（顶层初始化 + 后台 ticker）。
+public let DefaultManager = Manager()
+
+// 启动 1s ticker（对齐 Go init 中 go handle()）。
+let _ = spawn {
+    DefaultManager.handle()
+}

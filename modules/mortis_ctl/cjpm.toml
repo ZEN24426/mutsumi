@@ -1,0 +1,16 @@
+[package]
+cjc-version = "1.0.6"
+name = "mortis_ctl"
+description = "mutsumi microkernel module mortis_ctl"
+version = "0.1.0"
+output-type = "static"
+compile-option = "-O2"
+
+[dependencies]
+mutsumi_base = { path = "../mutsumi_base" }
+mutsumi_contract = { path = "../mutsumi_contract" }
+mutsumi_core = { path = "../mutsumi_core" }
+mutsumi_inbound = { path = "../mutsumi_inbound" }
+mutsumi_log = { path = "../mutsumi_log" }
+mutsumi_outbound = { path = "../mutsumi_outbound" }
+mutsumi_schema = { path = "../mutsumi_schema" }

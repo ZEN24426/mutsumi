@@ -1,0 +1,527 @@
+package mutsumi_core.component.quic
+
+// RFC 9000 §19 QUIC 帧编解码（客户端互操作所需子集）。
+// 覆盖 Hysteria2/quic-go 常见帧：PADDING/PING/ACK/CRYPTO/STREAM/MAX_*/
+// BLOCKED/CONNECTION_CLOSE/HANDSHAKE_DONE/DATAGRAM。
+
+import std.collection.ArrayList
+
+public let FramePadding: Int64 = 0x00
+public let FramePing: Int64 = 0x01
+public let FrameAck: Int64 = 0x02
+public let FrameAckEcn: Int64 = 0x03
+public let FrameResetStream: Int64 = 0x04
+public let FrameStopSending: Int64 = 0x05
+public let FrameCrypto: Int64 = 0x06
+public let FrameNewToken: Int64 = 0x07
+public let FrameStream: Int64 = 0x08
+public let FrameMaxData: Int64 = 0x10
+public let FrameMaxStreamData: Int64 = 0x11
+public let FrameMaxStreamsBidi: Int64 = 0x12
+public let FrameMaxStreamsUni: Int64 = 0x13
+public let FrameDataBlocked: Int64 = 0x14
+public let FrameStreamDataBlocked: Int64 = 0x15
+public let FrameStreamsBlockedBidi: Int64 = 0x16
+public let FrameStreamsBlockedUni: Int64 = 0x17
+public let FrameNewConnectionId: Int64 = 0x18
+public let FrameRetireConnectionId: Int64 = 0x19
+public let FramePathChallenge: Int64 = 0x1a
+public let FramePathResponse: Int64 = 0x1b
+public let FrameConnectionClose: Int64 = 0x1c
+public let FrameConnectionCloseApp: Int64 = 0x1d
+public let FrameHandshakeDone: Int64 = 0x1e
+public let FrameDatagram: Int64 = 0x30
+public let FrameDatagramLen: Int64 = 0x31
+
+public class AckRange {
+    public let start: Int64
+    public let end: Int64
+
+    public init(start: Int64, end: Int64) {
+        this.start = start
+        this.end = end
+    }
+}
+
+public class QuicFrame {
+    public let kind: Int64
+    public var ackDelay: UInt64 = 0
+    public var ackRanges: ArrayList<AckRange> = ArrayList<AckRange>()
+    public var streamId: Int64 = 0
+    public var offset: Int64 = 0
+    public var fin: Bool = false
+    public var hasLength: Bool = true
+    public var data: Array<Byte> = Array<Byte>(0, repeat: 0)
+    public var errorCode: UInt64 = 0
+    public var frameType: UInt64 = 0
+    public var reason: String = ""
+    public var maxValue: UInt64 = 0
+    public var connectionId: Array<Byte> = Array<Byte>(0, repeat: 0)
+    public var statelessResetToken: Array<Byte> = Array<Byte>(0, repeat: 0)
+    public var token: Array<Byte> = Array<Byte>(0, repeat: 0)
+
+    public init(kind: Int64) {
+        this.kind = kind
+    }
+}
+
+public func EncodeAckFrame(ranges: ArrayList<AckRange>, ackDelay: UInt64, ecn: Bool): Array<Byte> {
+    let out = ArrayList<Byte>()
+    out.add(UInt8(if (ecn) { FrameAckEcn } else { FrameAck }))
+    if (ranges.size == 0) {
+        // 非法调用：至少一个区间；编码为空 ACK 由调用方保证。
+        AppendVarint(0, out)
+        AppendVarint(0, out)
+        AppendVarint(1, out)
+        AppendVarint(0, out)
+        return out.toArray()
+    }
+    let largest = ranges[0]
+    AppendVarint(UInt64(largest.end), out)
+    AppendVarint(ackDelay, out)
+    AppendVarint(UInt64(ranges.size - 1), out)
+    AppendVarint(UInt64(largest.end - largest.start), out)
+    var i: Int64 = 1
+    while (i < ranges.size) {
+        let prev = ranges[i - 1]
+        let cur = ranges[i]
+        // 缺口 = 前一区间起点 - 当前区间终点 - 2
+        AppendVarint(UInt64(prev.start - cur.end - 2), out)
+        AppendVarint(UInt64(cur.end - cur.start), out)
+        i += 1
+    }
+    if (ecn) {
+        AppendVarint(0, out) // ECT0
+        AppendVarint(0, out) // ECT1
+        AppendVarint(0, out) // CE
+    }
+    return out.toArray()
+}
+
+public func EncodeStreamFrame(streamId: Int64, offset: Int64, data: Array<Byte>, fin: Bool,
+    withLength: Bool): Array<Byte> {
+    let out = ArrayList<Byte>()
+    var kind = FrameStream
+    if (fin) {
+        kind |= 0x01
+    }
+    if (withLength) {
+        kind |= 0x02
+    }
+    if (offset > 0) {
+        kind |= 0x04
+    }
+    out.add(UInt8(kind))
+    AppendVarint(UInt64(streamId), out)
+    if (offset > 0) {
+        AppendVarint(UInt64(offset), out)
+    }
+    if (withLength) {
+        AppendVarint(UInt64(data.size), out)
+    }
+    for (b in data) {
+        out.add(b)
+    }
+    return out.toArray()
+}
+
+public func EncodeCryptoFrame(offset: Int64, data: Array<Byte>): Array<Byte> {
+    let out = ArrayList<Byte>()
+    out.add(UInt8(FrameCrypto))
+    AppendVarint(UInt64(offset), out)
+    AppendVarint(UInt64(data.size), out)
+    for (b in data) {
+        out.add(b)
+    }
+    return out.toArray()
+}
+
+public func EncodeDatagramFrame(data: Array<Byte>, withLength: Bool): Array<Byte> {
+    let out = ArrayList<Byte>()
+    out.add(UInt8(if (withLength) { FrameDatagramLen } else { FrameDatagram }))
+    if (withLength) {
+        AppendVarint(UInt64(data.size), out)
+    }
+    for (b in data) {
+        out.add(b)
+    }
+    return out.toArray()
+}
+
+public func EncodeConnectionClose(errorCode: UInt64, frameType: UInt64, reason: String, app: Bool): Array<Byte> {
+    let out = ArrayList<Byte>()
+    out.add(UInt8(if (app) { FrameConnectionCloseApp } else { FrameConnectionClose }))
+    AppendVarint(errorCode, out)
+    if (!app) {
+        AppendVarint(frameType, out)
+    }
+    AppendVarint(UInt64(reason.toArray().size), out)
+    for (b in reason.toArray()) {
+        out.add(b)
+    }
+    return out.toArray()
+}
+
+public func EncodeMaxStreamDataFrame(streamId: Int64, limit: UInt64): Array<Byte> {
+    let out = ArrayList<Byte>()
+    AppendVarint(UInt64(FrameMaxStreamData), out)
+    AppendVarint(UInt64(streamId), out)
+    AppendVarint(limit, out)
+    return out.toArray()
+}
+
+public func EncodeEmptyFrame(kind: Int64): Array<Byte> {
+    let out = ArrayList<Byte>()
+    AppendVarint(UInt64(kind), out)
+    return out.toArray()
+}
+
+public func EncodeVarintFrame(kind: Int64, value: UInt64): Array<Byte> {
+    let out = ArrayList<Byte>()
+    out.add(UInt8(kind))
+    AppendVarint(value, out)
+    return out.toArray()
+}
+
+public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Exception>) {
+    let frames = ArrayList<QuicFrame>()
+    var pos: Int64 = 0
+    while (pos < payload.size) {
+        let typeOpt = ReadVarint(payload, pos)
+        if (typeOpt.isNone()) {
+            return (frames, Some(QUICException("truncated frame type")))
+        }
+        let (rawType, p0) = typeOpt.getOrThrow()
+        pos = p0
+        let kind = Int64(rawType)
+        if (kind == FramePadding) {
+            // 连续 PADDING 合并为一个帧记录，减少对象分配
+            while (pos < payload.size && payload[pos] == 0) {
+                pos += 1
+            }
+            frames.add(QuicFrame(FramePadding))
+            continue
+        }
+        let frame = QuicFrame(kind)
+        if (kind == FramePing || kind == FrameHandshakeDone) {
+            frames.add(frame)
+            continue
+        }
+        if (kind == FrameAck || kind == FrameAckEcn) {
+            let largestOpt = ReadVarint(payload, pos)
+            if (largestOpt.isNone()) {
+                return (frames, Some(QUICException("bad ack largest")))
+            }
+            let (largest, p1) = largestOpt.getOrThrow()
+            pos = p1
+            let delayOpt = ReadVarint(payload, pos)
+            if (delayOpt.isNone()) {
+                return (frames, Some(QUICException("bad ack delay")))
+            }
+            let (delay, p2) = delayOpt.getOrThrow()
+            pos = p2
+            let countOpt = ReadVarint(payload, pos)
+            if (countOpt.isNone()) {
+                return (frames, Some(QUICException("bad ack count")))
+            }
+            let (rangeCount, p3) = countOpt.getOrThrow()
+            pos = p3
+            let firstOpt = ReadVarint(payload, pos)
+            if (firstOpt.isNone()) {
+                return (frames, Some(QUICException("bad ack first range")))
+            }
+            let (firstRange, p4) = firstOpt.getOrThrow()
+            pos = p4
+            let largestI = Int64(largest)
+            let firstI = Int64(firstRange)
+            if (firstI > largestI) {
+                return (frames, Some(QUICException("invalid ack range")))
+            }
+            frame.ackDelay = delay
+            frame.ackRanges.add(AckRange(largestI - firstI, largestI))
+            var prevStart = largestI - firstI
+            var n: UInt64 = 0
+            while (n < rangeCount) {
+                let gapOpt = ReadVarint(payload, pos)
+                if (gapOpt.isNone()) {
+                    return (frames, Some(QUICException("bad ack gap")))
+                }
+                let (gap, p5) = gapOpt.getOrThrow()
+                pos = p5
+                let lenOpt = ReadVarint(payload, pos)
+                if (lenOpt.isNone()) {
+                    return (frames, Some(QUICException("bad ack range length")))
+                }
+                let (rlen, p6) = lenOpt.getOrThrow()
+                pos = p6
+                let end = prevStart - Int64(gap) - 2
+                let start = end - Int64(rlen)
+                if (end < 0 || start < 0) {
+                    return (frames, Some(QUICException("invalid ack gap")))
+                }
+                frame.ackRanges.add(AckRange(start, end))
+                prevStart = start
+                n += 1
+            }
+            if (kind == FrameAckEcn) {
+                var e: Int64 = 0
+                while (e < 3) {
+                    let ecnOpt = ReadVarint(payload, pos)
+                    if (ecnOpt.isNone()) {
+                        return (frames, Some(QUICException("bad ack ecn")))
+                    }
+                    let (_, pe) = ecnOpt.getOrThrow()
+                    pos = pe
+                    e += 1
+                }
+            }
+            frames.add(frame)
+            continue
+        }
+        if (kind == FrameCrypto) {
+            let offOpt = ReadVarint(payload, pos)
+            if (offOpt.isNone()) {
+                return (frames, Some(QUICException("bad crypto offset")))
+            }
+            let (off, p1) = offOpt.getOrThrow()
+            pos = p1
+            let lenOpt = ReadVarint(payload, pos)
+            if (lenOpt.isNone()) {
+                return (frames, Some(QUICException("bad crypto length")))
+            }
+            let (dlen, p2) = lenOpt.getOrThrow()
+            pos = p2
+            if (pos + Int64(dlen) > payload.size) {
+                return (frames, Some(QUICException("truncated crypto data")))
+            }
+            frame.offset = Int64(off)
+            frame.data = payload[pos..pos + Int64(dlen)]
+            pos += Int64(dlen)
+            frames.add(frame)
+            continue
+        }
+        if (kind >= FrameStream && kind <= 0x0f) {
+            // STREAM 帧类型低 3 位：OFF(0x04) LEN(0x02) FIN(0x01)
+            let fin = (kind & 0x01) != 0
+            let hasLen = (kind & 0x02) != 0
+            let hasOff = (kind & 0x04) != 0
+            let sidOpt = ReadVarint(payload, pos)
+            if (sidOpt.isNone()) {
+                return (frames, Some(QUICException("bad stream id")))
+            }
+            let (sid, p1) = sidOpt.getOrThrow()
+            pos = p1
+            var off: UInt64 = 0
+            if (hasOff) {
+                let offOpt = ReadVarint(payload, pos)
+                if (offOpt.isNone()) {
+                    return (frames, Some(QUICException("bad stream offset")))
+                }
+                let (o, p2) = offOpt.getOrThrow()
+                off = o
+                pos = p2
+            }
+            var dlen: Int64 = 0
+            if (hasLen) {
+                let lenOpt = ReadVarint(payload, pos)
+                if (lenOpt.isNone()) {
+                    return (frames, Some(QUICException("bad stream length")))
+                }
+                let (l, p3) = lenOpt.getOrThrow()
+                dlen = Int64(l)
+                pos = p3
+            } else {
+                dlen = payload.size - pos
+            }
+            if (pos + dlen > payload.size) {
+                return (frames, Some(QUICException("truncated stream data")))
+            }
+            frame.streamId = Int64(sid)
+            frame.offset = Int64(off)
+            frame.fin = fin
+            frame.hasLength = hasLen
+            frame.data = payload[pos..pos + dlen]
+            pos += dlen
+            frames.add(frame)
+            continue
+        }
+        if (kind == FrameDatagram || kind == FrameDatagramLen) {
+            if (kind == FrameDatagramLen) {
+                let lenOpt = ReadVarint(payload, pos)
+                if (lenOpt.isNone()) {
+                    return (frames, Some(QUICException("bad datagram length")))
+                }
+                let (l, p1) = lenOpt.getOrThrow()
+                pos = p1
+                if (pos + Int64(l) > payload.size) {
+                    return (frames, Some(QUICException("truncated datagram")))
+                }
+                frame.data = payload[pos..pos + Int64(l)]
+                pos += Int64(l)
+            } else {
+                frame.data = payload[pos..payload.size]
+                pos = payload.size
+            }
+            frames.add(frame)
+            continue
+        }
+        if (kind == FrameNewToken) {
+            let lenOpt = ReadVarint(payload, pos)
+            if (lenOpt.isNone()) {
+                return (frames, Some(QUICException("bad new token length")))
+            }
+            let (tl, p1) = lenOpt.getOrThrow()
+            pos = p1
+            if (pos + Int64(tl) > payload.size) {
+                return (frames, Some(QUICException("truncated new token")))
+            }
+            frame.token = payload[pos..pos + Int64(tl)]
+            pos += Int64(tl)
+            frames.add(frame)
+            continue
+        }
+        if (kind == FrameConnectionClose || kind == FrameConnectionCloseApp) {
+            let codeOpt = ReadVarint(payload, pos)
+            if (codeOpt.isNone()) {
+                return (frames, Some(QUICException("bad close code")))
+            }
+            let (code, p1) = codeOpt.getOrThrow()
+            pos = p1
+            frame.errorCode = code
+            if (kind == FrameConnectionClose) {
+                let ftOpt = ReadVarint(payload, pos)
+                if (ftOpt.isNone()) {
+                    return (frames, Some(QUICException("bad close frame type")))
+                }
+                let (ft, p2) = ftOpt.getOrThrow()
+                frame.frameType = ft
+                pos = p2
+            }
+            let rlOpt = ReadVarint(payload, pos)
+            if (rlOpt.isNone()) {
+                return (frames, Some(QUICException("bad close reason length")))
+            }
+            let (rl, p3) = rlOpt.getOrThrow()
+            pos = p3
+            if (pos + Int64(rl) > payload.size) {
+                return (frames, Some(QUICException("truncated close reason")))
+            }
+            frame.reason = String.fromUtf8(payload[pos..pos + Int64(rl)])
+            pos += Int64(rl)
+            frames.add(frame)
+            continue
+        }
+        if (kind == FrameResetStream) {
+            let a = ReadVarint(payload, pos)
+            if (a.isNone()) {
+                return (frames, Some(QUICException("bad reset stream")))
+            }
+            let (sid, p1) = a.getOrThrow()
+            pos = p1
+            let b = ReadVarint(payload, pos)
+            if (b.isNone()) {
+                return (frames, Some(QUICException("bad reset error")))
+            }
+            let (ec, p2) = b.getOrThrow()
+            pos = p2
+            let c = ReadVarint(payload, pos)
+            if (c.isNone()) {
+                return (frames, Some(QUICException("bad reset final size")))
+            }
+            let (fs, p3) = c.getOrThrow()
+            pos = p3
+            frame.streamId = Int64(sid)
+            frame.errorCode = ec
+            frame.maxValue = fs
+            frames.add(frame)
+            continue
+        }
+        if (kind == FrameStopSending) {
+            let a = ReadVarint(payload, pos)
+            if (a.isNone()) {
+                return (frames, Some(QUICException("bad stop sending")))
+            }
+            let (sid, p1) = a.getOrThrow()
+            pos = p1
+            let b = ReadVarint(payload, pos)
+            if (b.isNone()) {
+                return (frames, Some(QUICException("bad stop error")))
+            }
+            let (ec, p2) = b.getOrThrow()
+            pos = p2
+            frame.streamId = Int64(sid)
+            frame.errorCode = ec
+            frames.add(frame)
+            continue
+        }
+        if (kind == FrameNewConnectionId) {
+            let seqOpt = ReadVarint(payload, pos)
+            if (seqOpt.isNone()) {
+                return (frames, Some(QUICException("bad new cid seq")))
+            }
+            let (seq, p1) = seqOpt.getOrThrow()
+            pos = p1
+            let retireOpt = ReadVarint(payload, pos)
+            if (retireOpt.isNone()) {
+                return (frames, Some(QUICException("bad retire prior")))
+            }
+            let (retire, p2) = retireOpt.getOrThrow()
+            pos = p2
+            if (pos >= payload.size) {
+                return (frames, Some(QUICException("bad new cid length")))
+            }
+            let cidLen = Int64(payload[pos])
+            pos += 1
+            if (cidLen < 1 || cidLen > 20 || pos + cidLen + 16 > payload.size) {
+                return (frames, Some(QUICException("bad new cid")))
+            }
+            frame.maxValue = seq
+            frame.offset = Int64(retire)
+            frame.connectionId = payload[pos..pos + cidLen]
+            pos += cidLen
+            frame.statelessResetToken = payload[pos..pos + 16]
+            pos += 16
+            frames.add(frame)
+            continue
+        }
+        if (kind == FrameRetireConnectionId || kind == FramePathChallenge || kind == FramePathResponse) {
+            let vOpt = ReadVarint(payload, pos)
+            if (vOpt.isNone()) {
+                return (frames, Some(QUICException("bad frame varint")))
+            }
+            let (v, p1) = vOpt.getOrThrow()
+            frame.maxValue = v
+            pos = p1
+            if (kind != FrameRetireConnectionId) {
+                if (pos + 8 > payload.size) {
+                    return (frames, Some(QUICException("truncated path token")))
+                }
+                frame.token = payload[pos..pos + 8]
+                pos += 8
+            }
+            frames.add(frame)
+            continue
+        }
+        // 其余单 varint 帧：MAX_DATA/MAX_STREAM_DATA/MAX_STREAMS/BLOCKED 等
+        let firstVal = ReadVarint(payload, pos)
+        if (firstVal.isNone()) {
+            return (frames, Some(QUICException("bad varint frame ${kind}")))
+        }
+        let (v1, p1) = firstVal.getOrThrow()
+        pos = p1
+        if (kind == FrameMaxStreamData || kind == FrameStreamDataBlocked) {
+            frame.streamId = Int64(v1)
+            let second = ReadVarint(payload, pos)
+            if (second.isNone()) {
+                return (frames, Some(QUICException("bad stream varint frame")))
+            }
+            let (v2, p2) = second.getOrThrow()
+            frame.maxValue = v2
+            pos = p2
+        } else {
+            frame.maxValue = v1
+        }
+        frames.add(frame)
+    }
+    return (frames, None)
+}

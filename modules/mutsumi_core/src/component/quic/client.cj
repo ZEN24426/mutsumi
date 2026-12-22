@@ -1,0 +1,1242 @@
+package mutsumi_core.component.quic
+
+// 纯仓颉 QUIC 客户端（握手最小闭环）：
+// - UDP + Initial/Handshake 包保护（AES-128-GCM）
+// - OpenSSL QUIC-TLS 完成 TLS 1.3，CRYPTO 帧双向搬运
+// - ACK 生成、包号空间、乱序 CRYPTO 重组
+// 流/1-RTT 数据面与 H3 在后续文件中使用本连接。
+
+import std.collection.{ArrayList, HashMap}
+import std.net.{IPAddress, IPSocketAddress, UdpSocket}
+import std.sync.Mutex
+import std.time.DateTime
+
+import mutsumi_base.common.crypto.{blake2b, cryptoRand}
+
+// 与 TransportParams 中通告的初始窗口一致（QUIC 流量控制上限）。
+let AppStreamWindow: Int64 = 16777216
+let AppConnWindow: Int64 = 67108864
+// 一轮 Poll 最多收 512 个数据报（与旧的 drain 上限同），但处理时每 32 个放一次状态锁，
+// 免得整轮解密/发送压在一个临界区里（实测旧形态平均持锁 11.8ms、峰值 457ms）。
+let PollQuicDrain: Int64 = 512
+let PollQuicChunk: Int64 = 32
+// 一个 QUIC 包内的帧明文字节预算（加头 + AEAD tag 后约 1240B，不超 1280 的链路 MTU 下限），
+// 以及 WriteStream 单帧的切分粒度。旧形态没有这两个上限：整块用户数据编码成一个帧、
+// 所有待发帧再拼成一个包，拼出来的"包"实测到 16KB~200KB。
+let QuicMaxPacketBytes: Int64 = 1200
+let QuicMaxFrameBytes: Int64 = 1024
+
+public class QuicClientOptions {
+    public var serverName: String = ""
+    public var alpn: String = "h3"
+    public var verify: Bool = true
+    public var handshakeTimeoutMs: Int64 = 10000
+    public var idleTimeoutMs: UInt64 = 30000
+    public var obfsPassword: Array<Byte> = Array<Byte>(0, repeat: 0)
+    public var obfsType: String = "salamander"
+    public var geckoMinPacket: Int64 = 512
+    public var geckoMaxPacket: Int64 = 1200
+    public var brutalRateBps: Int64 = 0
+
+    public init() {
+    }
+}
+
+public class QuicStreamState {
+    public var seenAny: Bool = false
+    public var data: ByteQueue = ByteQueue()
+    public var recvOffset: Int64 = 0
+    public var fin: Bool = false
+    public var finOffset: Int64 = -1
+    public var closed: Bool = false
+    public var sendOffset: Int64 = 0
+    public var consumed: Int64 = 0
+    public var maxSent: Int64 = 0
+    public var pending: HashMap<Int64, Array<Byte>> = HashMap<Int64, Array<Byte>>()
+}
+
+public class QuicClient {
+    private let options: QuicClientOptions
+    private var sock: Option<UdpSocket> = None
+    private var serverAddr: IPSocketAddress = IPSocketAddress(IPAddress.parse("127.0.0.1"), UInt16(443))
+    private var tls: Option<QuicTlsClient> = None
+    private var dcid: Array<Byte> = Array<Byte>(0, repeat: 0)
+    private var scid: Array<Byte> = Array<Byte>(0, repeat: 0)
+    private var initialKeys: Option<PacketKeys> = None
+    private var serverInitialKeys: Option<PacketKeys> = None
+    private var hsRead: Option<PacketKeys> = None
+    private var hsWrite: Option<PacketKeys> = None
+    private var appRead: Option<PacketKeys> = None
+    private var appWrite: Option<PacketKeys> = None
+    private var appReadSecret: Array<Byte> = Array<Byte>(0, repeat: 0)
+    private var appWriteSecret: Array<Byte> = Array<Byte>(0, repeat: 0)
+    // RFC 9001 §6.1：key update 只更新 AEAD 密钥，header protection key 保持不变。
+    private var appReadHp: Array<Byte> = Array<Byte>(0, repeat: 0)
+    private var appWriteHp: Array<Byte> = Array<Byte>(0, repeat: 0)
+    private var readKeyPhase: Bool = false
+    private var recvDcidLen: Int64 = 0
+    private var writeKeyPhase: Bool = false
+    // level: 0=Initial, 1=Handshake, 2=Application
+    private let spaces: Array<PacketNumberSpace> = [PacketNumberSpace(), PacketNumberSpace(), PacketNumberSpace()]
+    private let cryptoRecv: Array<ArrayList<Byte>> = [ArrayList<Byte>(), ArrayList<Byte>(), ArrayList<Byte>()]
+    private let cryptoRecvOffset: Array<Int64> = [0, 0, 0]
+    private let cryptoSendOffset: Array<Int64> = [0, 0, 0]
+    private let cryptoPending: Array<HashMap<Int64, Array<Byte>>> = [
+        HashMap<Int64, Array<Byte>>(), HashMap<Int64, Array<Byte>>(), HashMap<Int64, Array<Byte>>()
+    ]
+    private var handshakeDone: Bool = false
+    private var closed: Bool = false
+    private var lastError: String = ""
+    private var transportParams: Array<Byte> = Array<Byte>(0, repeat: 0)
+    private let streams: HashMap<Int64, QuicStreamState> = HashMap<Int64, QuicStreamState>()
+    private var nextBidiStream: Int64 = 0
+    private var nextUniStream: Int64 = 2
+    private var connConsumed: Int64 = 0
+    private var connMaxSent: Int64 = 0
+    private let lock: Mutex = Mutex()
+    // 两层锁：recvMux 只串行「收」（含 recvBuf / Salamander / gecko 的每连接状态），
+    // lock 只保护「解密 / 发送 / 连接状态」。收侧的 receiveFrom 会阻塞到 receiveTimeout，
+    // 把它留在 lock 里，出站线程的 WriteStream/ReadStream 就得排队等它。
+    private let recvMux: Mutex = Mutex()
+    private var lastRecvMs: Int64 = 0
+    private var ackPending2: Bool = false
+    private var lastAckSentMs: Int64 = 0
+    private let newUni: ArrayList<Int64> = ArrayList<Int64>()
+    // 复用接收缓冲：每包新建 64KB 数组会带来巨大分配/清零开销。
+    private let recvBuf: Array<Byte> = Array<Byte>(65535, repeat: 0)
+
+    public init(options: QuicClientOptions) {
+        this.options = options
+    }
+
+    public func LastError(): String {
+        return lastError
+    }
+
+    public func IsHandshakeDone(): Bool {
+        return handshakeDone
+    }
+
+    public func IsClosed(): Bool {
+        lock.lock()
+        try {
+            if (closed) {
+                return true
+            }
+            // 服务端 10s keepalive + 30s idle；15s 无任何数据报即视为失效，触发适配层重连。
+            if (lastRecvMs > 0 && DateTime.now().toUnixTimeStamp().toMilliseconds() - lastRecvMs > 15000) {
+                closed = true
+                return true
+            }
+            return false
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    public func DcidLen(): Int64 {
+        return dcid.size
+    }
+
+    @OverflowWrapping
+    public func Dial(server: IPSocketAddress): Option<Exception> {
+        serverAddr = server
+        var random = Array<Byte>(16, repeat: 0)
+        for (i in 0..16) {
+            random[i] = UInt8((DateTime.now().toUnixTimeStamp().toMilliseconds() + i * 37) & 0xff)
+        }
+        // 随机化：OpenSSL RAND_bytes 未直接暴露，用时间+地址混合初值后 SHA256 扩展。
+        let seed = ArrayList<Byte>()
+        let now = DateTime.now().toUnixTimeStamp().toMilliseconds()
+        var x: UInt64 = UInt64(now) ^ UInt64(server.port)
+        var i: Int64 = 0
+        while (i < 32) {
+            x = x * 6364136223846793005 + 1442695040888963407
+            seed.add(UInt8((x >> 33) & 0xff))
+            i += 1
+        }
+        var firstDcid: Array<Byte>
+        try {
+            scid = cryptoRand(8)
+            firstDcid = cryptoRand(8)
+        } catch (_: Exception) {
+            scid = blake2b(seed.toArray(), 8)
+            firstDcid = blake2b(seed.toArray(), 8)
+        }
+        recvDcidLen = scid.size
+        dcid = firstDcid
+        initialKeys = Some(InitialClientKeys(firstDcid))
+        serverInitialKeys = Some(InitialServerKeys(firstDcid))
+        if (options.brutalRateBps > 0) {
+            congestion.ConfigureBrutal(options.brutalRateBps)
+        }
+        let tlsClient = QuicTlsClient(options.serverName, options.alpn, options.verify)
+        if (!tlsClient.Valid()) {
+            lastError = "tls bridge init failed"
+            return Some(Exception(lastError))
+        }
+        tls = Some(tlsClient)
+        let params = TransportParams()
+        params.maxIdleTimeoutMs = options.idleTimeoutMs
+        params.initialSourceConnectionId = scid
+        transportParams = params.Encode()
+        if (!tlsClient.SetTransportParams(transportParams)) {
+            lastError = "transport params rejected"
+            return Some(Exception(lastError))
+        }
+        try {
+            let s = UdpSocket(bindAt: IPSocketAddress(IPAddress.parse("0.0.0.0"), UInt16(0)))
+            s.bind()
+            try {
+                s.setSocketOptionIntNative(1, 8, IntNative(4 * 1024 * 1024))
+                s.setSocketOptionIntNative(1, 7, IntNative(4 * 1024 * 1024))
+            } catch (_: Exception) {}
+            s.receiveTimeout = Some(Duration.millisecond * 200)
+            sock = Some(s)
+        } catch (e: Exception) {
+            lastError = "udp socket: ${e.message}"
+            return Some(e)
+        }
+        if (tlsClient.Handshake() < 0) {
+            lastError = "tls handshake: ${tlsClient.LastError()}"
+            return Some(Exception(lastError))
+        }
+        let ch = tlsClient.TakeCrypto()
+        if (ch.size > 0) {
+            cryptoSendOffset[0] = 0
+            sendCrypto(0, ch)
+        }
+        sendPending(0, true)
+        let deadline = now + options.handshakeTimeoutMs
+        while (!handshakeDone && DateTime.now().toUnixTimeStamp().toMilliseconds() < deadline && !closed) {
+            // 逐包推进（limit=1）：服务端 Initial 里解出的握手密钥必须马上 pumpTls 装上，
+            // 同一批的后续 Handshake 包才解得开。攒批握手会永久停在第一轮 flight（实测）。
+            drive(1, true)
+        }
+        if (!handshakeDone) {
+            lastError = if (lastError != "") { lastError } else { "handshake timeout" }
+            return Some(Exception(lastError))
+        }
+        if (let Some(s) <- sock) {
+            s.receiveTimeout = Some(Duration.millisecond * 1)
+        }
+        return None
+    }
+
+    public func SetBrutalRate(rateBps: Int64): Unit {
+        lock.lock()
+        try {
+            if (rateBps > 0) {
+                congestion.ConfigureBrutal(rateBps)
+            } else {
+                congestion.DisableBrutal()
+            }
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    public func SetServer(addr: IPSocketAddress): Unit {
+        serverAddr = addr
+    }
+
+    public func Close(): Unit {
+        lock.lock()
+        try {
+            closed = true
+            if (let Some(s) <- sock) {
+                try { s.close() } catch (_: Exception) {}
+                sock = None
+            }
+            if (let Some(t) <- tls) {
+                t.Close()
+                tls = None
+            }
+        } finally {
+            lock.unlock()
+        }
+    }
+
+
+    private var saltCounter: UInt64 = 0
+    private var geckoMsgId: UInt8 = 0
+    private let geckoAssembler: GeckoAssembler = GeckoAssembler()
+    private let congestion: Congestion = Congestion()
+
+    @OverflowWrapping
+    func sendUdp(packet: Array<Byte>): Unit {
+        var wires = ArrayList<Array<Byte>>()
+        if (options.obfsPassword.size > 0) {
+            saltCounter += 1
+            let seed = ArrayList<Byte>()
+            let now = DateTime.now().toUnixTimeStamp().toMilliseconds()
+            var x = UInt64(now) ^ (saltCounter * 6364136223846793005)
+            var i: Int64 = 0
+            while (i < 64) {
+                x = x * 2862933555777941757 + 3037000493
+                seed.add(UInt8((x >> 29) & 0xff))
+                i += 1
+            }
+            if (options.obfsType == "gecko" && packet.size > 0 && (packet[0] & 0x80) != 0) {
+                geckoMsgId += 1
+                let fragments = GeckoFragment(packet, geckoMsgId, options.geckoMinPacket,
+                    options.geckoMaxPacket, 8, seed.toArray())
+                var fi: Int64 = 0
+                for (frag in fragments) {
+                    let saltInput = ArrayList<Byte>()
+                    for (b in seed.toArray()) {
+                        saltInput.add(b)
+                    }
+                    saltInput.add(UInt8(fi & 0xff))
+                    let salt = blake2b(saltInput.toArray(), 8)
+                    wires.add(SalamanderSeal(options.obfsPassword, frag, salt))
+                    fi += 1
+                }
+            } else {
+                let salt = blake2b(seed.toArray(), 8)
+                wires.add(SalamanderSeal(options.obfsPassword, packet, salt))
+            }
+        } else {
+            wires.add(packet)
+        }
+        if (let Some(s) <- sock) {
+            try {
+                for (wire in wires) {
+                    s.sendTo(serverAddr, wire)
+                }
+            } catch (e: Exception) {
+                lastError = "udp send: ${e.message}"
+            }
+        }
+    }
+
+    // RFC 5705 / TLS 1.3 exporter（TUIC v5 token 用）。
+    public func AcceptUniStream(): Option<Int64> {
+        lock.lock()
+        try {
+            if (newUni.size > 0) {
+                return Some(newUni.remove(at: 0))
+            }
+            return None
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    public func ExportKeyingMaterial(label: Array<Byte>, context: Array<Byte>,
+        length: Int64): Option<Array<Byte>> {
+        // tls 由收包线程在锁内改写，快照后在锁外做导出（叶锁不嵌套）。
+        lock.lock()
+        let t = this.tls
+        lock.unlock()
+        match (t) {
+            case Some(x) => return x.ExportKeyingMaterial(label, context, length)
+            case None => return None
+        }
+    }
+
+    // SendDatagram / TakeDatagrams 与 spawn 出去的 Poll 线程（hysteria2/tuic 客户端）
+    // 共享 pendingFrames/inboundDatagrams，必须与其余公开入口一样持锁：
+    // 一边 add 一边 iterate+clear 会让 size 与 backing buffer 脱节（IndexOutOfBounds/段错误）。
+    // Go 侧对应 quic-go datagram_queue.go 的 sendMx/rcvMx。
+    public func SendDatagram(payload: Array<Byte>): Bool {
+        lock.lock()
+        try {
+            if (closed || appWrite.isNone()) {
+                return false
+            }
+            pendingFrames[2].add(EncodeDatagramFrame(payload, true))
+            sendPending(2, false)
+            return true
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    public func TakeDatagrams(): ArrayList<Array<Byte>> {
+        lock.lock()
+        try {
+            let out = ArrayList<Array<Byte>>()
+            for (d in inboundDatagrams) {
+                out.add(d)
+            }
+            inboundDatagrams.clear()
+            return out
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    // Cangjie 的 arr[a..b] 是别名视图而非复制（实测改 a[0] 后 s[0] 同步变）。
+    // 收包侧所有数据报共用 recvBuf，所以入 batch 前必须逐字节复制，否则后一次
+    // receiveFrom 会覆写前面已收的数据报。
+    private func copyBytes(v: Array<Byte>): Array<Byte> {
+        let out = Array<Byte>(Int64(v.size), repeat: 0)
+        var i: Int64 = 0
+        while (i < Int64(v.size)) {
+            out[i] = v[i]
+            i += 1
+        }
+        return out
+    }
+
+    private func recvInto(s: UdpSocket, buf: Array<Byte>): Option<Int64> {
+        try {
+            let (_, n) = s.receiveFrom(buf)
+            return Some(n)
+        } catch (_: Exception) {
+            return None
+        }
+    }
+
+    // 收包阶段：UDP 收取 + obfs 解封 + gecko 重组，把完整 QUIC 数据报塞进 batch。
+    // 调用方必须已持 recvMux（recvBuf / Salamander / geckoAssembler 都由这份锁保护），
+    // 但不得持状态锁——这段会阻塞到 receiveTimeout。
+    // 返回收到的 UDP 数据报个数（含解封失败、gecko 未组齐的包）：旧 Poll 的 drained 就是这个口径，
+    // 且 lastRecvMs 也要由「收到包」而非「组出完整数据报」驱动，否则 gecko 分片期会被误判空闲。
+    private func receiveLocked(batch: ArrayList<Array<Byte>>, limit: Int64): Int64 {
+        var recv: Int64 = 0
+        let so = peekSock()
+        if (let Some(s) <- so) {
+            let buf = recvBuf
+            while (Int64(batch.size) < limit) {
+                if (let Some(n) <- recvInto(s, buf)) {
+                    if (n <= 0) {
+                        return recv
+                    }
+                    recv += 1
+                    let raw = buf[0..n]
+                    if (options.obfsPassword.size > 0) {
+                        // SalamanderOpen 自己新建输出数组，raw 只是入参视图
+                        if (let Some(opened) <- SalamanderOpen(options.obfsPassword, raw)) {
+                            if (options.obfsType == "gecko" && opened.size > 0 && (opened[0] & 0x80) != 0) {
+                                let now = DateTime.now().toUnixTimeStamp().toMilliseconds()
+                                if (let Some(full) <- geckoAssembler.Accept(opened, now)) {
+                                    batch.add(full)
+                                }
+                            } else {
+                                batch.add(opened)
+                            }
+                        }
+                        continue
+                    }
+                    if (options.obfsType == "gecko" && raw.size > 0 && (raw[0] & 0x80) != 0) {
+                        let now = DateTime.now().toUnixTimeStamp().toMilliseconds()
+                        if (let Some(full) <- geckoAssembler.Accept(raw, now)) {
+                            batch.add(full)
+                        }
+                        continue
+                    }
+                    batch.add(copyBytes(raw))
+                } else {
+                    return recv
+                }
+            }
+        }
+        return recv
+    }
+
+    // 解析一个 UDP 数据报内可能合并的多个 QUIC 包。
+    private func processDatagram(data: Array<Byte>): Unit {
+        var pos: Int64 = 0
+        while (pos < data.size && !closed) {
+            let first = data[pos]
+            if ((first & 0x80) == 0) {
+                if (let Some(k) <- appRead) {
+                    let sliced = data[pos..data.size]
+                    let lengths = [recvDcidLen, 0, 4, 8, 12, 16, 20]
+                    var decodedPn: Option<Int64> = None
+                    var decodedFrames: Array<Byte> = Array<Byte>(0, repeat: 0)
+                    var usedLen = recvDcidLen
+                    for (lenTry in lengths) {
+                        let (pp, ee) = OpenShortPacket(sliced, lenTry, k, spaces[2].largestReceived)
+                        if (ee.isNone()) {
+                            decodedPn = Some(pp.packetNumber)
+                            decodedFrames = pp.frames
+                            usedLen = lenTry
+                            break
+                        }
+                        if (appReadSecret.size > 0) {
+                            let nextReadSecret = ExpandLabel(appReadSecret, "quic ku", 32)
+                            let nextRead = phaseKeys(nextReadSecret, appReadHp)
+                            let (p2, e2) = OpenShortPacket(sliced, lenTry, nextRead,
+                                spaces[2].largestReceived)
+                            if (e2.isNone()) {
+                                appReadSecret = nextReadSecret
+                                appRead = Some(nextRead)
+                                readKeyPhase = !readKeyPhase
+                                if (appWriteSecret.size > 0) {
+                                    appWriteSecret = ExpandLabel(appWriteSecret, "quic ku", 32)
+                                    appWrite = Some(phaseKeys(appWriteSecret, appWriteHp))
+                                    writeKeyPhase = !writeKeyPhase
+                                }
+                                decodedPn = Some(p2.packetNumber)
+                                decodedFrames = p2.frames
+                                usedLen = lenTry
+                                break
+                            }
+                        }
+                    }
+                    if (decodedPn.isSome()) {
+                        recvDcidLen = usedLen
+                        let rpn = decodedPn.getOrThrow()
+                        handlePacket(2, decodedFrames, rpn)
+                        return
+                    }
+                    let (p1, e1) = OpenShortPacket(sliced, recvDcidLen, k, spaces[2].largestReceived)
+                    lastError = e1.getOrThrow().message
+                    return
+                }
+                return
+            }
+            if (data.size - pos < 7) {
+                return
+            }
+            let version = (UInt32(data[pos + 1]) << 24) | (UInt32(data[pos + 2]) << 16) |
+                (UInt32(data[pos + 3]) << 8) | UInt32(data[pos + 4])
+            let typeBits = (first >> 4) & 0x03
+            var p = pos + 5
+            let dcidLen = Int64(data[p]); p += 1
+            if (p + dcidLen > data.size) { return }
+            let packetDcid = data[p..p + dcidLen]; p += dcidLen
+            let scidLen = Int64(data[p]); p += 1
+            if (p + scidLen > data.size) { return }
+            let packetScid = data[p..p + scidLen]; p += scidLen
+            if (version == 0) {
+                lastError = "version negotiation not supported"
+                return
+            }
+            if (typeBits == 3) {
+                // Retry：token 到包尾前 16B 完整性标签；记录并重发 Initial。
+                if (data.size - p < 16) { return }
+                let token = data[p..data.size - 16]
+                if (packetScid.size > 0) {
+                    dcid = CopyBytes(packetScid)
+                }
+                // 重新派生 Initial 密钥并使用 Retry token。
+                initialKeys = Some(InitialClientKeys(dcid))
+                serverInitialKeys = Some(InitialServerKeys(dcid))
+                sendInitialWithToken(token)
+                return
+            }
+            if (typeBits == 0) {
+                let tokenLenOpt = ReadVarint(data, p)
+                if (tokenLenOpt.isNone()) { return }
+                let (tokenLen, p1) = tokenLenOpt.getOrThrow()
+                p = p1 + Int64(tokenLen)
+            }
+            let lenOpt = ReadVarint(data, p)
+            if (lenOpt.isNone()) { return }
+            let (payloadLen, p2) = lenOpt.getOrThrow()
+            p = p2
+            let end = p + Int64(payloadLen)
+            if (end > data.size) { return }
+            if (typeBits == 2) {
+                if (let Some(k) <- hsRead) {
+                    let (hp, err) = OpenLongPacket(data[pos..end], k, spaces[1].largestReceived)
+                    if (err.isSome()) {
+                        lastError = err.getOrThrow().message
+                        return
+                    }
+                    // 服务端 SCID（可能为空）成为后续 DCID
+                    dcid = hp.scid
+                    handlePacket(1, hp.frames, hp.packetNumber)
+                }
+            } else if (typeBits == 0) {
+                if (let Some(k) <- serverInitialKeys) {
+                    let (hp, err) = OpenLongPacket(data[pos..end], k, spaces[0].largestReceived)
+                    if (err.isSome()) {
+                        lastError = err.getOrThrow().message
+                        return
+                    }
+                    dcid = hp.scid
+                    handlePacket(0, hp.frames, hp.packetNumber)
+                }
+            }
+            pos = end
+        }
+    }
+
+    private func handlePacket(level: Int64, payload: Array<Byte>, pn: Int64): Unit {
+        if (spaces[level].Contains(pn)) {
+            return
+        }
+        let (frames, err) = DecodeFrames(payload)
+        if (err.isSome() && frames.size == 0) {
+            // 无法解析的数据包不能确认；等待对端重传，避免 ACK 后出现不可恢复缺口。
+            if (pn > spaces[level].largestReceived) {
+                spaces[level].largestReceived = pn
+            }
+            return
+        }
+        var ackEliciting = false
+        try {
+        for (f in frames) {
+            if (f.kind == FramePadding || f.kind == FrameAck || f.kind == FrameAckEcn) {
+                if (f.kind == FrameAck || f.kind == FrameAckEcn) {
+                    var acked: Int64 = 0
+                    var largestPn: Int64 = -1
+                    var rtt: Int64 = 0
+                    let now = NowUs()
+                    for (r in f.ackRanges) {
+                        var pn = r.start
+                        while (pn <= r.end) {
+                            if (let Some(sp) <- spaces[level].sent.get(pn)) {
+                                acked += sp.size
+                                if (pn > largestPn) {
+                                    largestPn = pn
+                                    if (now >= sp.sentAtUs) {
+                                        rtt = now - sp.sentAtUs
+                                    }
+                                }
+                            }
+                            pn += 1
+                        }
+                    }
+                    spaces[level].OnAckReceived(f.ackRanges)
+                    if (acked > 0) {
+                        congestion.OnAck(acked, rtt)
+                    }
+                }
+                continue
+            }
+            ackEliciting = true
+            if (f.kind == FrameCrypto) {
+                feedCrypto(level, f.offset, f.data)
+            } else if (f.kind == FrameConnectionClose || f.kind == FrameConnectionCloseApp) {
+                lastError = "connection closed by peer: ${f.reason}"
+                closed = true
+                return
+            } else if (f.kind == FrameHandshakeDone) {
+                handshakeDone = true
+            } else if (f.kind == FrameNewConnectionId) {
+                // 保持握手期服务端 SCID 作为 DCID；服务端必须接受原 CID。
+                // 不切换可避免对端/解析异常导致 DCID 被改写成无效值。
+            } else if (f.kind >= FrameStream && f.kind <= 0x0f) {
+                let st = streamState(f.streamId)
+                if (!st.seenAny) {
+                    st.seenAny = true
+                    // 服务端发起的单向流（TUIC quic-relay 的 UDP 回包）
+                    if ((f.streamId & 0x3) == 3) {
+                        lock.lock()
+                        try { newUni.add(f.streamId) } finally { lock.unlock() }
+                    }
+                }
+                if (st.closed) {
+                    continue
+                }
+                var start: Int64 = 0
+                if (f.offset < st.recvOffset) {
+                    start = st.recvOffset - f.offset
+                }
+                if (start < f.data.size) {
+                    let abs = f.offset + start
+                    let chunk = f.data[start..f.data.size]
+                    if (abs > st.recvOffset) {
+                        // 同一 offset 可能因分片/重传出现长短两段，必须保留更长的，否则合并后留下缺口。
+                        if (let Some(exist) <- st.pending.get(abs)) {
+                            if (chunk.size > exist.size) {
+                                st.pending.add(abs, chunk)
+                            }
+                        } else {
+                            st.pending.add(abs, chunk)
+                        }
+                    } else {
+                        st.data.Add(chunk)
+                        st.recvOffset = abs + chunk.size
+                        var advanced = true
+                        while (advanced) {
+                            advanced = false
+                            if (let Some(next) <- st.pending.remove(st.recvOffset)) {
+                                st.data.Add(next)
+                                st.recvOffset += next.size
+                                advanced = true
+                            } else {
+                                // 起点早于 recvOffset 但覆盖它的段：从中间接上。
+                                var bestKey: Int64 = -1
+                                var bestEnd: Int64 = -1
+                                for ((k, v) in st.pending) {
+                                    if (k < st.recvOffset && k + v.size > st.recvOffset && k + v.size > bestEnd) {
+                                        bestKey = k
+                                        bestEnd = k + v.size
+                                    }
+                                }
+                                if (bestKey >= 0) {
+                                    if (let Some(v) <- st.pending.remove(bestKey)) {
+                                        st.data.Add(v[(st.recvOffset - bestKey)..v.size])
+                                        st.recvOffset = bestEnd
+                                                advanced = true
+                                    }
+                                }
+                            }
+                        }
+                        if (st.finOffset >= 0 && st.recvOffset >= st.finOffset) {
+                            st.fin = true
+                        }
+                    }
+                }
+                if (f.fin) {
+                    // FIN 可能先于缺口数据到达；只有收齐到 FIN 偏移才算流结束。
+                    let fo = f.offset + f.data.size
+                    if (fo > st.finOffset) {
+                        st.finOffset = fo
+                    }
+                    if (st.recvOffset >= st.finOffset) {
+                        st.fin = true
+                    }
+                }
+            } else if (f.kind == FrameDatagram || f.kind == FrameDatagramLen) {
+                inboundDatagrams.add(f.data)
+            } else if (f.kind == FrameStreamDataBlocked) {
+                // 窗口更新可能丢包；对端报阻塞时按当前消费量补发更高的上限。
+                let st = streamState(f.streamId)
+                let limit = st.consumed + AppStreamWindow
+                if (limit > st.maxSent) {
+                    st.maxSent = limit
+                    pendingFrames[2].add(EncodeMaxStreamDataFrame(f.streamId, UInt64(limit)))
+                }
+            } else if (f.kind == FrameDataBlocked) {
+                let limit = connConsumed + AppConnWindow
+                if (limit > connMaxSent) {
+                    connMaxSent = limit
+                    pendingFrames[2].add(EncodeVarintFrame(FrameMaxData, UInt64(limit)))
+                }
+            }
+        }
+        } catch (_: Exception) {
+            // 处理异常时不确认该 PN，等对端重传。
+            return
+        }
+        spaces[level].MarkReceived(pn)
+        spaces[level].ackElicitingPending = true
+        if (level < 2) {
+            // 仅对 ack-eliciting（如 CRYPTO）握手包回 ACK，避免 ACK 乒乓。
+            if (ackEliciting) { sendPending(level, false) }
+        } else {
+            if (ackEliciting) {
+                ackPending2 = true
+            }
+            if (pendingFrames[2].size > 0) {
+                // 控制帧（MAX_DATA/MAX_STREAM_DATA 等）需要尽快发出。
+                sendPending(2, false)
+                ackPending2 = false
+            }
+        }
+    }
+
+    // 乱序 CRYPTO：只追加连续部分；重复/重叠字节丢弃。
+    private func feedCrypto(level: Int64, offset: Int64, data: Array<Byte>): Unit {
+        if (offset < cryptoRecvOffset[level]) {
+            let skip = cryptoRecvOffset[level] - offset
+            if (skip >= data.size) {
+                return
+            }
+            cryptoPending[level].add(offset, data[skip..data.size])
+        } else {
+            cryptoPending[level].add(offset, data)
+        }
+        // 按序拼接并喂给 TLS
+        while (true) {
+            let want = cryptoRecvOffset[level]
+            let chunkOpt = cryptoPending[level].remove(want)
+            if (chunkOpt.isNone()) {
+                break
+            }
+            let chunk = chunkOpt.getOrThrow()
+            for (b in chunk) {
+                cryptoRecv[level].add(b)
+            }
+            cryptoRecvOffset[level] = want + chunk.size
+            if (let Some(t) <- tls) {
+                let fr = t.Feed(chunk)
+                if (fr < 0) {
+                    lastError = "tls feed: ${t.LastError()}"
+                    return
+                }
+            }
+        }
+    }
+
+    public let inboundDatagrams: ArrayList<Array<Byte>> = ArrayList<Array<Byte>>()
+
+    // 从 TLS 拉取新密钥、待发送握手数据，并推进握手。
+    private func pumpTls(): Unit {
+        if (let Some(t) <- tls) {
+            for (sec in t.TakeSecrets()) {
+                installSecret(sec.level, sec.direction, sec.data)
+            }
+            let out = t.TakeCrypto()
+            if (out.size > 0) {
+                // 选择当前可用的最高写保护级别
+                var level: Int64 = 0
+                if (hsWrite.isSome()) {
+                    level = 1
+                }
+                sendCrypto(level, out)
+                sendPending(level, false)
+            }
+            if (t.IsDone() && !handshakeDone) {
+                handshakeDone = true
+                sendPending(2, false)
+            }
+            let alert = t.AlertCode()
+            if (alert != 0) {
+                lastError = "tls alert ${alert}"
+            }
+        }
+    }
+
+    private func phaseKeys(secret: Array<Byte>, hp: Array<Byte>): PacketKeys {
+        return PacketKeys(ExpandLabel(secret, "quic key", 16), ExpandLabel(secret, "quic iv", 12), hp)
+    }
+
+    private func installSecret(level: UInt32, direction: UInt32, secret: Array<Byte>): Unit {
+        // OSSL_RECORD_PROTECTION_LEVEL_HANDSHAKE=2, APPLICATION=3
+        let keys = KeysFromSecret(secret)
+        if (level == 2) {
+            if (direction == 0) {
+                hsRead = Some(keys)
+            } else {
+                hsWrite = Some(keys)
+            }
+        } else if (level == 3) {
+            if (direction == 0) {
+                appRead = Some(keys)
+                appReadSecret = secret
+                appReadHp = keys.hp
+            } else {
+                appWrite = Some(keys)
+                appWriteSecret = secret
+                appWriteHp = keys.hp
+            }
+        }
+    }
+
+    private func sendCrypto(level: Int64, data: Array<Byte>): Unit {
+        let frames = EncodeCryptoFrame(cryptoSendOffset[level], data)
+        cryptoSendOffset[level] += data.size
+        pendingFrames[level].add(frames)
+    }
+
+    private let pendingFrames: Array<ArrayList<Array<Byte>>> = [
+        ArrayList<Array<Byte>>(), ArrayList<Array<Byte>>(), ArrayList<Array<Byte>>()
+    ]
+
+    private func inflightBytes(): Int64 {
+        var total: Int64 = 0
+        for (space in spaces) {
+            for ((_, sp) in space.sent) {
+                total += sp.size
+            }
+        }
+        return total
+    }
+
+    private func sendPending(level: Int64, padInitial: Bool): Unit {
+        if (level == 0 && initialKeys.isNone()) {
+            return
+        }
+        if (level == 1 && hsWrite.isNone()) {
+            return
+        }
+        if (level == 2 && appWrite.isNone()) {
+            return
+        }
+        let space = spaces[level]
+        // ACK 只进本批第一个包
+        var hasAck = false
+        let ackBytes = ArrayList<Byte>()
+        if (space.ackRanges.size > 0) {
+            if (let Some(ack) <- space.BuildAckFrame(UInt64(0), false)) {
+                for (b in ack) {
+                    ackBytes.add(b)
+                }
+                hasAck = true
+            }
+        }
+        // 旧实现把 ACK + 全部待发帧拼成一个包，且拼接长度超窗时整体 early-return（帧全留在队列）。
+        // 队列越长越发不出去，inflight=0 也一样拒——应用侧一次大块写就把连接冻死
+        // （实测入站停在 32768B、blocked=45、pend=13、sent=8），ACK 同批构造所以一并饿死。
+        // 现在按包切分：一次调用在窗口允许范围内连续发多包，剩下的留队列等 ACK 释放窗口。
+        let queue = pendingFrames[level]
+        var inflight = inflightBytes()
+        var first = true
+        while (true) {
+            let frames = ArrayList<Byte>()
+            if (first) {
+                for (b in ackBytes) {
+                    frames.add(b)
+                }
+            }
+            var hasData = false
+            var taken: Int64 = 0
+            while (taken < Int64(queue.size)) {
+                let f = queue[taken]
+                // 首帧无条件进（已编码的帧不再切分），其余按预算整帧判定，
+                // 否则包会攒到 1200 + 1024，真实链路上吃 IP 分片。
+                if (frames.size > 0 && frames.size + Int64(f.size) > QuicMaxPacketBytes) {
+                    break
+                }
+                for (b in f) {
+                    frames.add(b)
+                }
+                taken += 1
+                hasData = true
+            }
+            if (hasData && !congestion.CanSend(inflight, frames.size + 64)) {
+                break
+            }
+            if (level == 0 && padInitial && first) {
+                // 客户端 Initial 至少 1200 字节（含 IP/UDP 由链路保证，这里按 QUIC 包）
+                var overhead: Int64 = 1 + 4 + 1 + dcid.size + 1 + scid.size + 2 + 2 + 4 + 16
+                var need = 1280 - overhead - frames.size
+                while (need > 0) {
+                    frames.add(0)
+                    need -= 1
+                }
+            }
+            if (frames.size == 0) {
+                return
+            }
+            let pn = space.NextPacketNumber()
+            var packet = Array<Byte>(0, repeat: 0)
+            if (level == 0) {
+                if (let Some(k) <- initialKeys) {
+                    packet = SealLongPacket(0xc0, UInt32(1), dcid, scid, Array<Byte>(0, repeat: 0), pn,
+                        frames.toArray(), k)
+                }
+            } else if (level == 1) {
+                if (let Some(k) <- hsWrite) {
+                    packet = SealLongPacket(0xe0, UInt32(1), dcid, scid, Array<Byte>(0, repeat: 0), pn,
+                        frames.toArray(), k)
+                }
+            } else {
+                if (let Some(k) <- appWrite) {
+                    packet = SealShortPacket(dcid, pn, frames.toArray(), k, writeKeyPhase)
+                }
+            }
+            if (packet.size == 0) {
+                // 密钥缺失（本函数入口已各自挡过）或封装失败：不要把帧留在"已发出"的错觉里
+                return
+            }
+            if (taken > 0) {
+                // ArrayList.remove(index) 在这版 SDK 里只匹配 Range 重载，改用「取余 + 重建」
+                let rest = ArrayList<Array<Byte>>()
+                var j = taken
+                while (j < Int64(queue.size)) {
+                    rest.add(queue[j])
+                    j += 1
+                }
+                queue.clear()
+                for (f in rest) {
+                    queue.add(f)
+                }
+            }
+            // ACK-only 包不是 ack-eliciting：不计入在途/拥塞窗口，也不等待其 ACK。
+            let ackEliciting = hasData || (padInitial && level == 0)
+            if (ackEliciting) {
+                space.sent.add(pn, SentPacket(pn, NowUs(), true, packet.size, frames.toArray()))
+                inflight += packet.size
+            }
+            if (level == 2 && hasAck && first) {
+                lastAckSentMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
+                ackPending2 = false
+            }
+            sendUdp(packet)
+            first = false
+            if (Int64(queue.size) == 0) {
+                return
+            }
+        }
+    }
+
+    public func OpenStream(): Int64 {
+        lock.lock()
+        try {
+            let id = nextBidiStream
+            nextBidiStream += 4
+            // 清理久已完成/关闭的流状态，避免长连接内存增长。
+            let stale = ArrayList<Int64>()
+            for ((k, st) in streams) {
+                if (st.closed && k < id - 8) {
+                    stale.add(k)
+                }
+            }
+            for (k in stale) {
+                streams.remove(k)
+            }
+            return id
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    // CloseStream 释放应用已关闭流的数据缓冲；此后该流只返回 EOF。
+    public func CloseStream(id: Int64): Unit {
+        lock.lock()
+        try {
+            if (let Some(st) <- streams.get(id)) {
+                // 已收未消费的字节不再需要缓冲；计入连接级消费并补发 MAX_DATA，
+                // 避免多次中止后连接窗口被“占住”。
+                let unread = st.recvOffset - st.consumed
+                if (unread > 0) {
+                    st.consumed = st.recvOffset
+                    connConsumed += unread
+                    if (connConsumed + AppConnWindow - connMaxSent >= AppConnWindow / 2) {
+                        connMaxSent = connConsumed + AppConnWindow
+                        pendingFrames[2].add(EncodeVarintFrame(FrameMaxData, UInt64(connMaxSent)))
+                        sendPending(2, false)
+                    }
+                }
+                // 整体替换以释放队列/HashMap 保留的大容量。
+                st.data = ByteQueue()
+                st.pending = HashMap<Int64, Array<Byte>>()
+                st.fin = true
+                st.closed = true
+            }
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    public func OpenUniStream(): Int64 {
+        lock.lock()
+        try {
+            let id = nextUniStream
+            nextUniStream += 4
+            return id
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    private func streamState(id: Int64): QuicStreamState {
+        if (let Some(st) <- streams.get(id)) {
+            return st
+        }
+        let st = QuicStreamState()
+        streams.add(id, st)
+        return st
+    }
+
+    public func WriteStream(id: Int64, data: Array<Byte>, fin: Bool): Bool {
+        lock.lock()
+        try {
+            if (closed || appWrite.isNone()) {
+                return false
+            }
+            let st = streamState(id)
+            // 单帧只能装进一个包，整块编码出的帧一旦大于 cwnd 就永久发不出去（见 sendPending）。
+            // 按 QuicMaxFrameBytes 切分，接收侧按 offset 重组，协议上等价。
+            var off: Int64 = 0
+            let total = Int64(data.size)
+            while (off < total) {
+                let take = if (total - off < QuicMaxFrameBytes) { total - off } else { QuicMaxFrameBytes }
+                let last = off + take >= total
+                // data[a..b] 是别名视图，EncodeStreamFrame 逐字节复制进新数组，安全
+                pendingFrames[2].add(EncodeStreamFrame(id, st.sendOffset, data[off..off + take], fin && last, true))
+                st.sendOffset += take
+                off += take
+            }
+            if (total == 0) {
+                pendingFrames[2].add(EncodeStreamFrame(id, st.sendOffset, data, fin, true))
+            }
+            sendPending(2, false)
+            return true
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    public func ReadStream(id: Int64): Option<Array<Byte>> {
+        lock.lock()
+        try {
+        if (let Some(st) <- streams.get(id)) {
+            if (st.closed) {
+                return Some(Array<Byte>(0, repeat: 0))
+            }
+            if (st.data.Size() == 0 && !st.fin) {
+                return None
+            }
+            // ReadAll 取走即清空，队列不再持有大块引用，无需再做「容量释放」补丁。
+            let out = st.data.ReadAll()
+            // 应用消费后按半窗粒度上调流级/连接级接收窗口，避免大文件在 16MB 处停住。
+            let n = out.size
+            st.consumed += n
+            if (st.consumed + AppStreamWindow - st.maxSent >= AppStreamWindow / 2) {
+                st.maxSent = st.consumed + AppStreamWindow
+                pendingFrames[2].add(EncodeMaxStreamDataFrame(id, UInt64(st.maxSent)))
+                sendPending(2, false)
+            }
+            connConsumed += n
+            if (connConsumed + AppConnWindow - connMaxSent >= AppConnWindow / 2) {
+                connMaxSent = connConsumed + AppConnWindow
+                pendingFrames[2].add(EncodeVarintFrame(FrameMaxData, UInt64(connMaxSent)))
+                sendPending(2, false)
+            }
+            if (st.fin && st.data.Size() == 0 && st.pending.size == 0) {
+                st.closed = true
+                st.pending = HashMap<Int64, Array<Byte>>()
+            }
+            return Some(out)
+        }
+        return None
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    // StreamRecvBytes 返回该流已连续收到的字节数：只读观测，不消费、不动流控额度。
+    // 回归面用它衡量服务端多流调度是否公平（批 168 #51）。
+    public func StreamRecvBytes(id: Int64): Int64 {
+        lock.lock()
+        try {
+            if (let Some(st) <- streams.get(id)) {
+                return st.recvOffset
+            }
+            return Int64(-1)
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    // StreamFinished 报告该流是否已收到 FIN（且 FIN 覆盖到已连续收到的字节）。批 169 的
+    // 「额度抽干时 EOF 是否仍被送达」门槛要在**不消费数据、不开新额度**的前提下观测，
+    // 而 Read() 会把 EOF 变成「先读完再看」，看不出差异；同样是只读观测。
+    public func StreamFinished(id: Int64): Bool {
+        lock.lock()
+        try {
+            if (let Some(st) <- streams.get(id)) {
+                return st.fin
+            }
+            return false
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    private func peekSock(): Option<UdpSocket> {
+        lock.lock()
+        try {
+            return sock
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    // 处理阶段：持状态锁，但每 PollQuicChunk 个数据报放一次锁，给出站线程插队的机会。
+    private func processChunks(batch: ArrayList<Array<Byte>>): Int64 {
+        var done: Int64 = 0
+        let total = Int64(batch.size)
+        while (done < total) {
+            let take = if (total - done < PollQuicChunk) { total - done } else { PollQuicChunk }
+            lock.lock()
+            try {
+                if (closed) {
+                    return done
+                }
+                var k: Int64 = 0
+                while (k < take) {
+                    processDatagram(batch[done + k])
+                    k += 1
+                }
+            } finally {
+                lock.unlock()
+            }
+            done += take
+        }
+        return done
+    }
+
+    private func advance(drained: Int64, alive: Bool): Unit {
+        lock.lock()
+        try {
+            if (alive) {
+                lastRecvMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
+            }
+            pumpTls()
+            retransmitExpired()
+            if (ackPending2) {
+                let now = DateTime.now().toUnixTimeStamp().toMilliseconds()
+                if (drained >= 16 || now - lastAckSentMs >= 2) {
+                    ackPending2 = false
+                    lastAckSentMs = now
+                    sendPending(2, false)
+                }
+            }
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    // block=false（Poll 路径）：抢不到 recvMux 说明已有线程在收，本线程直接返回、绝不排队等
+    // recvMux——HY2 的每条隧道线程和后台循环都会调 Poll，排队就把并行又退回串行。
+    // block=true（握手路径）：此时只有拨号线程自己，正常等待。
+    private func drive(limit: Int64, block: Bool): Unit {
+        if (block) {
+            recvMux.lock()
+        } else if (!recvMux.tryLock()) {
+            // 已有线程在收：本线程立刻返回，不去抢状态锁。
+            // 实测这一步比「补一次 advance」把出站排队从 268ms 降到 39-66ms——
+            // 空转的 poller 不再和写线程争 lock，收/发真正并行了。
+            return
+        }
+        // recvMux 全程持有：收与处理必须同序，否则两个 poller 各持一批交错解密，
+        // 旧包会被 largestReceived 判成非法包号而丢弃（V1 实测 A 组少收约 16KB 流数据）。
+        try {
+            let batch = ArrayList<Array<Byte>>()
+            let drained = receiveLocked(batch, limit)
+            processChunks(batch)
+            advance(drained, drained > 0)
+        } finally {
+            recvMux.unlock()
+        }
+    }
+
+    public func Poll(): Unit {
+        drive(PollQuicDrain, false)
+    }
+
+    private func retransmitExpired(): Unit {
+        let nowUs = NowUs()
+        var level: Int64 = 0
+        while (level < 3) {
+            // 握手期两个 space 维持 1s 保守超时（PTO 口径见任务 #38）；
+            // 1-RTT 数据面按 LossDelay = max(9/8*max(latest,srtt), 25ms)。
+            var timeoutUs = 1000000
+            if (level == 2) {
+                timeoutUs = congestion.LossDelayUs()
+            }
+            let lost = spaces[level].RetransmitExpired(nowUs, timeoutUs, 3)
+            if (lost.size > 0) {
+                congestion.OnLoss()
+                for (payload in lost) {
+                    pendingFrames[level].add(payload)
+                }
+                sendPending(level, level == 0)
+            }
+            level += 1
+        }
+    }
+
+    private func sendInitialWithToken(token: Array<Byte>): Unit {
+        // Retry 后重新发送 ClientHello（新 Initial 密钥，携带 token）。
+        if (let Some(k) <- initialKeys) {
+            let space = spaces[0]
+            let frames = ArrayList<Byte>()
+            // 重新发送已缓存的 CRYPTO（ClientHello）
+            if (cryptoSendOffset[0] > 0) {
+                // 无法从 TLS 再次取出，保留原 CH：从 cryptoRecv 不适用；由上层重新 Dial 更稳妥。
+            }
+            let pn = space.NextPacketNumber()
+            var overhead: Int64 = 1 + 4 + 1 + dcid.size + 1 + scid.size + 2 + 2 + 4 + 16
+            var need = 1280 - overhead - frames.size
+            while (need > 0) {
+                frames.add(0)
+                need -= 1
+            }
+            var packet = SealLongPacket(0xc0, UInt32(1), dcid, scid, token, pn, frames.toArray(), k)
+            sendUdp(packet)
+        }
+    }
+}

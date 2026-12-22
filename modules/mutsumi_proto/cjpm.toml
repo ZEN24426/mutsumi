@@ -1,0 +1,13 @@
+[package]
+cjc-version = "1.0.6"
+name = "mutsumi_proto"
+description = "mutsumi microkernel module mutsumi_proto"
+version = "0.1.0"
+output-type = "static"
+compile-option = "-O2"
+
+[dependencies]
+mutsumi_base = { path = "../mutsumi_base" }
+mutsumi_contract = { path = "../mutsumi_contract" }
+mutsumi_core = { path = "../mutsumi_core" }
+mutsumi_log = { path = "../mutsumi_log" }
