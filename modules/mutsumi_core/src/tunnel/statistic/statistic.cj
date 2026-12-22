@@ -196,19 +196,82 @@ func getSelfMemoryInfo(): Option<memory.MemoryInfoStat> {
     return Some(memory.MemoryInfoStat(rss * 4096, vms * 4096))
 }
 
+// TrafficAcc：连接内累加、到阈值再推全局。
+// 原来每块数据都要做 2 次全局原子 RMW（manager 的 temp+total）加 1 次连接原子 RMW，
+// 高并发下这几条缓存行在所有连接之间来回弹；改为连接本地累加、每 64KB 推一次。
+// 尾数必须由 Close 补齐，否则短连接的小流量会整体丢失。
+class TrafficAcc {
+    static let Threshold: Int64 = 64 * 1024
+
+    let manager: Manager
+    let info: TrackerInfo
+    let pushToManager: Bool
+    let up: AtomicInt64 = atomic.NewInt64(0)
+    let down: AtomicInt64 = atomic.NewInt64(0)
+
+    init(manager: Manager, info: TrackerInfo, pushToManager: Bool) {
+        this.manager = manager
+        this.info = info
+        this.pushToManager = pushToManager
+    }
+
+    func addUp(n: Int64): Unit {
+        if (n <= 0) {
+            return
+        }
+        if (up.fetchAdd(n) + n >= TrafficAcc.Threshold) {
+            flushUp()
+        }
+    }
+
+    func addDown(n: Int64): Unit {
+        if (n <= 0) {
+            return
+        }
+        if (down.fetchAdd(n) + n >= TrafficAcc.Threshold) {
+            flushDown()
+        }
+    }
+
+    func flushUp(): Unit {
+        let take = up.swap(0)
+        if (take > 0) {
+            if (pushToManager) {
+                manager.PushUploaded(take)
+            }
+            info.UploadTotal.fetchAdd(take)
+        }
+    }
+
+    func flushDown(): Unit {
+        let take = down.swap(0)
+        if (take > 0) {
+            if (pushToManager) {
+                manager.PushDownloaded(take)
+            }
+            info.DownloadTotal.fetchAdd(take)
+        }
+    }
+
+    func flush(): Unit {
+        flushUp()
+        flushDown()
+    }
+}
+
 // ---- TCP tracker ----
 
 public class TCPTracker <: Tracker & constant.Conn {
     let conn: constant.Conn
     let info: TrackerInfo
     let manager: Manager
-    let pushToManager: Bool
+    let acc: TrafficAcc
 
     init(conn: constant.Conn, manager: Manager, info: TrackerInfo, pushToManager: Bool) {
         this.conn = conn
         this.manager = manager
         this.info = info
-        this.pushToManager = pushToManager
+        this.acc = TrafficAcc(manager, info, pushToManager)
     }
 
     public func ID(): String {
@@ -221,43 +284,31 @@ public class TCPTracker <: Tracker & constant.Conn {
 
     public func Read(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
         let (n, err) = conn.Read(b, offset, length)
-        if (pushToManager) {
-            manager.PushDownloaded(n)
-        }
-        info.DownloadTotal.fetchAdd(n)
+        acc.addDown(n)
         return (n, err)
     }
 
     public func ReadBuffer(buffer: buf.Buffer): Option<Exception> {
         let err = conn.ReadBuffer(buffer)
-        let download = Int64(buffer.Len())
-        if (pushToManager) {
-            manager.PushDownloaded(download)
-        }
-        info.DownloadTotal.fetchAdd(download)
+        acc.addDown(Int64(buffer.Len()))
         return err
     }
 
     public func Write(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
         let (n, err) = conn.Write(b, offset, length)
-        if (pushToManager) {
-            manager.PushUploaded(n)
-        }
-        info.UploadTotal.fetchAdd(n)
+        acc.addUp(n)
         return (n, err)
     }
 
     public func WriteBuffer(buffer: buf.Buffer): Option<Exception> {
         let upload = Int64(buffer.Len())
         let err = conn.WriteBuffer(buffer)
-        if (pushToManager) {
-            manager.PushUploaded(upload)
-        }
-        info.UploadTotal.fetchAdd(upload)
+        acc.addUp(upload)
         return err
     }
 
     public func Close(): Unit {
+        acc.flush()
         manager.Leave(this)
         conn.Close()
     }
@@ -343,13 +394,13 @@ public class UDPTracker <: Tracker & constant.PacketConn {
     let conn: constant.PacketConn
     let info: TrackerInfo
     let manager: Manager
-    let pushToManager: Bool
+    let acc: TrafficAcc
 
     init(conn: constant.PacketConn, manager: Manager, info: TrackerInfo, pushToManager: Bool) {
         this.conn = conn
         this.manager = manager
         this.info = info
-        this.pushToManager = pushToManager
+        this.acc = TrafficAcc(manager, info, pushToManager)
     }
 
     public func ID(): String {
@@ -362,33 +413,24 @@ public class UDPTracker <: Tracker & constant.PacketConn {
 
     public func ReadFrom(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, net.Addr, Option<Exception>) {
         let (n, addr, err) = conn.ReadFrom(buffer, offset, length)
-        if (pushToManager) {
-            manager.PushDownloaded(n)
-        }
-        info.DownloadTotal.fetchAdd(n)
+        acc.addDown(n)
         return (n, addr, err)
     }
 
     public func WaitReadFrom(): net.WaitReadFromResult {
         let r = conn.WaitReadFrom()
-        let download = Int64(r.Data.size)
-        if (pushToManager) {
-            manager.PushDownloaded(download)
-        }
-        info.DownloadTotal.fetchAdd(download)
+        acc.addDown(Int64(r.Data.size))
         return r
     }
 
     public func WriteTo(buffer: Array<Byte>, offset: Int64, length: Int64, addr: net.Addr): (Int64, Option<Exception>) {
         let (n, err) = conn.WriteTo(buffer, offset, length, addr)
-        if (pushToManager) {
-            manager.PushUploaded(n)
-        }
-        info.UploadTotal.fetchAdd(n)
+        acc.addUp(n)
         return (n, err)
     }
 
     public func Close(): Unit {
+        acc.flush()
         manager.Leave(this)
         conn.Close()
     }

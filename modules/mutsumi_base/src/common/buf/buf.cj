@@ -9,82 +9,105 @@ import mutsumi_base.common.pool
 public let BufferSize: Int64 = 8192
 let packetBufferSize: Int64 = 65535
 let relayBufferSize: Int64 = pool.RelayBufferSize
-let maxPooledPerBucket: Int64 = 128
-// 中继桶每块 32KB，按 64 块封顶 = 2MB 常驻；再多也不留，避免连接关闭潮时把堆顶起来。
-let maxPooledRelay: Int64 = 64
+
+// 分片池：每片一把锁 + 三个桶。每片桶上限 = 原单桶上限 / 分片数，
+// 总常驻量与分片前一致（8KB 桶 128 块、中继桶 64 块 = 2MB），只是把一把全局锁摊开。
+let shardCount: Int64 = 16
+let shardMask: Int64 = shardCount - 1
+let maxPooledPerBucket: Int64 = 128 / shardCount
+let maxPooledRelay: Int64 = 64 / shardCount
 
 // 归还后 data 指向它：容量 0，任何读写都会立刻被 IsFull/Cap 拦住，不需要每次新分配。
 let sharedEmptyData: Array<Byte> = Array<Byte>(0, repeat: 0)
 
 let bufferUidCounter: AtomicInt64 = AtomicInt64(0)
+let shardCursor: AtomicInt64 = AtomicInt64(0)
 
-let poolMutex: Mutex = Mutex()
-let normalPool: ArrayList<Array<Byte>> = ArrayList<Array<Byte>>()
-let packetPool: ArrayList<Array<Byte>> = ArrayList<Array<Byte>>()
-let relayPool: ArrayList<Array<Byte>> = ArrayList<Array<Byte>>()
+class PoolShard {
+    let mu: Mutex = Mutex()
+    let normal: ArrayList<Array<Byte>> = ArrayList<Array<Byte>>()
+    let packet: ArrayList<Array<Byte>> = ArrayList<Array<Byte>>()
+    let relay: ArrayList<Array<Byte>> = ArrayList<Array<Byte>>()
 
-func getPooled(size: Int64): Array<Byte> {
-    if (size == BufferSize) {
-        poolMutex.lock()
-        if (normalPool.size > 0) {
-            let idx = normalPool.size - 1
-            let a = normalPool.get(idx).getOrThrow()
-            normalPool.remove(idx..(idx + 1))
-            poolMutex.unlock()
-            return a
+    // 调用方持锁
+    func pop(list: ArrayList<Array<Byte>>): Option<Array<Byte>> {
+        if (list.size == 0) {
+            return None
         }
-        poolMutex.unlock()
-        return Array<Byte>(BufferSize, repeat: 0)
+        let idx = list.size - 1
+        let a = list.get(idx).getOrThrow()
+        list.remove(idx..(idx + 1))
+        return Some(a)
+    }
+}
+
+func newShards(): Array<PoolShard> {
+    let t = ArrayList<PoolShard>()
+    for (_ in 0..shardCount) {
+        t.add(PoolShard())
+    }
+    return t.toArray()
+}
+
+let shards: Array<PoolShard> = newShards()
+
+func nextShardIdx(): Int64 {
+    return shardCursor.fetchAdd(1) & shardMask
+}
+
+func bucketOf(sh: PoolShard, size: Int64): Option<ArrayList<Array<Byte>>> {
+    if (size == BufferSize) {
+        return Some(sh.normal)
     }
     if (size == packetBufferSize) {
-        poolMutex.lock()
-        if (packetPool.size > 0) {
-            let idx = packetPool.size - 1
-            let a = packetPool.get(idx).getOrThrow()
-            packetPool.remove(idx..(idx + 1))
-            poolMutex.unlock()
-            return a
-        }
-        poolMutex.unlock()
-        return Array<Byte>(packetBufferSize, repeat: 0)
+        return Some(sh.packet)
     }
     if (size == relayBufferSize) {
-        poolMutex.lock()
-        if (relayPool.size > 0) {
-            let idx = relayPool.size - 1
-            let a = relayPool.get(idx).getOrThrow()
-            relayPool.remove(idx..(idx + 1))
-            poolMutex.unlock()
-            return a
-        }
-        poolMutex.unlock()
-        return Array<Byte>(relayBufferSize, repeat: 0)
+        return Some(sh.relay)
+    }
+    return None
+}
+
+func capOf(size: Int64): Int64 {
+    if (size == relayBufferSize) {
+        return maxPooledRelay
+    }
+    return maxPooledPerBucket
+}
+
+// 取/还带同一分片号：缓冲在连接生命周期内固定在一片上，不会跨片互相挤。
+func getPooled(shardIdx: Int64, size: Int64): Array<Byte> {
+    let sh = shards[shardIdx]
+    let bucket = bucketOf(sh, size)
+    match (bucket) {
+        case Some(list) =>
+            sh.mu.lock()
+            let got = sh.pop(list)
+            sh.mu.unlock()
+            match (got) {
+                case Some(a) =>
+                    return a
+                case None => ()
+            }
+        case None => ()
     }
     return Array<Byte>(size, repeat: 0)
 }
 
-func putPooled(data: Array<Byte>, size: Int64): Unit {
+func putPooled(shardIdx: Int64, data: Array<Byte>, size: Int64): Unit {
     if (data.size != size) {
         return
     }
-    if (size == BufferSize) {
-        poolMutex.lock()
-        if (normalPool.size < maxPooledPerBucket) {
-            normalPool.add(data)
-        }
-        poolMutex.unlock()
-    } else if (size == packetBufferSize) {
-        poolMutex.lock()
-        if (packetPool.size < maxPooledPerBucket) {
-            packetPool.add(data)
-        }
-        poolMutex.unlock()
-    } else if (size == relayBufferSize) {
-        poolMutex.lock()
-        if (relayPool.size < maxPooledRelay) {
-            relayPool.add(data)
-        }
-        poolMutex.unlock()
+    let sh = shards[shardIdx]
+    let bucket = bucketOf(sh, size)
+    match (bucket) {
+        case Some(list) =>
+            sh.mu.lock()
+            if (list.size < capOf(size)) {
+                list.add(data)
+            }
+            sh.mu.unlock()
+        case None => ()
     }
 }
 
@@ -99,6 +122,8 @@ public class Buffer {
     var end: Int64
     var allocatedSize: Int64
     var released: Bool = false
+    // 取自哪个分片；-1 表示不入池（NewSize/With/As）
+    var poolShard: Int64 = -1
 
     init(data: Array<Byte>, start: Int64, end: Int64, allocatedSize: Int64) {
         this.data = data
@@ -347,8 +372,8 @@ public class Buffer {
             return
         }
         released = true
-        if (allocatedSize == BufferSize || allocatedSize == packetBufferSize || allocatedSize == relayBufferSize) {
-            putPooled(data, allocatedSize)
+        if (poolShard >= 0) {
+            putPooled(poolShard, data, allocatedSize)
         }
         data = sharedEmptyData
         start = 0
@@ -364,16 +389,25 @@ func minInt64(a: Int64, b: Int64): Int64 {
 }
 
 public func New(): Buffer {
-    return Buffer(getPooled(BufferSize), 0, 0, BufferSize)
+    let si = nextShardIdx()
+    let b = Buffer(getPooled(si, BufferSize), 0, 0, BufferSize)
+    b.poolShard = si
+    return b
 }
 
 // TCP 中继专用：32KB 单块，摊薄每轮 read/write 的 syscall 次数。
 public func NewRelay(): Buffer {
-    return Buffer(getPooled(relayBufferSize), 0, 0, relayBufferSize)
+    let si = nextShardIdx()
+    let b = Buffer(getPooled(si, relayBufferSize), 0, 0, relayBufferSize)
+    b.poolShard = si
+    return b
 }
 
 public func NewPacket(): Buffer {
-    return Buffer(getPooled(packetBufferSize), 0, 0, packetBufferSize)
+    let si = nextShardIdx()
+    let b = Buffer(getPooled(si, packetBufferSize), 0, 0, packetBufferSize)
+    b.poolShard = si
+    return b
 }
 
 public func NewSize(size: Int64): Buffer {
