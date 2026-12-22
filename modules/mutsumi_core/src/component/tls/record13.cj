@@ -86,26 +86,51 @@ public func sealRecord(aead: AEAD, iv: Array<Byte>, seq: Int64, contentType: Int
 public func sealFragments(aead: AEAD, iv: Array<Byte>, seqStart: Int64, contentType: Int64,
                           payload: Array<Byte>, maxFragment: Int64): Array<Byte> {
     let cap = if (maxFragment <= 0) { MAX_PLAINTEXT } else { maxFragment }
-    let out = ArrayList<Byte>()
+    let total = Int64(payload.size)
+    // 输出长度可先算死：每条记录 = 5 头 + n 明文 + 1 类型字节 + 16 tag。
+    // 一次分配到位，各条记录直接封进 out[at..]，不再走 ArrayList 逐字节 add + toArray。
+    let fragCount = if (total == 0) { 1 } else { (total + cap - 1) / cap }
+    let out = Array<Byte>(fragCount * (RECORD_HEADER_LEN + 1 + AEAD_TAG_LEN) + total, repeat: 0)
+    // inner 缓冲按最大分片复用：payload++type 只需一份，逐片切片赋值。
+    let inner = Array<Byte>(cap + 1, repeat: 0)
+    let hdr = Array<Byte>(RECORD_HEADER_LEN, repeat: 0)
     var seq = seqStart
     var off: Int64 = 0
-    while (off < payload.size) {
-        let left = payload.size - off
+    var at: Int64 = 0
+    while (off < total) {
+        let left = total - off
         let n = if (left < cap) { left } else { cap }
-        let at = off
-        let part = Array<Byte>(n, { i => payload[at + i] })
-        for (b in sealRecord(aead, iv, seq, contentType, part)) {
-            out.add(b)
+        if (n > 0) {
+            inner[0..n] = payload[off..(off + n)]
         }
+        inner[n] = UInt8(contentType)
+        let lenField = n + 1 + AEAD_TAG_LEN
+        hdr[0] = UInt8(PROTECTED_CONTENT_TYPE)
+        hdr[1] = UInt8(RECORD_LEGACY_VERSION >> 8)
+        hdr[2] = UInt8(RECORD_LEGACY_VERSION & 0xff)
+        hdr[3] = UInt8(lenField >> 8)
+        hdr[4] = UInt8(lenField & 0xff)
+        let ct = aead.Seal(nonceFromIv(iv, seq), inner[0..(n + 1)], hdr)
+        out[at..(at + RECORD_HEADER_LEN)] = hdr
+        out[(at + RECORD_HEADER_LEN)..(at + RECORD_HEADER_LEN + Int64(ct.size))] = ct
+        at = at + RECORD_HEADER_LEN + Int64(ct.size)
         seq = seq + 1
         off = off + n
     }
-    if (payload.size == 0) {
-        for (b in sealRecord(aead, iv, seq, contentType, payload)) {
-            out.add(b)
-        }
+    if (total == 0) {
+        inner[0] = UInt8(contentType)
+        let lenField = 1 + AEAD_TAG_LEN
+        hdr[0] = UInt8(PROTECTED_CONTENT_TYPE)
+        hdr[1] = UInt8(RECORD_LEGACY_VERSION >> 8)
+        hdr[2] = UInt8(RECORD_LEGACY_VERSION & 0xff)
+        hdr[3] = UInt8(lenField >> 8)
+        hdr[4] = UInt8(lenField & 0xff)
+        let ct = aead.Seal(nonceFromIv(iv, seq), inner[0..1], hdr)
+        out[at..(at + RECORD_HEADER_LEN)] = hdr
+        out[(at + RECORD_HEADER_LEN)..(at + RECORD_HEADER_LEN + Int64(ct.size))] = ct
+        at = at + RECORD_HEADER_LEN + Int64(ct.size)
     }
-    return out.toArray()
+    return out[0..at]
 }
 
 /// 解封一条完整记录（含 5 字节头）。失败返回 None（tag 不匹配、长度非法）。
@@ -193,31 +218,59 @@ public func plainRecord(contentType: Int64, body: Array<Byte>): Array<Byte> {
 /// REALITY 的"读 ServerHello 后把剩余字节原样交给上层伪装成 HTTP"需要这种
 /// 不丢尾部的切分语义，所以这里返回 (记录数组, 已消费长度) 而不是原地消耗。
 public class RecordScanner {
-    private let buf = ArrayList<Byte>()
+    // 预分配数组 + [start, end) 游标。旧实现每次 next() 都要 buf.toArray() 整份拷出来
+    // （peekLength 只为读 2 字节也拷一遍），再把剩余部分逐字节 add 回去——缓冲里攒的
+    // 记录越多，每条记录摊到的拷贝越贵，整体 O(n²)。
+    private var buf: Array<Byte> = Array<Byte>(0, repeat: 0)
+    private var start: Int64 = 0
+    private var end: Int64 = 0
 
     public init() {}
 
     public func feed(data: Array<Byte>): Unit {
-        for (b in data) {
-            buf.add(b)
+        let n = Int64(data.size)
+        if (n == 0) {
+            return
         }
+        let live = end - start
+        if (end + n > Int64(buf.size)) {
+            if (start > 0 && live + n <= Int64(buf.size)) {
+                // 尾部不够但头部已空出：把残留挪到数组头，原地追加即可。
+                buf[0..live] = buf[start..end]
+                start = 0
+                end = live
+            } else {
+                var ncap = Int64(buf.size) * 2
+                if (ncap < live + n) {
+                    ncap = live + n
+                }
+                let nb = Array<Byte>(ncap, repeat: 0)
+                if (live > 0) {
+                    nb[0..live] = buf[start..end]
+                }
+                buf = nb
+                start = 0
+                end = live
+            }
+        }
+        buf[end..(end + n)] = data
+        end = end + n
     }
 
     public func pending(): Int64 {
-        buf.size
+        return end - start
     }
 
     public func bytes(): Array<Byte> {
-        buf.toArray()
+        return buf[start..end]
     }
 
     /// 头部是否已可读；可读则给出该记录总长（含 5 字节头）。
     public func peekLength(): Option<Int64> {
-        if (buf.size < RECORD_HEADER_LEN) {
+        if (end - start < RECORD_HEADER_LEN) {
             return None
         }
-        let arr = buf.toArray()
-        let len = (Int64(arr[3]) << 8) | Int64(arr[4])
+        let len = (Int64(buf[start + 3]) << 8) | Int64(buf[start + 4])
         return Some(RECORD_HEADER_LEN + len)
     }
 
@@ -225,15 +278,16 @@ public class RecordScanner {
     public func next(): Option<Array<Byte>> {
         match (peekLength()) {
             case Some(total) =>
-                if (total > buf.size) {
+                if (total > end - start) {
                     None
                 } else {
-                    let arr = buf.toArray()
-                    let rec = Array<Byte>(total, { i => arr[i] })
-                    let rest = Array<Byte>(buf.size - total, { i => arr[total + i] })
-                    buf.clear()
-                    for (b in rest) {
-                        buf.add(b)
+                    // 记录必须独立成数组交给调用方（它可能在后续 feed 之前长期持有）。
+                    let rec = Array<Byte>(total, repeat: 0)
+                    rec[0..total] = buf[start..(start + total)]
+                    start = start + total
+                    if (start == end) {
+                        start = 0
+                        end = 0
                     }
                     Some(rec)
                 }
@@ -243,12 +297,9 @@ public class RecordScanner {
 
     /// 保留前 keep 字节、丢掉其余（REALITY 把"多出来的字节"退回给伪 HTTP 响应体时用）。
     public func truncate(keep: Int64): Unit {
-        let arr = buf.toArray()
-        let n = if (keep < arr.size) { keep } else { arr.size }
-        buf.clear()
-        for (i in 0..n) {
-            buf.add(arr[i])
-        }
+        let live = end - start
+        let n = if (keep < live) { keep } else { live }
+        end = start + n
     }
 }
 
