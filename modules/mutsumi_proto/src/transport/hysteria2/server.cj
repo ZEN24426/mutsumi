@@ -80,8 +80,9 @@ public class Hysteria2ServerConn <: cnet.Conn {
                 let n = min(Int64(data.size), length)
                 for (i in 0..n) { buffer[offset + i] = data[i] }
                 if (n < data.size) {
-                    first = data[n..data.size]
-                    firstPos = 0
+                    // 保留整段缓冲并推进游标，避免把剩余大块再复制一份。
+                    first = data
+                    firstPos = n
                 }
                 return (n, None)
             }
@@ -93,8 +94,8 @@ public class Hysteria2ServerConn <: cnet.Conn {
         if (closed) {
             return (0, Some(Exception("hysteria2 stream closed")))
         }
-        let data = buffer[offset..offset + length].toArray()
-        if (qc.WriteStream(id, data, false)) {
+        // WriteStream 在返回前已复制进 sendQueue，调用方缓冲在 Write 返回前保持有效。
+        if (qc.WriteStream(id, buffer[offset..offset + length], false)) {
             return (length, None)
         }
         return (0, Some(Exception("hysteria2 write failed")))

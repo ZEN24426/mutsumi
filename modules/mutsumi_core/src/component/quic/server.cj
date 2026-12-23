@@ -49,17 +49,21 @@ class SrvChunk {
     var offset: Int64 = -1          // -1 表示新数据（发送时分配）
     var data: Array<Byte>
     var pos: Int64 = 0              // data 中已被抽干消费的字节数（批 164：替代整体切片重写）
+    var end: Int64 = 0              // data 中本分片有效区间的尾（重传分片可共享原数组）
     var fin: Bool = false
     var retransmit: Bool = false
 
     init(data: Array<Byte>, fin!: Bool = false) {
         this.data = data
+        this.end = Int64(data.size)
         this.fin = fin
     }
 
-    init(offset: Int64, data: Array<Byte>, fin: Bool) {
+    init(offset: Int64, data: Array<Byte>, fin: Bool, start: Int64, len: Int64) {
         this.offset = offset
         this.data = data
+        this.pos = start
+        this.end = start + len
         this.fin = fin
         this.retransmit = true
     }
@@ -67,10 +71,14 @@ class SrvChunk {
 
 class SrvOutRef {
     var data: Array<Byte>
+    var srcOff: Int64
+    var len: Int64
     var fin: Bool
 
-    init(data: Array<Byte>, fin: Bool) {
+    init(data: Array<Byte>, srcOff: Int64, len: Int64, fin: Bool) {
         this.data = data
+        this.srcOff = srcOff
+        this.len = len
         this.fin = fin
     }
 }
@@ -528,9 +536,8 @@ public class QuicServerConn {
                 if ((first & 0x80) == 0) {
                     let pnOff = pos + 1 + localCid.size
                     if (pnOff + 20 > data.size) { return }
-                    let sliced = data[pos..data.size]
                     if (let Some(k) <- appRead) {
-                        let (pp, ee) = OpenShortPacket(sliced, localCid.size, k, spaces[2].largestReceived)
+                        let (pp, ee) = OpenShortPacketAt(data, pos, Int64(data.size), localCid.size, k, spaces[2].largestReceived)
                         if (ee.isNone()) {
                             let rpn = pp.packetNumber
                             if (rpn > spaces[2].largestReceived) { spaces[2].largestReceived = rpn }
@@ -541,7 +548,7 @@ public class QuicServerConn {
                         if (appReadSecretOk()) {
                             let nextSecret = ExpandLabel(currentReadSecret(), "quic ku", 32)
                             let nextKeys = phaseKeys(nextSecret, appReadHp)
-                            let (p2, e2) = OpenShortPacket(sliced, localCid.size, nextKeys,
+                            let (p2, e2) = OpenShortPacketAt(data, pos, Int64(data.size), localCid.size, nextKeys,
                                 spaces[2].largestReceived)
                             if (e2.isNone()) {
                                 installReadKeys(nextSecret, nextKeys)
@@ -1070,7 +1077,7 @@ public class QuicServerConn {
             // 队头是「只有 FIN、没有数据」的分片时不过流控门：零长 STREAM 帧不占额度
             // （RFC 9002 §4.5 只计数据字节），拿它去撞已抽干的窗口会把 EOF 一直压到超时，
             // 对端表现为「数据齐了但 never FIN」。
-            let headLeft = Int64(head.data.size) - head.pos
+            let headLeft = head.end - head.pos
             let finOnly = headLeft <= 0 && head.fin
             if (!finOnly && !head.retransmit
                 && min(st.peerMax - st.sent, peerMaxData - connSent) <= 0) {
@@ -1097,7 +1104,7 @@ public class QuicServerConn {
             while (st.sendQueue.size > 0) {
                 let entry = st.sendQueue[0]
                 let isNew = !entry.retransmit
-                let remain = Int64(entry.data.size) - entry.pos
+                let remain = entry.end - entry.pos
                 var offset = entry.offset
                 var take = remain
                 if (isNew) {
@@ -1163,11 +1170,8 @@ public class QuicServerConn {
                     st.sendOffset += take
                     st.sent += take
                     connSent += take
-                    let keep = Array<Byte>(take, repeat: 0)
-                    if (take > 0) {
-                        keep[0..take] = chunk
-                    }
-                    st.outstanding.add(offset, SrvOutRef(keep, fin))
+                    // 保留原数组区间引用，不再为每个 1100B 分片复制一份等 ACK。
+                    st.outstanding.add(offset, SrvOutRef(entry.data, entry.pos, take, fin))
                 }
                 if (fin) {
                     st.finQueued = true
@@ -1210,7 +1214,7 @@ public class QuicServerConn {
                                 if (q.retransmit && q.offset == ref.offset) { dup = true; break }
                             }
                             if (!dup) {
-                                st.sendQueue.add(SrvChunk(ref.offset, out.data, out.fin))
+                                st.sendQueue.add(SrvChunk(ref.offset, out.data, out.fin, out.srcOff, out.len))
                             }
                         }
                     }
@@ -1470,7 +1474,7 @@ public class QuicServerConn {
             }
             let take = min(credit, data.size - off)
             let copy = Array<Byte>(take, repeat: 0)
-            for (i in 0..take) { copy[i] = data[off + i] }
+            copy[0..take] = data[off..off + take]
             st.sendQueue.add(SrvChunk(copy))
             st.sendQueued += take
             connQueued += take

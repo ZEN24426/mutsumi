@@ -254,6 +254,7 @@ public class UDPReassembler {
     private let entries: HashMap<Int64, UdpFragEntry> = HashMap<Int64, UdpFragEntry>()
     private var lastSweep: Int64 = 0
     private let ttlMs: Int64 = 8000
+    private let maxEntries: Int64 = 2048
 
     public init() {
     }
@@ -288,6 +289,12 @@ public class UDPReassembler {
                 entries.add(key, entry)
             }
         } else {
+            if (Int64(entries.size) >= maxEntries) {
+                sweep(nowMs)
+                if (Int64(entries.size) >= maxEntries) {
+                    return None
+                }
+            }
             entry = UdpFragEntry(total, nowMs, ttlMs)
             entries.add(key, entry)
         }

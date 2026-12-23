@@ -132,11 +132,21 @@ public class Hysteria2TCPConn {
 class Hy2UdpInbox {
     private let lock: Mutex = Mutex()
     private let items: ArrayList<UDPMessage> = ArrayList<UDPMessage>()
+    private var bytes: Int64 = 0
+    // 收件箱内存上限：超限丢最旧未取走的报文，防止无界突发把客户端堆爆。
+    private let maxItems: Int64 = 8192
+    private let maxBytes: Int64 = 8 * 1024 * 1024
 
     func Push(msg: UDPMessage): Unit {
         lock.lock()
         try {
+            while (items.size > 0 && (Int64(items.size) >= maxItems ||
+                bytes + Int64(msg.data.size) > maxBytes)) {
+                let old = items.remove(at: 0)
+                bytes -= Int64(old.data.size)
+            }
             items.add(msg)
+            bytes += Int64(msg.data.size)
         } finally {
             lock.unlock()
         }
@@ -148,7 +158,10 @@ class Hy2UdpInbox {
             if (items.size == 0) {
                 return None
             }
-            return Some(items.remove(at: 0))
+            let msg = items.remove(at: 0)
+            bytes -= Int64(msg.data.size)
+            if (bytes < 0) { bytes = 0 }
+            return Some(msg)
         } finally {
             lock.unlock()
         }

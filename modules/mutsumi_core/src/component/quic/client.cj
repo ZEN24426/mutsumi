@@ -28,6 +28,8 @@ let QuicMaxFrameBytes: Int64 = 1024
 // PTO（RFC 9002 §6.2）：单次探测最多重发 2 个包，退避指数封顶 8（×256）。
 let MaxPtoProbes: Int64 = 2
 let MaxPtoBackoff: Int64 = 8
+// 客户端上行待发帧内存上限：超限让 WriteStream 让出锁等 ACK 释放，避免整份上传堆进队列。
+let MaxClientQueuedBytes: Int64 = 8 * 1024 * 1024
 
 public class QuicClientOptions {
     public var serverName: String = ""
@@ -103,6 +105,9 @@ public class QuicClient {
     private let recvMux: Mutex = Mutex()
     // 事件唤醒（取代 2ms 轮询）：流有新数据/FIN 时叫醒 hy2 上层的读等待。
     private let recvWake: Wakeup = Wakeup()
+    // 发送队列腾空时叫醒被背压挡住的写线程。
+    private let sendWake: Wakeup = Wakeup()
+    private var pendingFrameBytes: Int64 = 0
     private var lastRecvMs: Int64 = 0
     private var ackPending2: Bool = false
     private var lastAckSentMs: Int64 = 0
@@ -268,6 +273,7 @@ public class QuicClient {
         }
         // 关闭后让阻塞在读侧的线程立刻退出，而不是各自睡满 2ms。
         recvWake.signal()
+        sendWake.signal()
     }
 
 
@@ -390,7 +396,7 @@ public class QuicClient {
             if (closed || appWrite.isNone()) {
                 return false
             }
-            pendingFrames[2].add(EncodeDatagramFrame(payload, true))
+            enqueueFrame(2, EncodeDatagramFrame(payload, true))
             sendPending(2, false)
             return true
         } finally {
@@ -488,13 +494,12 @@ public class QuicClient {
             let first = data[pos]
             if ((first & 0x80) == 0) {
                 if (let Some(k) <- appRead) {
-                    let sliced = data[pos..data.size]
                     let lengths = [recvDcidLen, 0, 4, 8, 12, 16, 20]
                     var decodedPn: Option<Int64> = None
                     var decodedFrames: Array<Byte> = Array<Byte>(0, repeat: 0)
                     var usedLen = recvDcidLen
                     for (lenTry in lengths) {
-                        let (pp, ee) = OpenShortPacket(sliced, lenTry, k, spaces[2].largestReceived)
+                        let (pp, ee) = OpenShortPacketAt(data, pos, Int64(data.size), lenTry, k, spaces[2].largestReceived)
                         if (ee.isNone()) {
                             decodedPn = Some(pp.packetNumber)
                             decodedFrames = pp.frames
@@ -504,7 +509,7 @@ public class QuicClient {
                         if (appReadSecret.size > 0) {
                             let nextReadSecret = ExpandLabel(appReadSecret, "quic ku", 32)
                             let nextRead = phaseKeys(nextReadSecret, appReadHp)
-                            let (p2, e2) = OpenShortPacket(sliced, lenTry, nextRead,
+                            let (p2, e2) = OpenShortPacketAt(data, pos, Int64(data.size), lenTry, nextRead,
                                 spaces[2].largestReceived)
                             if (e2.isNone()) {
                                 appReadSecret = nextReadSecret
@@ -528,7 +533,7 @@ public class QuicClient {
                         handlePacket(2, decodedFrames, rpn)
                         return
                     }
-                    let (p1, e1) = OpenShortPacket(sliced, recvDcidLen, k, spaces[2].largestReceived)
+                    let (p1, e1) = OpenShortPacketAt(data, pos, Int64(data.size), recvDcidLen, k, spaces[2].largestReceived)
                     lastError = e1.getOrThrow().message
                     return
                 }
@@ -722,13 +727,13 @@ public class QuicClient {
                 let limit = st.consumed + AppStreamWindow
                 if (limit > st.maxSent) {
                     st.maxSent = limit
-                    pendingFrames[2].add(EncodeMaxStreamDataFrame(f.streamId, UInt64(limit)))
+                    enqueueFrame(2, EncodeMaxStreamDataFrame(f.streamId, UInt64(limit)))
                 }
             } else if (f.kind == FrameDataBlocked) {
                 let limit = connConsumed + AppConnWindow
                 if (limit > connMaxSent) {
                     connMaxSent = limit
-                    pendingFrames[2].add(EncodeVarintFrame(FrameMaxData, UInt64(limit)))
+                    enqueueFrame(2, EncodeVarintFrame(FrameMaxData, UInt64(limit)))
                 }
             }
         }
@@ -846,10 +851,17 @@ public class QuicClient {
         }
     }
 
+    private func enqueueFrame(level: Int64, frame: Array<Byte>): Unit {
+        pendingFrames[level].add(frame)
+        if (level == 2) {
+            pendingFrameBytes += Int64(frame.size)
+        }
+    }
+
     private func sendCrypto(level: Int64, data: Array<Byte>): Unit {
         let frames = EncodeCryptoFrame(cryptoSendOffset[level], data)
         cryptoSendOffset[level] += data.size
-        pendingFrames[level].add(frames)
+        enqueueFrame(level, frames)
     }
 
     private let pendingFrames: Array<ArrayList<Array<Byte>>> = [
@@ -978,6 +990,17 @@ public class QuicClient {
                 break
             }
         }
+        if (level == 2 && head > 0) {
+            var freed: Int64 = 0
+            var fi: Int64 = 0
+            while (fi < head && fi < Int64(queue.size)) {
+                freed += Int64(queue[fi].size)
+                fi += 1
+            }
+            pendingFrameBytes -= freed
+            if (pendingFrameBytes < 0) { pendingFrameBytes = 0 }
+            if (freed > 0) { sendWake.signal() }
+        }
         dropQueued(queue, head)
     }
 
@@ -1016,7 +1039,7 @@ public class QuicClient {
                     connConsumed += unread
                     if (connConsumed + AppConnWindow - connMaxSent >= AppConnWindow / 2) {
                         connMaxSent = connConsumed + AppConnWindow
-                        pendingFrames[2].add(EncodeVarintFrame(FrameMaxData, UInt64(connMaxSent)))
+                        enqueueFrame(2, EncodeVarintFrame(FrameMaxData, UInt64(connMaxSent)))
                         sendPending(2, false)
                     }
                 }
@@ -1057,6 +1080,19 @@ public class QuicClient {
             if (closed || appWrite.isNone()) {
                 return false
             }
+            var waitRounds: Int64 = 0
+            while (!closed && appWrite.isSome() && pendingFrameBytes >= MaxClientQueuedBytes) {
+                lock.unlock()
+                sendWake.wait(Duration.millisecond * 2)
+                lock.lock()
+                waitRounds += 1
+                if (waitRounds > 15000) {
+                    return false
+                }
+            }
+            if (closed || appWrite.isNone()) {
+                return false
+            }
             let st = streamState(id)
             // 单帧只能装进一个包，整块编码出的帧一旦大于 cwnd 就永久发不出去（见 sendPending）。
             // 按 QuicMaxFrameBytes 切分，接收侧按 offset 重组，协议上等价。
@@ -1066,12 +1102,12 @@ public class QuicClient {
                 let take = if (total - off < QuicMaxFrameBytes) { total - off } else { QuicMaxFrameBytes }
                 let last = off + take >= total
                 // data[a..b] 是别名视图，EncodeStreamFrame 逐字节复制进新数组，安全
-                pendingFrames[2].add(EncodeStreamFrame(id, st.sendOffset, data[off..off + take], fin && last, true))
+                enqueueFrame(2, EncodeStreamFrame(id, st.sendOffset, data[off..off + take], fin && last, true))
                 st.sendOffset += take
                 off += take
             }
             if (total == 0) {
-                pendingFrames[2].add(EncodeStreamFrame(id, st.sendOffset, data, fin, true))
+                enqueueFrame(2, EncodeStreamFrame(id, st.sendOffset, data, fin, true))
             }
             sendPending(2, false)
             return true
@@ -1097,13 +1133,13 @@ public class QuicClient {
             st.consumed += n
             if (st.consumed + AppStreamWindow - st.maxSent >= AppStreamWindow / 2) {
                 st.maxSent = st.consumed + AppStreamWindow
-                pendingFrames[2].add(EncodeMaxStreamDataFrame(id, UInt64(st.maxSent)))
+                enqueueFrame(2, EncodeMaxStreamDataFrame(id, UInt64(st.maxSent)))
                 sendPending(2, false)
             }
             connConsumed += n
             if (connConsumed + AppConnWindow - connMaxSent >= AppConnWindow / 2) {
                 connMaxSent = connConsumed + AppConnWindow
-                pendingFrames[2].add(EncodeVarintFrame(FrameMaxData, UInt64(connMaxSent)))
+                enqueueFrame(2, EncodeVarintFrame(FrameMaxData, UInt64(connMaxSent)))
                 sendPending(2, false)
             }
             if (st.fin && st.data.Size() == 0 && st.pending.size == 0) {
@@ -1255,7 +1291,7 @@ public class QuicClient {
             if (lost.size > 0) {
                 congestion.OnLoss()
                 for (payload in lost) {
-                    pendingFrames[level].add(payload)
+                    enqueueFrame(level, payload)
                 }
                 sendPending(level, level == 0)
             }
@@ -1299,7 +1335,7 @@ public class QuicClient {
         }
         for (pn in oldest) {
             if (let Some(sp) <- spaces[2].sent.remove(pn)) {
-                pendingFrames[2].add(sp.payload)
+                enqueueFrame(2, sp.payload)
             }
         }
         ptoCount += 1
