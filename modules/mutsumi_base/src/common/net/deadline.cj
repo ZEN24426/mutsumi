@@ -13,7 +13,7 @@ package mutsumi_base.common.net
 //   pipeBusy=true                 ≡  resultCh 为空（pipe 读线程持有令牌）
 // 超时由 wait(timeout=剩余毫秒) 实现，无需独立 timer 线程。
 
-import std.sync.{MultiConditionMonitor, ConditionID}
+import std.sync.{Mutex, Condition}
 import std.time.DateTime
 import mutsumi_base.common.buf
 import mutsumi_base.common.netip
@@ -57,8 +57,8 @@ protected class ConnReadResult {
 
 public class DeadlineConn <: ExtendedConn {
     protected let conn: ExtendedConn
-    protected let mon: MultiConditionMonitor
-    protected let cid: ConditionID
+    protected let mon: Mutex
+    protected let cid: Condition
     protected var cached: Option<ConnReadResult> = None
     protected var pipeBusy: Bool = false
     protected var readDeadlineMs: Int64 = 0
@@ -67,9 +67,9 @@ public class DeadlineConn <: ExtendedConn {
 
     public init(conn: Conn) {
         this.conn = NewExtendedConn(conn)
-        this.mon = MultiConditionMonitor()
+        this.mon = Mutex()
         this.mon.lock()
-        this.cid = this.mon.newCondition()
+        this.cid = this.mon.condition()
         this.mon.unlock()
     }
 
@@ -100,9 +100,9 @@ public class DeadlineConn <: ExtendedConn {
                             this.mon.unlock()
                             return (0, Some(ErrDeadlineExceeded))
                         }
-                        this.mon.wait(this.cid, timeout: Duration.millisecond * (this.readDeadlineMs - now))
+                        this.cid.wait(timeout: Duration.millisecond * (this.readDeadlineMs - now))
                     } else {
-                        this.mon.wait(this.cid, timeout: Duration.millisecond * 3600000)
+                        this.cid.wait(timeout: Duration.millisecond * 3600000)
                     }
             }
         }
@@ -116,7 +116,7 @@ public class DeadlineConn <: ExtendedConn {
             let r = this.conn.Read(buffer, offset, length)
             this.mon.lock()
             this.inRead = false
-            this.mon.notifyAll(this.cid)
+            this.cid.notifyAll()
             this.mon.unlock()
             return r
         }
@@ -141,7 +141,7 @@ public class DeadlineConn <: ExtendedConn {
         this.mon.lock()
         this.cached = Some(ConnReadResult(data, err))
         this.pipeBusy = false
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
     }
 
@@ -170,9 +170,9 @@ public class DeadlineConn <: ExtendedConn {
                             this.mon.unlock()
                             return Some(ErrDeadlineExceeded)
                         }
-                        this.mon.wait(this.cid, timeout: Duration.millisecond * (this.readDeadlineMs - now))
+                        this.cid.wait(timeout: Duration.millisecond * (this.readDeadlineMs - now))
                     } else {
-                        this.mon.wait(this.cid, timeout: Duration.millisecond * 3600000)
+                        this.cid.wait(timeout: Duration.millisecond * 3600000)
                     }
             }
         }
@@ -186,7 +186,7 @@ public class DeadlineConn <: ExtendedConn {
             let err = this.conn.ReadBuffer(buffer)
             this.mon.lock()
             this.inRead = false
-            this.mon.notifyAll(this.cid)
+            this.cid.notifyAll()
             this.mon.unlock()
             return err
         }
@@ -212,13 +212,13 @@ public class DeadlineConn <: ExtendedConn {
         if (this.inRead) {
             // 调用方正阻塞在直读：切换为透传模式，让底层打断
             this.disablePipe = true
-            this.mon.notifyAll(this.cid)
+            this.cid.notifyAll()
             this.mon.unlock()
             this.conn.SetReadDeadline(t)
             return
         }
         this.readDeadlineMs = t
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
     }
 
@@ -300,8 +300,8 @@ protected enum PCReadResult {
 // open：供 DeadlineEnhancePacketConn 继承（Cangjie 类默认不可继承）
 public open class DeadlinePacketConn <: PacketConn {
     protected let pc: PacketConn
-    protected let mon: MultiConditionMonitor
-    protected let cid: ConditionID
+    protected let mon: Mutex
+    protected let cid: Condition
     protected var cached: Option<PCReadResult> = None
     protected var pipeBusy: Bool = false
     protected var readDeadlineMs: Int64 = 0
@@ -310,9 +310,9 @@ public open class DeadlinePacketConn <: PacketConn {
 
     public init(pc: PacketConn) {
         this.pc = pc
-        this.mon = MultiConditionMonitor()
+        this.mon = Mutex()
         this.mon.lock()
-        this.cid = this.mon.newCondition()
+        this.cid = this.mon.condition()
         this.mon.unlock()
     }
 
@@ -327,7 +327,7 @@ public open class DeadlinePacketConn <: PacketConn {
                     return (n, addr, err)
                 case Some(PCReadResult.Wait(_)) =>
                     // 另一读法的结果：推回等待其消费者（让步）
-                    this.mon.wait(this.cid, timeout: Duration.millisecond)
+                    this.cid.wait(timeout: Duration.millisecond)
                 case None =>
                     if (!this.pipeBusy) {
                         this.mon.unlock()
@@ -339,9 +339,9 @@ public open class DeadlinePacketConn <: PacketConn {
                             this.mon.unlock()
                             return (0, dummyAddr(), Some(ErrDeadlineExceeded))
                         }
-                        this.mon.wait(this.cid, timeout: Duration.millisecond * (this.readDeadlineMs - now))
+                        this.cid.wait(timeout: Duration.millisecond * (this.readDeadlineMs - now))
                     } else {
-                        this.mon.wait(this.cid, timeout: Duration.millisecond * 3600000)
+                        this.cid.wait(timeout: Duration.millisecond * 3600000)
                     }
             }
         }
@@ -355,7 +355,7 @@ public open class DeadlinePacketConn <: PacketConn {
             let r = this.pc.ReadFrom(buffer, offset, length)
             this.mon.lock()
             this.inRead = false
-            this.mon.notifyAll(this.cid)
+            this.cid.notifyAll()
             this.mon.unlock()
             return r
         }
@@ -377,7 +377,7 @@ public open class DeadlinePacketConn <: PacketConn {
         this.mon.lock()
         this.cached = Some(PCReadResult.From(data, addr, err))
         this.pipeBusy = false
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
     }
 
@@ -411,13 +411,13 @@ public open class DeadlinePacketConn <: PacketConn {
         }
         if (this.inRead) {
             this.disablePipe = true
-            this.mon.notifyAll(this.cid)
+            this.cid.notifyAll()
             this.mon.unlock()
             this.pc.SetReadDeadline(t)
             return
         }
         this.readDeadlineMs = t
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
     }
 }
@@ -442,7 +442,7 @@ public class DeadlineEnhancePacketConn <: DeadlinePacketConn & EnhancePacketConn
                     return w
                 case Some(PCReadResult.From(_, _, _)) =>
                     // 另一读法的结果：推回等待其消费者（让步）
-                    this.mon.wait(this.cid, timeout: Duration.millisecond)
+                    this.cid.wait(timeout: Duration.millisecond)
                 case None =>
                     if (!this.pipeBusy) {
                         this.mon.unlock()
@@ -455,9 +455,9 @@ public class DeadlineEnhancePacketConn <: DeadlinePacketConn & EnhancePacketConn
                             return WaitReadFromResult(Array<Byte>(0, repeat: 0), { => }, dummyAddr(),
                                 Some(ErrDeadlineExceeded))
                         }
-                        this.mon.wait(this.cid, timeout: Duration.millisecond * (this.readDeadlineMs - now))
+                        this.cid.wait(timeout: Duration.millisecond * (this.readDeadlineMs - now))
                     } else {
-                        this.mon.wait(this.cid, timeout: Duration.millisecond * 3600000)
+                        this.cid.wait(timeout: Duration.millisecond * 3600000)
                     }
             }
         }
@@ -471,7 +471,7 @@ public class DeadlineEnhancePacketConn <: DeadlinePacketConn & EnhancePacketConn
             let w = this.epc.WaitReadFrom()
             this.mon.lock()
             this.inRead = false
-            this.mon.notifyAll(this.cid)
+            this.cid.notifyAll()
             this.mon.unlock()
             return w
         }
@@ -489,7 +489,7 @@ public class DeadlineEnhancePacketConn <: DeadlinePacketConn & EnhancePacketConn
         this.mon.lock()
         this.cached = Some(PCReadResult.Wait(w))
         this.pipeBusy = false
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
     }
 }

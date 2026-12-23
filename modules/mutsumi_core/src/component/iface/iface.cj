@@ -30,23 +30,13 @@ import mutsumi_base.common.singledo
 // addr@24/netmask@32/ifu@40/data@48；@C struct 由 cjc 按 C 布局排布）。
 @C
 struct ifaddrsRec {
-    var ifa_next: CPointer<ifaddrsRec>
-    var ifa_name: CString
-    var ifa_flags: UInt32
-    var ifa_addr: CPointer<UInt8>
-    var ifa_netmask: CPointer<UInt8>
-    var ifa_dstaddr: CPointer<UInt8>
-    var ifa_data: CPointer<UInt8>
-
-    init() {
-        ifa_next = CPointer<ifaddrsRec>()
-        ifa_name = unsafe { LibC.mallocCString("") }
-        ifa_flags = 0
-        ifa_addr = CPointer<UInt8>()
-        ifa_netmask = CPointer<UInt8>()
-        ifa_dstaddr = CPointer<UInt8>()
-        ifa_data = CPointer<UInt8>()
-    }
+    var ifa_next: CPointer<ifaddrsRec> = CPointer<ifaddrsRec>()
+    var ifa_name: CString = unsafe { LibC.mallocCString("") }
+    var ifa_flags: UInt32 = 0
+    var ifa_addr: CPointer<UInt8> = CPointer<UInt8>()
+    var ifa_netmask: CPointer<UInt8> = CPointer<UInt8>()
+    var ifa_dstaddr: CPointer<UInt8> = CPointer<UInt8>()
+    var ifa_data: CPointer<UInt8> = CPointer<UInt8>()
 }
 
 @C

@@ -20,7 +20,7 @@ package mutsumi_core.tunnel
 //     空值将空指针；MiaoMeng 显式报错防 None 解包）。
 
 import std.collection.{ArrayList, HashMap, ReadOnlyList, ReadOnlyMap}
-import std.sync.{MultiConditionMonitor, ConditionID, Mutex, AtomicReference}
+import std.sync.{Mutex, AtomicReference, Condition}
 
 import mutsumi_base.common.atomic
 import mutsumi_base.common.context
@@ -1156,13 +1156,13 @@ func udpDialBody(sender: constant.PacketSender, packet: constant.PacketAdapter, 
 // 交接原语替代（std.sync.Mutex 属主校验，跨线程 unlock 抛异常）。
 // Arm 后 Release 前的 Acquire 阻塞；未 Arm 时 Acquire 直通。
 class PeekHandoff {
-    private let mon = MultiConditionMonitor()
-    private let cid: ConditionID
+    private let mon = Mutex()
+    private let cid: Condition
     private var released = true
 
     init() {
         this.mon.lock()
-        this.cid = this.mon.newCondition()
+        this.cid = this.mon.condition()
         this.mon.unlock()
     }
 
@@ -1175,14 +1175,14 @@ class PeekHandoff {
     func Release(): Unit {
         this.mon.lock()
         this.released = true
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
     }
 
     func Acquire(): Unit {
         this.mon.lock()
         while (!this.released) {
-            this.mon.wait(this.cid, timeout: Duration.millisecond * 200)
+            this.cid.wait(timeout: Duration.millisecond * 200)
         }
         this.mon.unlock()
     }

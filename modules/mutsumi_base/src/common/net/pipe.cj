@@ -9,7 +9,7 @@ package mutsumi_base.common.net
 //     读端已缓冲 chunk 保留可读、读尽后才 EOF——sing pipe Close 语义，坑 234）。
 
 import std.collection.ArrayList
-import std.sync.{MultiConditionMonitor, ConditionID}
+import std.sync.{Mutex, Condition}
 import std.time.DateTime
 
 class pipeAddr <: Addr {
@@ -23,8 +23,8 @@ class pipeAddr <: Addr {
 }
 
 class pipePair {
-    let mon = MultiConditionMonitor()
-    let cid: ConditionID
+    let mon = Mutex()
+    let cid: Condition
     // chunksA：A 端可读队列（B 写入）；chunksB：B 端可读队列（A 写入）
     // headOffA/headOffB：本端队首 chunk 的已读偏移（ArrayList 无 insert，
     // 部分消费靠偏移量实现）
@@ -40,7 +40,7 @@ class pipePair {
 
     init() {
         mon.lock()
-        cid = mon.newCondition()
+        cid = mon.condition()
         mon.unlock()
     }
 
@@ -102,7 +102,7 @@ class pipeEnd <: Conn {
                     let _ = q.remove(at: 0)
                     setMyHeadOff(0)
                 }
-                pair.mon.notifyAll(pair.cid)
+                pair.cid.notifyAll()
                 pair.mon.unlock()
                 return (n, None)
             }
@@ -126,7 +126,7 @@ class pipeEnd <: Conn {
                     waitMs = remain
                 }
             }
-            pair.mon.wait(pair.cid, timeout: Duration.millisecond * waitMs)
+            pair.cid.wait(timeout: Duration.millisecond * waitMs)
         }
         return (0, None) // 不可达
     }
@@ -153,7 +153,7 @@ class pipeEnd <: Conn {
         } else {
             pair.chunksA.add(copyBuf)
         }
-        pair.mon.notifyAll(pair.cid)
+        pair.cid.notifyAll()
         pair.mon.unlock()
         return (length, None)
     }
@@ -165,7 +165,7 @@ class pipeEnd <: Conn {
         // 代理 body 丢失实测，坑 234）。
         pair.mon.lock()
         pair.closed = true
-        pair.mon.notifyAll(pair.cid)
+        pair.cid.notifyAll()
         pair.mon.unlock()
     }
 
@@ -186,7 +186,7 @@ class pipeEnd <: Conn {
             pair.readDeadlineB = t
             pair.writeDeadlineB = t
         }
-        pair.mon.notifyAll(pair.cid)
+        pair.cid.notifyAll()
         pair.mon.unlock()
     }
 
@@ -197,7 +197,7 @@ class pipeEnd <: Conn {
         } else {
             pair.readDeadlineB = t
         }
-        pair.mon.notifyAll(pair.cid)
+        pair.cid.notifyAll()
         pair.mon.unlock()
     }
 

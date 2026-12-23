@@ -17,7 +17,7 @@ package mutsumi_proto.transport.vmess
 
 import std.collection.{ArrayList, HashMap}
 import std.convert.*
-import std.sync.{ConditionID, MultiConditionMonitor}
+import std.sync.{Mutex, Condition}
 
 import mutsumi_base.common.base64
 import mutsumi_base.common.crypto.cryptoRand
@@ -660,8 +660,8 @@ class WsFastOpenConn <: net.Conn {
 public class WebsocketEarlyDataConn <: net.Conn {
     private let underlay: net.Conn
     private let cfg: WebsocketConfig
-    private let mon: MultiConditionMonitor = MultiConditionMonitor()
-    private let cid: ConditionID
+    private let mon: Mutex = Mutex()
+    private let cid: Condition
     private var inner: Option<net.Conn> = None
     private var fail: Option<Exception> = None
     private var done = false
@@ -672,14 +672,14 @@ public class WebsocketEarlyDataConn <: net.Conn {
         this.underlay = underlay
         this.cfg = cfg
         this.mon.lock()
-        this.cid = this.mon.newCondition()
+        this.cid = this.mon.condition()
         this.mon.unlock()
     }
 
     func waitReady(): (Option<net.Conn>, Option<Exception>) {
         this.mon.lock()
         while ((!this.done) && (!this.closed)) {
-            this.mon.wait(this.cid, timeout: Duration.millisecond * 3600000)
+            this.cid.wait(timeout: Duration.millisecond * 3600000)
         }
         let inn = this.inner
         let f = this.fail
@@ -742,7 +742,7 @@ public class WebsocketEarlyDataConn <: net.Conn {
         } else {
             this.inner = wc
         }
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
         if (de.isSome()) {
             this.underlay.Close()
@@ -762,7 +762,7 @@ public class WebsocketEarlyDataConn <: net.Conn {
         this.mon.lock()
         this.closed = true
         let inn = this.inner
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
         match (inn) {
             case Some(conn) => conn.Close()

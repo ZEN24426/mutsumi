@@ -8,7 +8,7 @@ package mutsumi_proto.transport.ssh
 // 回调）；`HostKey` 配置是叠在验签之后的密钥 pin，不是替代品。
 
 import std.collection.{ArrayList, HashMap}
-import std.sync.{ConditionID, MultiConditionMonitor, Mutex}
+import std.sync.{Mutex, Condition}
 import std.time.DateTime
 
 import mutsumi_base.common.crypto.{AES, GCM, cryptoRand, x25519Keypair, x25519Shared}
@@ -166,8 +166,8 @@ public class SshChannel <: net.Conn {
     var remoteMax: Int64 = 32768
     var localWindow: Int64 = sshLocalWindow
     var consumed: Int64 = 0
-    let mon: MultiConditionMonitor = MultiConditionMonitor()
-    let cid: ConditionID
+    let mon: Mutex = Mutex()
+    let cid: Condition
     var pending: ArrayList<Byte> = ArrayList<Byte>()
     var pendingOff: Int64 = 0
     var confirmed: Bool = false
@@ -179,7 +179,7 @@ public class SshChannel <: net.Conn {
         this.sess = sess
         this.sid = sid
         this.mon.lock()
-        this.cid = this.mon.newCondition()
+        this.cid = this.mon.condition()
         this.mon.unlock()
     }
 
@@ -190,7 +190,7 @@ public class SshChannel <: net.Conn {
         remoteWindow = win
         remoteMax = if (maxpkt > 0) { maxpkt } else { 32768 }
         confirmed = true
-        mon.notifyAll(cid)
+        cid.notifyAll()
         mon.unlock()
     }
 
@@ -198,35 +198,35 @@ public class SshChannel <: net.Conn {
         mon.lock()
         openErr = Some(Exception("ssh channel open failed: ${reason}"))
         closed = true
-        mon.notifyAll(cid)
+        cid.notifyAll()
         mon.unlock()
     }
 
     func addWindow(n: Int64): Unit {
         mon.lock()
         remoteWindow += n
-        mon.notifyAll(cid)
+        cid.notifyAll()
         mon.unlock()
     }
 
     func addData(data: Array<Byte>): Unit {
         mon.lock()
         for (b in data) { pending.add(b) }
-        mon.notifyAll(cid)
+        cid.notifyAll()
         mon.unlock()
     }
 
     func markEof(): Unit {
         mon.lock()
         eof = true
-        mon.notifyAll(cid)
+        cid.notifyAll()
         mon.unlock()
     }
 
     func markClosed(): Unit {
         mon.lock()
         closed = true
-        mon.notifyAll(cid)
+        cid.notifyAll()
         mon.unlock()
     }
 
@@ -239,7 +239,7 @@ public class SshChannel <: net.Conn {
                 if (remain <= 0) {
                     return Some(Exception("ssh channel open timeout"))
                 }
-                mon.wait(cid, timeout: Duration.millisecond * remain)
+                cid.wait(timeout: Duration.millisecond * remain)
             }
         } finally {
             mon.unlock()
@@ -261,7 +261,7 @@ public class SshChannel <: net.Conn {
                 err = Some(net.NetTimeoutException("ssh channel read timeout"))
                 break
             }
-            mon.wait(cid, timeout: Duration.millisecond * remain)
+            cid.wait(timeout: Duration.millisecond * remain)
         }
         if (err.isNone()) {
             if (pendingOff < pending.size) {
@@ -297,7 +297,7 @@ public class SshChannel <: net.Conn {
                     mon.unlock()
                     return (off, Some(net.NetTimeoutException("ssh channel write timeout")))
                 }
-                mon.wait(cid, timeout: Duration.millisecond * remain)
+                cid.wait(timeout: Duration.millisecond * remain)
             }
             if (closed) {
                 mon.unlock()
@@ -325,7 +325,7 @@ public class SshChannel <: net.Conn {
         mon.lock()
         let already = closed
         closed = true
-        mon.notifyAll(cid)
+        cid.notifyAll()
         mon.unlock()
         if (!already) {
             sess.SendChannelClose(this)
@@ -373,8 +373,8 @@ public class SshClient <: SshSession {
     let hostKeyAlgs: Array<String>
     var sessionId: Array<Byte> = Array<Byte>(0, repeat: 0)
     let writeMux: Mutex = Mutex()
-    let sessionMon: MultiConditionMonitor = MultiConditionMonitor()
-    let sessionCid: ConditionID
+    let sessionMon: Mutex = Mutex()
+    let sessionCid: Condition
     let channels: HashMap<Int64, SshChannel> = HashMap<Int64, SshChannel>()
     let channelLock: Mutex = Mutex()
     var nextSid: Int64 = 0
@@ -397,7 +397,7 @@ public class SshClient <: SshSession {
         this.hostKeys = hostKeys
         this.hostKeyAlgs = hostKeyAlgs
         this.sessionMon.lock()
-        this.sessionCid = this.sessionMon.newCondition()
+        this.sessionCid = this.sessionMon.condition()
         this.sessionMon.unlock()
     }
 
@@ -834,7 +834,7 @@ public class SshClient <: SshSession {
         channelLock.unlock()
         sessionMon.lock()
         closed = true
-        sessionMon.notifyAll(sessionCid)
+        sessionCid.notifyAll()
         sessionMon.unlock()
     }
 
@@ -931,7 +931,7 @@ public class SshClient <: SshSession {
     public override func Close(): Unit {
         sessionMon.lock()
         closed = true
-        sessionMon.notifyAll(sessionCid)
+        sessionCid.notifyAll()
         sessionMon.unlock()
         channelLock.lock()
         let copy = ArrayList<SshChannel>()

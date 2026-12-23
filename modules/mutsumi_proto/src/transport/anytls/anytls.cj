@@ -11,7 +11,7 @@ package mutsumi_proto.transport.anytls
 
 import std.collection.{ArrayList, HashMap}
 import std.convert.*
-import std.sync.{ConditionID, MultiConditionMonitor, Mutex}
+import std.sync.{Mutex, Condition}
 import std.time.DateTime
 
 import mutsumi_base.common.atomic.{NewPointer, Pointer}
@@ -173,8 +173,8 @@ func randBelow(n: Int64): Int64 {
 // ===== 流管道 =====
 
 class StreamPipe {
-    private let mon = MultiConditionMonitor()
-    private let cid: ConditionID
+    private let mon = Mutex()
+    private let cid: Condition
     private var chunks = ArrayList<Array<Byte>>()
     private var offset: Int64 = 0
     private var closed = false
@@ -184,7 +184,7 @@ class StreamPipe {
 
     init() {
         mon.lock()
-        cid = mon.newCondition()
+        cid = mon.condition()
         mon.unlock()
     }
 
@@ -195,7 +195,7 @@ class StreamPipe {
         mon.lock()
         if (!closed) {
             chunks.add(data)
-            mon.notifyAll(cid)
+            cid.notifyAll()
         }
         mon.unlock()
     }
@@ -204,7 +204,7 @@ class StreamPipe {
         mon.lock()
         closed = true
         closeErr = err
-        mon.notifyAll(cid)
+        cid.notifyAll()
         mon.unlock()
     }
 
@@ -240,7 +240,7 @@ class StreamPipe {
                 mon.unlock()
                 return (0, Some(Exception("i/o timeout")))
             }
-            mon.wait(cid, timeout: Duration.second)
+            cid.wait(timeout: Duration.second)
         }
         return (0, Some(io.EOFException()))
     }

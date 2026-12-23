@@ -8,7 +8,7 @@ package mutsumi_inbound.listener.inner
 //   - HandleTcp 的 tunnel 参数非可空（Go 检查 nil 参数此处无意义），保留。
 
 import std.collection.ArrayList
-import std.sync.{MultiConditionMonitor, ConditionID}
+import std.sync.{Mutex, Condition}
 import std.time.DateTime
 
 import mutsumi_inbound.adapter.inbound
@@ -91,8 +91,8 @@ class innerUDPPacketConn <: net.PacketConn {
     private let tunnel: constant.Tunnel
     private let proxy: String
     private let localAddrV: net.Addr
-    private let mon = MultiConditionMonitor()
-    private let readCid: ConditionID
+    private let mon = Mutex()
+    private let readCid: Condition
     // readChan（容量 innerUDPQueueSize）→ 有界 ArrayList 队列
     private var queue = ArrayList<innerUDPDatagram>()
     private var closed = false
@@ -104,7 +104,7 @@ class innerUDPPacketConn <: net.PacketConn {
         this.proxy = proxy
         this.localAddrV = localAddr
         this.mon.lock()
-        this.readCid = this.mon.newCondition()
+        this.readCid = this.mon.condition()
         this.mon.unlock()
     }
 
@@ -130,11 +130,11 @@ class innerUDPPacketConn <: net.PacketConn {
                 }
                 let _ = pool.Put(dg.data)
                 if (n < dg.data.size) {
-                    this.mon.notifyAll(this.readCid)
+                    this.readCid.notifyAll()
                     this.mon.unlock()
                     return (n, dg.addr, Some(io.ErrShortBufferException()))
                 }
-                this.mon.notifyAll(this.readCid)
+                this.readCid.notifyAll()
                 this.mon.unlock()
                 return (n, dg.addr, None)
             }
@@ -148,9 +148,9 @@ class innerUDPPacketConn <: net.PacketConn {
                     this.mon.unlock()
                     return (0, this.localAddrV, Some(net.NetTimeoutException("i/o timeout")))
                 }
-                this.mon.wait(this.readCid, timeout: Duration.millisecond * remain)
+                this.readCid.wait(timeout: Duration.millisecond * remain)
             } else {
-                this.mon.wait(this.readCid, timeout: Duration.millisecond * 1000)
+                this.readCid.wait(timeout: Duration.millisecond * 1000)
             }
         }
         throw IllegalStateException("unreachable")
@@ -190,7 +190,7 @@ class innerUDPPacketConn <: net.PacketConn {
         }
         this.closed = true
         this.queue.clear()
-        this.mon.notifyAll(this.readCid)
+        this.readCid.notifyAll()
         this.mon.unlock()
     }
 
@@ -202,14 +202,14 @@ class innerUDPPacketConn <: net.PacketConn {
         this.mon.lock()
         this.readDeadline = t
         this.writeDeadline = t
-        this.mon.notifyAll(this.readCid)
+        this.readCid.notifyAll()
         this.mon.unlock()
     }
 
     public func SetReadDeadline(t: Int64): Unit {
         this.mon.lock()
         this.readDeadline = t
-        this.mon.notifyAll(this.readCid)
+        this.readCid.notifyAll()
         this.mon.unlock()
     }
 
@@ -230,7 +230,7 @@ class innerUDPPacketConn <: net.PacketConn {
         }
         if (this.queue.size < innerUDPQueueSize) {
             this.queue.add(innerUDPDatagram(payload, addr))
-            this.mon.notifyAll(this.readCid)
+            this.readCid.notifyAll()
         } else {
             let _ = pool.Put(payload)
         }

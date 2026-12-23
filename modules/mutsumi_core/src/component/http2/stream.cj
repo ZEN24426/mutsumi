@@ -11,7 +11,7 @@ package mutsumi_core.component.http2
 //   无连接复用（每个传输连接独立一条 h2 会话）。
 
 import std.collection.ArrayList
-import std.sync.{ConditionID, MultiConditionMonitor, Mutex}
+import std.sync.{Mutex, Condition}
 
 import mutsumi_base.common.io
 import mutsumi_base.common.net
@@ -20,8 +20,8 @@ public class StreamConn <: net.Conn {
     private let conn: net.Conn
     private let sid: Int64
     private let writeMux = Mutex()
-    private let mon = MultiConditionMonitor()
-    private let cid: ConditionID
+    private let mon = Mutex()
+    private let cid: Condition
     private var chunks = ArrayList<Array<Byte>>()
     private var chunkOff: Int64 = 0
     private var remoteDone = false
@@ -40,7 +40,7 @@ public class StreamConn <: net.Conn {
         this.conn = conn
         this.sid = sid
         this.mon.lock()
-        this.cid = this.mon.newCondition()
+        this.cid = this.mon.condition()
         this.mon.unlock()
     }
 
@@ -125,7 +125,7 @@ public class StreamConn <: net.Conn {
                         waitMs = left
                     }
                 }
-                this.mon.wait(this.cid, timeout: Duration.millisecond * waitMs)
+                this.cid.wait(timeout: Duration.millisecond * waitMs)
             }
         } finally {
             this.mon.unlock()
@@ -141,7 +141,7 @@ public class StreamConn <: net.Conn {
             this.errMsg = msg
         }
         this.remoteDone = true
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
     }
 
@@ -151,14 +151,14 @@ public class StreamConn <: net.Conn {
         }
         this.mon.lock()
         this.chunks.add(data)
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
     }
 
     func markRemoteDone(): Unit {
         this.mon.lock()
         this.remoteDone = true
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
     }
 
@@ -173,7 +173,7 @@ public class StreamConn <: net.Conn {
                 let delta = val - this.initialWindow
                 this.initialWindow = val
                 this.sendWindow += delta
-                this.mon.notifyAll(this.cid)
+                this.cid.notifyAll()
                 this.mon.unlock()
             } else if (id == 0x5) {
                 if (val >= 16384 && val <= 16777215) {
@@ -193,7 +193,7 @@ public class StreamConn <: net.Conn {
         } else if (streamSid == this.sid) {
             this.sendWindow += inc
         }
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
     }
 
@@ -322,7 +322,7 @@ public class StreamConn <: net.Conn {
                         waitMs = left
                     }
                 }
-                this.mon.wait(this.cid, timeout: Duration.millisecond * waitMs)
+                this.cid.wait(timeout: Duration.millisecond * waitMs)
             }
         } finally {
             this.mon.unlock()
@@ -403,7 +403,7 @@ public class StreamConn <: net.Conn {
         if (this.errMsg == "" && !this.remoteDone) {
             this.errMsg = "use of closed network connection"
         }
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
         try {
             this.conn.Close()
@@ -430,21 +430,21 @@ public class StreamConn <: net.Conn {
         this.mon.lock()
         this.readDeadline = t
         this.writeDeadline = t
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
     }
 
     public func SetReadDeadline(t: Int64): Unit {
         this.mon.lock()
         this.readDeadline = t
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
     }
 
     public func SetWriteDeadline(t: Int64): Unit {
         this.mon.lock()
         this.writeDeadline = t
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
     }
 }

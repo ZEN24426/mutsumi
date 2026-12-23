@@ -10,7 +10,7 @@ package mutsumi_core.component.sniffer
 // match 裸标识符是绑定模式）。验证测试跨包（verify），供测试直查的成员均 public。
 
 import std.collection.ArrayList
-import std.sync.{ConditionID, MultiConditionMonitor}
+import std.sync.{Mutex, Condition}
 
 import mutsumi_base.common.crypto.{AES, GCM, hkdfExpand, hkdfExtract, SHA256}
 import mutsumi_base.common.netip
@@ -340,15 +340,15 @@ public class QuicPacketSender <: constant.PacketSender {
 
     private let sender: constant.PacketSender
     private let replaceDomain: sniffer.ReplaceDomain
-    private let mon = MultiConditionMonitor()
-    private let doneCid: ConditionID
+    private let mon = Mutex()
+    private let doneCid: Condition
 
     // 裸构造（对照 Go &quicPacketSender{}，供子测试直查内部状态）。
     public init() {
         this.sender = NoopPacketSender()
         this.replaceDomain = { _, _ => }
         this.mon.lock()
-        this.doneCid = this.mon.newCondition()
+        this.doneCid = this.mon.condition()
         this.mon.unlock()
     }
 
@@ -356,7 +356,7 @@ public class QuicPacketSender <: constant.PacketSender {
         this.sender = packetSender
         this.replaceDomain = replaceDomain
         this.mon.lock()
-        this.doneCid = this.mon.newCondition()
+        this.doneCid = this.mon.condition()
         this.mon.unlock()
     }
 
@@ -384,7 +384,7 @@ public class QuicPacketSender <: constant.PacketSender {
         try {
             // Go select <-done / <-time.After：closed 前置检查防丢通知。
             if (!this.closed) {
-                let ok = this.mon.wait(this.doneCid, timeout: quicWaitConn)
+                let ok = this.doneCid.wait(timeout: quicWaitConn)
                 if (!ok) {
                     closeLocked()
                 }
@@ -409,7 +409,7 @@ public class QuicPacketSender <: constant.PacketSender {
     private func closeLocked(): Unit {
         if (!this.closed) {
             this.closed = true
-            this.mon.notifyAll(this.doneCid)
+            this.doneCid.notifyAll()
             this.buffer = Array<Byte>(0, repeat: 0)
             this.receivedCryptoData = Bitmap()
             this.contiguousCryptoEnd = 0

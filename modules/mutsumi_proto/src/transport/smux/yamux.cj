@@ -9,7 +9,7 @@ package mutsumi_proto.transport.smux
 // 差异：无 keepalive 主动 ping、无 RTT 窗口自适应、无 GoAway 重连。
 
 import std.collection.{ArrayList, HashMap}
-import std.sync.{ConditionID, MultiConditionMonitor, Mutex}
+import std.sync.{Mutex, Condition}
 import std.time.DateTime
 
 import mutsumi_base.common.io
@@ -85,8 +85,8 @@ func readYamuxFrame(conn: net.Conn): (Byte, UInt16, UInt32, UInt32, Array<Byte>,
 public class YamuxSession {
     let conn: net.Conn
     let writeMux: Mutex
-    let mon: MultiConditionMonitor
-    let cid: ConditionID
+    let mon: Mutex
+    let cid: Condition
     let streams: HashMap<UInt32, YamuxStream> = HashMap<UInt32, YamuxStream>()
     let acceptQueue: ArrayList<YamuxStream> = ArrayList<YamuxStream>()
     let isServer: Bool
@@ -99,9 +99,9 @@ public class YamuxSession {
         this.isServer = isServer
         this.nextSid = if (isServer) { 2 } else { 1 }
         this.writeMux = Mutex()
-        this.mon = MultiConditionMonitor()
+        this.mon = Mutex()
         this.mon.lock()
-        this.cid = this.mon.newCondition()
+        this.cid = this.mon.condition()
         this.mon.unlock()
         spawn {
             this.recvLoop()
@@ -149,7 +149,7 @@ public class YamuxSession {
                             if (this.isServer) {
                                 this.acceptQueue.add(ns)
                             }
-                            this.mon.notifyAll(this.cid)
+                            this.cid.notifyAll()
                             st = Some(ns)
                         }
                         if (let Some(ss) <- st) {
@@ -192,7 +192,7 @@ public class YamuxSession {
             this.streams.get(sid).getOrThrow().failLocked("yamux: session closed")
         }
         this.streams.clear()
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
         try {
             this.conn.Close()
@@ -233,7 +233,7 @@ public class YamuxSession {
                 this.mon.unlock()
                 return (None, Some(Exception("yamux: session closed")))
             }
-            this.mon.wait(this.cid, timeout: Duration.second)
+            this.cid.wait(timeout: Duration.second)
         }
         this.mon.unlock()
         return (None, Some(Exception("yamux: unreachable")))
@@ -256,7 +256,7 @@ public class YamuxSession {
             this.streams.get(sid).getOrThrow().failLocked("yamux: session closed")
         }
         this.streams.clear()
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
         try {
             this.conn.Close()
@@ -289,12 +289,12 @@ public class YamuxStream <: net.Conn {
             return
         }
         this.chunks.add(data)
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
     }
 
     func markRemoteDoneLocked(): Unit {
         this.remoteDone = true
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
     }
 
     func failLocked(msg: String): Unit {
@@ -302,12 +302,12 @@ public class YamuxStream <: net.Conn {
             this.errMsg = msg
         }
         this.remoteDone = true
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
     }
 
     func addSendWindowLocked(inc: Int64): Unit {
         this.sendWindow += inc
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
     }
 
     public func Read(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
@@ -361,7 +361,7 @@ public class YamuxStream <: net.Conn {
                         waitMs = left
                     }
                 }
-                this.sess.mon.wait(this.sess.cid, timeout: Duration.millisecond * waitMs)
+                this.sess.cid.wait(timeout: Duration.millisecond * waitMs)
             }
         } finally {
             this.sess.mon.unlock()
@@ -414,7 +414,7 @@ public class YamuxStream <: net.Conn {
                         waitMs = left
                     }
                 }
-                this.sess.mon.wait(this.sess.cid, timeout: Duration.millisecond * waitMs)
+                this.sess.cid.wait(timeout: Duration.millisecond * waitMs)
             }
             let chunk = Array<Byte>(allow, repeat: 0)
             for (i in 0..allow) {
@@ -439,7 +439,7 @@ public class YamuxStream <: net.Conn {
         this.closed = true
         let sendFin = !this.sentFin
         this.sentFin = true
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
         this.sess.mon.unlock()
         if (sendFin) {
             let _ = this.sess.send(ymWindowUpdate, ymFlagFIN, this.sid, 0)
@@ -459,21 +459,21 @@ public class YamuxStream <: net.Conn {
         this.sess.mon.lock()
         this.readDeadline = t
         this.writeDeadline = t
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
         this.sess.mon.unlock()
     }
 
     public func SetReadDeadline(t: Int64): Unit {
         this.sess.mon.lock()
         this.readDeadline = t
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
         this.sess.mon.unlock()
     }
 
     public func SetWriteDeadline(t: Int64): Unit {
         this.sess.mon.lock()
         this.writeDeadline = t
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
         this.sess.mon.unlock()
     }
 }

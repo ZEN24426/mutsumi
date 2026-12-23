@@ -4,7 +4,7 @@ package mutsumi_core.rules.provider
 // RuleStrategy/MrsRuleStrategy 接口 + 三策略 + NewStrategy 工厂。
 
 import std.collection.{ArrayList, HashMap}
-import std.sort.stableSort
+import std.sort.sort
 
 import mutsumi_base.common.io
 import mutsumi_base.common.utils.ToLower
@@ -111,9 +111,9 @@ public class DomainStrategy <: MrsRuleStrategy {
             })
 
             let arr = keys.toArray()
-            stableSort(arr, { l, r =>
+            sort(arr, by: { l, r =>
                 compareStr(trimPrefixStr(l, "."), trimPrefixStr(r, "."))
-            })
+            }, stable: true)
             var index: Int64 = 0
             while (index + 1 < arr.size) {
                 let domain = trimPrefixStr(arr[index], ".")
@@ -133,7 +133,7 @@ public class DomainStrategy <: MrsRuleStrategy {
             }
             // 含通配前缀的完整文本排序
             let arr2 = out.toArray()
-            stableSort(arr2, { l, r => compareStr(l, r) })
+            sort(arr2, by: { l, r => compareStr(l, r) }, stable: true)
             for (key in arr2) {
                 if (!f(key)) {
                     return

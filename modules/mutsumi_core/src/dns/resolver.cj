@@ -312,14 +312,14 @@ public class Resolver <: resolver.Resolver {
 
         // 对照 Go select{<-ch, <-ctx.Done()}：轮询取数；ctx 到期时先尝试即时取数，
         // 取不到则启动后台重试监视器并返回 ctx.Err()
-        var resultOpt = ch.tryDequeue()
+        var resultOpt = ch.tryRemove()
         while (resultOpt.isNone()) {
             if (ctx.Done()) {
-                resultOpt = ch.tryDequeue()
+                resultOpt = ch.tryRemove()
                 if (resultOpt.isNone()) {
                     spawn { // start a retrying monitor in background
                         // dequeue() 阻塞直到 singleflight 出结果
-                        let result = ch.dequeue()
+                        let result = ch.remove()
                         let shared = result.Shared
                         if (result.Err.isSome() && !shared) {
                             match (result.Val) {
@@ -336,7 +336,7 @@ public class Resolver <: resolver.Resolver {
                 }
                 break
             }
-            resultOpt = ch.dequeue(Duration.millisecond * 50)
+            resultOpt = ch.remove(Duration.millisecond * 50)
         }
 
         let result = resultOpt.getOrThrow()

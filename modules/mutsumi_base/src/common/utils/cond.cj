@@ -1,16 +1,16 @@
 package mutsumi_base.common.utils
 
 import std.collection.ArrayList
-import std.sync.{Mutex, MultiConditionMonitor, ConditionID, AtomicInt64}
+import std.sync.{Mutex, AtomicInt64, Condition}
 
 let condWaiterSeq: AtomicInt64 = AtomicInt64(0)
 
 class CondWaiter {
     let id: Int64
-    let cid: ConditionID
+    let cid: Condition
     var done: Bool = false
 
-    init(cid: ConditionID) {
+    init(cid: Condition) {
         this.id = condWaiterSeq.fetchAdd(1)
         this.cid = cid
     }
@@ -18,7 +18,7 @@ class CondWaiter {
 
 public class Cond {
     private let lock: Mutex
-    private let mon: MultiConditionMonitor = MultiConditionMonitor()
+    private let mon: Mutex = Mutex()
     private var waiters: ArrayList<CondWaiter> = ArrayList<CondWaiter>()
 
     public init() {
@@ -39,10 +39,10 @@ public class Cond {
         // Signal 需先拿 mon 才能 notify，而 mon.wait 原子地释放 mon 并挂起，
         // 因此任何 notify 都严格发生在本线程已注册并等待之后，不会空投。
         mon.lock()
-        let w = CondWaiter(mon.newCondition())
+        let w = CondWaiter(mon.condition())
         waiters.add(w)
         lock.unlock()
-        mon.wait(w.cid)
+        w.cid.wait()
         w.done = true
         removeWaiter(w)
         mon.unlock()
@@ -66,7 +66,7 @@ public class Cond {
         while (i < waiters.size) {
             let w = waiters[i]
             if (!w.done) {
-                mon.notify(w.cid)
+                w.cid.notify()
                 break
             }
             i += 1
@@ -78,7 +78,7 @@ public class Cond {
         mon.lock()
         for (w in waiters) {
             if (!w.done) {
-                mon.notify(w.cid)
+                w.cid.notify()
             }
         }
         mon.unlock()

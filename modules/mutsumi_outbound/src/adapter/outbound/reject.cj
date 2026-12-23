@@ -9,7 +9,6 @@ package mutsumi_outbound.adapter.outbound
 //     dnsPacketConn 的 WaitReadFrom（Cangjie 包装器不透传该方法），
 //     ReadFrom 路径等价（[-] Go 的方法提升）。
 
-import mutsumi_base.common.buf
 import mutsumi_base.common.context
 import mutsumi_base.common.io.EOFException
 import mutsumi_base.common.net
@@ -120,16 +119,8 @@ class nopConn <: net.Conn {
         return (0, Some(EOFException()))
     }
 
-    public func ReadBuffer(_: buf.Buffer): Option<Exception> {
-        return Some(EOFException())
-    }
-
     public func Write(_: Array<Byte>, _: Int64, _: Int64): (Int64, Option<Exception>) {
         return (0, Some(EOFException()))
-    }
-
-    public func WriteBuffer(_: buf.Buffer): Option<Exception> {
-        return Some(EOFException())
     }
 
     public func Close(): Unit {
@@ -186,17 +177,8 @@ class dropConn <: net.Conn {
         return (0, Some(EOFException()))
     }
 
-    public func ReadBuffer(_: buf.Buffer): Option<Exception> {
-        sleep(constant.DefaultDropTime)
-        return Some(EOFException())
-    }
-
     public func Write(_: Array<Byte>, _: Int64, _: Int64): (Int64, Option<Exception>) {
         return (0, Some(EOFException()))
-    }
-
-    public func WriteBuffer(_: buf.Buffer): Option<Exception> {
-        return Some(EOFException())
     }
 
     public func Close(): Unit {

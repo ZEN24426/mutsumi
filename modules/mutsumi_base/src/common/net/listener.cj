@@ -1,7 +1,7 @@
 package mutsumi_base.common.net
 
 import std.collection.ArrayList
-import std.sync.{Mutex, MultiConditionMonitor, ConditionID}
+import std.sync.{Mutex, Condition}
 
 import mutsumi_base.common.context
 
@@ -9,8 +9,8 @@ class HandleContextListener <: Listener {
     let l: Listener
     let ctx: context.Context
     let cancel: () -> Unit
-    let mon: MultiConditionMonitor = MultiConditionMonitor()
-    let cid: ConditionID
+    let mon: Mutex = Mutex()
+    let cid: Condition
     let conns: ArrayList<Conn> = ArrayList<Conn>()
     let initMutex: Mutex = Mutex()
     var err: Option<Exception> = None
@@ -26,7 +26,7 @@ class HandleContextListener <: Listener {
         this.handle = handle
         this.panicLog = panicLog
         mon.lock()
-        cid = mon.newCondition()
+        cid = mon.condition()
         mon.unlock()
     }
 
@@ -48,7 +48,7 @@ class HandleContextListener <: Listener {
                 mon.lock()
                 err = Some(e)
                 closed = true
-                mon.notifyAll(cid)
+                cid.notifyAll()
                 mon.unlock()
                 return
             }
@@ -86,7 +86,7 @@ class HandleContextListener <: Listener {
             return
         }
         conns.add(handled)
-        mon.notifyAll(cid)
+        cid.notifyAll()
         mon.unlock()
     }
 
@@ -110,7 +110,7 @@ class HandleContextListener <: Listener {
                         throw ErrClosedException()
                 }
             }
-            mon.wait(cid, timeout: Duration.second)
+            cid.wait(timeout: Duration.second)
             mon.unlock()
         }
         throw ErrClosedException()
@@ -128,7 +128,7 @@ class HandleContextListener <: Listener {
         }
         let drained = conns.toArray()
         conns.clear()
-        mon.notifyAll(cid)
+        cid.notifyAll()
         mon.unlock()
         for (c in drained) {
             let cc = c

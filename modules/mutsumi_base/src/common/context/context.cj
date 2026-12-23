@@ -1,6 +1,6 @@
 package mutsumi_base.common.context
 
-import std.sync.{MultiConditionMonitor, ConditionID, AtomicInt64}
+import std.sync.{AtomicInt64, Mutex, Condition}
 import std.collection.{ArrayList, HashMap}
 import std.time.DateTime
 
@@ -75,8 +75,8 @@ func nowMs(): Int64 {
 // - id 供 children（HashMap 键）摘除定位（Cangjie 类无引用相等，无法按元素删除）
 class CancelState {
     let id: Int64
-    let mon: MultiConditionMonitor = MultiConditionMonitor()
-    let cid: ConditionID
+    let mon: Mutex = Mutex()
+    let cid: Condition
     var canceled: Bool = false
     var errOpt: Option<Exception> = None
     var deadlineMs: Option<Int64> = None
@@ -86,7 +86,7 @@ class CancelState {
     init() {
         id = cancelStateIdGen.fetchAdd(1)
         mon.lock()
-        cid = mon.newCondition()
+        cid = mon.condition()
         mon.unlock()
     }
 
@@ -97,7 +97,7 @@ class CancelState {
         }
         canceled = true
         errOpt = Some(err)
-        mon.notifyAll(cid)
+        cid.notifyAll()
         return true
     }
 }
@@ -261,7 +261,7 @@ public class CancelContext <: Context {
                 case None =>
                     ()
             }
-            state.mon.wait(state.cid, timeout: Duration.millisecond * waitMs)
+            state.cid.wait(timeout: Duration.millisecond * waitMs)
             state.mon.unlock()
         }
         return true

@@ -1,6 +1,6 @@
 # mutsumi v1.0.0
 
-`mutsumi` 是一个用 **Cangjie（仓颉）1.0.6** 编写的模块化代理微内核，配合控制面 **`mortis_ctl`** 使用。协议栈与配置/API 语义对齐 [mihomo](https://github.com/MetaCubeX/mihomo)（Clash Meta），适用于需要把代理内核嵌入宿主程序或独立部署控制面的场景。
+`mutsumi` 是一个用 **Cangjie（仓颉）1.2.1** 编写的模块化代理微内核，配合控制面 **`mortis_ctl`** 使用。协议栈与配置/API 语义对齐 [mihomo](https://github.com/MetaCubeX/mihomo)（Clash Meta），适用于需要把代理内核嵌入宿主程序或独立部署控制面的场景。
 
 > License：GPL-3.0（衍生自 mihomo，上游版权归 MetaCubeX 与 mihomo contributors；见 [`LICENSE`](LICENSE)）。
 
@@ -35,7 +35,7 @@
 
 ## 构建与单测
 
-要求 Cangjie SDK 1.0.6，验证目标 Linux x86_64。
+要求 Cangjie SDK 1.2.1，验证目标 Linux x86_64。
 
 ```sh
 source <cangjie-sdk>/envsetup.sh

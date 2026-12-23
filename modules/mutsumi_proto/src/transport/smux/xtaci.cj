@@ -11,7 +11,7 @@ package mutsumi_proto.transport.smux
 //   gost-plugin 分支按上游 MuxKeepAliveDisabled=true 不发。
 
 import std.collection.{ArrayList, HashMap}
-import std.sync.{AtomicBool, ConditionID, MultiConditionMonitor, Mutex}
+import std.sync.{AtomicBool, Mutex, Condition}
 import std.time.DateTime
 
 import mutsumi_base.common.io
@@ -84,8 +84,8 @@ func readSmuxFrame(conn: net.Conn): (Byte, UInt32, Array<Byte>, Option<Exception
 public class XSmuxSession {
     let conn: net.Conn
     let writeMux: Mutex
-    let mon: MultiConditionMonitor
-    let cid: ConditionID
+    let mon: Mutex
+    let cid: Condition
     let streams: HashMap<UInt32, XSmuxStream> = HashMap<UInt32, XSmuxStream>()
     let acceptQueue: ArrayList<XSmuxStream> = ArrayList<XSmuxStream>()
     let isServer: Bool
@@ -101,9 +101,9 @@ public class XSmuxSession {
         // 且 OpenStream 先 +=2 再取用 → 客户端首条流 sid=3（恒奇）、服务端 sid=2（恒偶）。
         this.nextSid = if (isServer) { UInt32(0) } else { UInt32(1) }
         this.writeMux = Mutex()
-        this.mon = MultiConditionMonitor()
+        this.mon = Mutex()
         this.mon.lock()
-        this.cid = this.mon.newCondition()
+        this.cid = this.mon.condition()
         this.mon.unlock()
         spawn {
             this.recvLoop()
@@ -152,7 +152,7 @@ public class XSmuxSession {
                         if (this.isServer) {
                             this.acceptQueue.add(st)
                         }
-                        this.mon.notifyAll(this.cid)
+                        this.cid.notifyAll()
                     }
                     this.mon.unlock()
                 } else if (cmd == cmdPSH) {
@@ -194,7 +194,7 @@ public class XSmuxSession {
             this.streams.get(sid).getOrThrow().failLocked("smux: session closed")
         }
         this.streams.clear()
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
         try {
             this.conn.Close()
@@ -242,7 +242,7 @@ public class XSmuxSession {
                 this.mon.unlock()
                 return (None, Some(Exception("smux: session closed")))
             }
-            this.mon.wait(this.cid, timeout: Duration.second)
+            this.cid.wait(timeout: Duration.second)
         }
         this.mon.unlock()
         return (None, Some(Exception("smux: unreachable")))
@@ -265,7 +265,7 @@ public class XSmuxSession {
             this.streams.get(sid).getOrThrow().failLocked("smux: session closed")
         }
         this.streams.clear()
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
         try {
             this.conn.Close()
@@ -354,12 +354,12 @@ public class XSmuxStream <: net.Conn {
             return
         }
         this.chunks.add(data)
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
     }
 
     func markRemoteDoneLocked(): Unit {
         this.remoteDone = true
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
     }
 
     func failLocked(msg: String): Unit {
@@ -367,13 +367,13 @@ public class XSmuxStream <: net.Conn {
             this.errMsg = msg
         }
         this.remoteDone = true
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
     }
 
     func updateLocked(consumed: Int64, window: Int64): Unit {
         this.consumedByPeer = consumed
         this.peerWindow = window
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
     }
 
     public func Read(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
@@ -430,7 +430,7 @@ public class XSmuxStream <: net.Conn {
                         waitMs = left
                     }
                 }
-                this.sess.mon.wait(this.sess.cid, timeout: Duration.millisecond * waitMs)
+                this.sess.cid.wait(timeout: Duration.millisecond * waitMs)
             }
         } finally {
             this.sess.mon.unlock()
@@ -491,7 +491,7 @@ public class XSmuxStream <: net.Conn {
         this.closed = true
         let sendFin = !this.sentFin
         this.sentFin = true
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
         this.sess.mon.unlock()
         if (sendFin) {
             let _ = this.sess.sendControl(cmdFIN, this.sid, Array<Byte>(0, repeat: 0))
@@ -511,21 +511,21 @@ public class XSmuxStream <: net.Conn {
         this.sess.mon.lock()
         this.readDeadline = t
         this.writeDeadline = t
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
         this.sess.mon.unlock()
     }
 
     public func SetReadDeadline(t: Int64): Unit {
         this.sess.mon.lock()
         this.readDeadline = t
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
         this.sess.mon.unlock()
     }
 
     public func SetWriteDeadline(t: Int64): Unit {
         this.sess.mon.lock()
         this.writeDeadline = t
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
         this.sess.mon.unlock()
     }
 }

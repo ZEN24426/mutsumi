@@ -1,5 +1,5 @@
 [package]
-cjc-version = "1.0.6"
+cjc-version = "1.2.1"
 name = "mortis_ctl"
 description = "mutsumi microkernel module mortis_ctl"
 version = "1.0.0"

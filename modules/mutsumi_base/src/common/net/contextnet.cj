@@ -1,25 +1,25 @@
 package mutsumi_base.common.net
 
-import std.sync.{MultiConditionMonitor, ConditionID}
+import std.sync.{Mutex, Condition}
 
 import mutsumi_base.common.context
 import mutsumi_base.common.contextutils
 
 class DoneSignal {
-    let mon: MultiConditionMonitor = MultiConditionMonitor()
-    let cid: ConditionID
+    let mon: Mutex = Mutex()
+    let cid: Condition
     var done: Bool = false
 
     init() {
         mon.lock()
-        cid = mon.newCondition()
+        cid = mon.condition()
         mon.unlock()
     }
 
     func signalDone(): Unit {
         mon.lock()
         done = true
-        mon.notifyAll(cid)
+        cid.notifyAll()
         mon.unlock()
     }
 
@@ -30,7 +30,7 @@ class DoneSignal {
                 mon.unlock()
                 return
             }
-            mon.wait(cid, timeout: Duration.second * 3600)
+            cid.wait(timeout: Duration.second * 3600)
             mon.unlock()
         }
     }

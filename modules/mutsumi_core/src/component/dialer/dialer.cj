@@ -19,7 +19,7 @@ package mutsumi_core.component.dialer
 import std.collection.ArrayList
 import std.convert.*
 import std.net.{TcpSocket, TcpServerSocket, UdpSocket, IPSocketAddress, IPAddress, SocketKeepAliveConfig}
-import std.sync.{AtomicBool, MultiConditionMonitor, ConditionID}
+import std.sync.{AtomicBool, Mutex, Condition}
 import std.time.DateTime
 import mutsumi_base.common.context.{Context, CanceledError}
 import mutsumi_base.common.net.{Conn, PacketConn, Listener, SplitHostPort, JoinHostPort, SysTCPConn, SysUDPConn, SysPacketConn, SysListener}
@@ -294,15 +294,15 @@ func joinErrors(errs: ArrayList<Exception>): Exception {
 
 // 并发拨号状态（spawn 闭包不能捕获 var，用类实例字段做跨线程容器）
 class ParallelDialState {
-    let mon: MultiConditionMonitor = MultiConditionMonitor()
-    let cid: ConditionID
+    let mon: Mutex = Mutex()
+    let cid: Condition
     let results: ArrayList<(Option<Conn>, Option<Exception>)> = ArrayList<(Option<Conn>, Option<Exception>)>()
     var returned: Bool = false
     var pending: Int64 = 0
 
     init() {
         this.mon.lock()
-        this.cid = this.mon.newCondition()
+        this.cid = this.mon.condition()
         this.mon.unlock()
     }
 }
@@ -334,7 +334,7 @@ func parallelDialContext(ctx: Context, network: String, ips: Array<netip.Addr>, 
             } else {
                 st.results.add((conn, err))
                 st.pending -= 1
-                st.mon.notifyAll(st.cid)
+                st.cid.notifyAll()
                 st.mon.unlock()
             }
         }
@@ -360,7 +360,7 @@ func parallelDialContext(ctx: Context, network: String, ips: Array<netip.Addr>, 
             }
             return (None, Some(joinErrors(errs)))
         }
-        st.mon.wait(st.cid)
+        st.cid.wait()
     }
     return (None, None) // unreachable
 }
@@ -383,8 +383,8 @@ func serialDialContext(ctx: Context, network: String, ips: Array<netip.Addr>, po
 
 // dualStack 状态
 class DualStackState {
-    let mon: MultiConditionMonitor = MultiConditionMonitor()
-    let cid: ConditionID
+    let mon: Mutex = Mutex()
+    let cid: Condition
     var finished: Int64 = 0
     var total: Int64 = 0
     var returned: Bool = false
@@ -395,7 +395,7 @@ class DualStackState {
 
     init() {
         this.mon.lock()
-        this.cid = this.mon.newCondition()
+        this.cid = this.mon.condition()
         this.mon.unlock()
     }
 }
@@ -445,7 +445,7 @@ func dualStackDialContext(ctx: Context, dialFn: DialFunc, network: String, ips: 
                         st.fallbackErrs.add(Exception("connect failed: ${err.getOrThrow().message}"))
                     }
                 }
-                st.mon.notifyAll(st.cid)
+                st.cid.notifyAll()
                 st.mon.unlock()
             }
         }
@@ -506,7 +506,7 @@ func dualStackDialContext(ctx: Context, dialFn: DialFunc, network: String, ips: 
         if (waitMs < 1) {
             waitMs = 1
         }
-        st.mon.wait(st.cid, timeout: Duration.millisecond * waitMs)
+        st.cid.wait(timeout: Duration.millisecond * waitMs)
     }
     return (None, None) // unreachable
 }

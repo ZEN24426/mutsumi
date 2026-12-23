@@ -8,7 +8,7 @@ package mutsumi_outbound.adapter.outbound
 //     包装遮蔽（Cangjie 包装器不透传，ReadFrom 路径等价）；
 //   - DstIP 缺省 127.0.0.2（对照 netip.AddrFrom4([4]byte{127,0,0,2})）。
 
-import std.sync.{MultiConditionMonitor, ConditionID}
+import std.sync.{Mutex, Condition}
 
 import mutsumi_base.common.context
 import mutsumi_schema.common.json.Tag
@@ -68,15 +68,15 @@ struct dnsPacket {
 // dnsPacketChan：容量 1 的 dnsPacket 队列（对照 Go chan dnsPacket）。
 // 发送阻塞直至被接收或 ctx 取消；接收阻塞直至有包或 ctx 取消。
 class dnsPacketChan {
-    private let mon = MultiConditionMonitor()
-    private let cid: ConditionID
+    private let mon = Mutex()
+    private let cid: Condition
     private let ctx: context.Context
     private var item: Option<dnsPacket> = None
 
     init(ctx: context.Context) {
         this.ctx = ctx
         mon.lock()
-        cid = mon.newCondition()
+        cid = mon.condition()
         mon.unlock()
     }
 
@@ -90,11 +90,11 @@ class dnsPacketChan {
             }
             if (item.isNone()) {
                 item = Some(p)
-                mon.notifyAll(cid)
+                cid.notifyAll()
                 mon.unlock()
                 return true
             }
-            mon.wait(cid, timeout: Duration.millisecond * 200)
+            cid.wait(timeout: Duration.millisecond * 200)
         }
         return false // 不可达
     }
@@ -106,7 +106,7 @@ class dnsPacketChan {
             if (item.isSome()) {
                 let p = item.getOrThrow()
                 item = None
-                mon.notifyAll(cid)
+                cid.notifyAll()
                 mon.unlock()
                 return Some(p)
             }
@@ -114,7 +114,7 @@ class dnsPacketChan {
                 mon.unlock()
                 return None
             }
-            mon.wait(cid, timeout: Duration.millisecond * 200)
+            cid.wait(timeout: Duration.millisecond * 200)
         }
         return None // 不可达
     }

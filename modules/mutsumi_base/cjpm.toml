@@ -1,5 +1,5 @@
 [package]
-cjc-version = "1.0.6"
+cjc-version = "1.2.1"
 name = "mutsumi_base"
 description = "mutsumi microkernel module mutsumi_base"
 version = "1.0.0"
