@@ -99,7 +99,7 @@ public class Hysteria2TCPConn {
             if (fin) {
                 break
             }
-            client.Quic().WaitRecv(Duration.microsecond * 200)
+            client.Quic().WaitRecv(Duration.millisecond * 2)
         }
         if (buffer.Size() == 0) {
             if (fin) {

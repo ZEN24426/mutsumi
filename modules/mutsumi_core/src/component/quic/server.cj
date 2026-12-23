@@ -336,7 +336,7 @@ public class QuicServerListener {
 
     private func tickLoop(): Unit {
         while (running) {
-            sleep(Duration.microsecond * 200)
+            sleep(Duration.millisecond * 2)
             lock.lock()
             let snapshot = ArrayList<QuicServerConn>()
             for (c in allConns) { snapshot.add(c) }
@@ -1399,7 +1399,7 @@ public class QuicServerConn {
             let r = ReadStream(id)
             if (r.isSome()) { return r }
             if (IsClosed()) { return Some(Array<Byte>(0, repeat: 0)) }
-            recvWake.wait(Duration.microsecond * 200)
+            recvWake.wait(Duration.millisecond * 2)
         }
         return None
     }
@@ -1459,7 +1459,7 @@ public class QuicServerConn {
                              peerMaxData - connSent - connQueued)
             if (credit <= 0) {
                 lock.unlock()
-                sendWake.wait(Duration.microsecond * 200)
+                sendWake.wait(Duration.millisecond * 2)
                 lock.lock()
                 rounds += 1
                 if (closed || appWrite.isNone() || rounds > writeWaitRounds) {

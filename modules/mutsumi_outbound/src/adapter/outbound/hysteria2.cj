@@ -124,7 +124,7 @@ class Hy2PacketConn <: net.PacketConn {
                 }
                 return (n, Hy2Addr(addr), None)
             }
-            inner.WaitRecv(Duration.microsecond * 200)
+            inner.WaitRecv(Duration.millisecond * 2)
         }
         return (0, local, Some(net.NetTimeoutException("hysteria2 udp timeout")))
     }
