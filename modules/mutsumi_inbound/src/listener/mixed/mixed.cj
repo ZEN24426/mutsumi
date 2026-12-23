@@ -96,11 +96,12 @@ public func NewWithConfig(config: LC.AuthServer, lc: constant.InboundListenConfi
             }
             var store = config.AuthStore
             if (isDefaultFinal || authStore.IsDefault(config.AuthStore)) { // only apply on default listener
-                if (!inbound.IsRemoteAddrDisAllowed(c.RemoteAddr())) {
+                let (allowed, skipAuth) = inbound.CheckRemoteAuth(c)
+                if (!allowed) {
                     c.Close()
                     continue
                 }
-                if (inbound.SkipAuthRemoteAddr(c.RemoteAddr())) {
+                if (skipAuth) {
                     store = Some(authStore.Nil)
                 }
             }
