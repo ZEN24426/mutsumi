@@ -125,6 +125,11 @@ public class QuicClient {
     // 不依赖 largestAcked，所以「一个 ACK 都没回来」也能起算；ptoCount 是连续探测次数（退避指数），
     // 收到任何 ACK 即归零。
     private var ptoCount: Int64 = 0
+    // 应用层上行发送限速（Hysteria2 客户端带宽配置）；0 表示不限速。
+    private var sendRateBps: Int64 = 0
+    private var rateTokens: Float64 = 0.0
+    private var rateLastMs: Int64 = 0
+    private var rateBlocked: Bool = false
     // 对端（服务端）通告的 max_datagram_frame_size；0＝对端没带这个参数。
     private var peerDatagramMax: Int64 = 0
     private let newUni: ArrayList<Int64> = ArrayList<Int64>()
@@ -211,6 +216,7 @@ public class QuicClient {
         serverInitialKeys = Some(InitialServerKeys(firstDcid))
         if (options.brutalRateBps > 0) {
             congestion.ConfigureBrutal(options.brutalRateBps)
+            setSendRateLocked(options.brutalRateBps)
         }
         let tlsClient = QuicTlsClient(options.serverName, options.alpn, options.verify)
         if (!tlsClient.Valid()) {
@@ -269,9 +275,61 @@ public class QuicClient {
             } else {
                 congestion.DisableBrutal()
             }
+            setSendRateLocked(rateBps)
         } finally {
             lock.unlock()
         }
+    }
+
+    public func SetSendRateBps(bps: Int64): Unit {
+        lock.lock()
+        try {
+            setSendRateLocked(bps)
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    // 调用方须持有 lock。
+    private func setSendRateLocked(bps: Int64): Unit {
+        if (bps != sendRateBps) {
+            sendRateBps = bps
+            rateTokens = 0.0
+            rateLastMs = 0
+        }
+    }
+
+    // 调用方须持有 lock（sendPending 路径）。与服务端 QuicServerConn.rateAllow 同口径。
+    private func rateAllow(n: Int64): Bool {
+        if (sendRateBps <= 0) {
+            return true
+        }
+        let now = DateTime.now().toUnixTimeStamp().toMilliseconds()
+        var burst = Float64(sendRateBps) / 50.0
+        if (burst < 16384.0) {
+            burst = 16384.0
+        }
+        if (rateLastMs == 0) {
+            rateLastMs = now
+            rateTokens = burst
+        } else if (now > rateLastMs) {
+            rateTokens += Float64(sendRateBps) * Float64(now - rateLastMs) / 1000.0
+            if (rateTokens > burst) {
+                rateTokens = burst
+            }
+            rateLastMs = now
+        }
+        let need = Float64(n)
+        if (rateTokens >= need) {
+            rateTokens -= need
+            return true
+        }
+        if (need > burst) {
+            // 单帧超过桶容量时放行并记欠账，避免永久阻塞。
+            rateTokens -= need
+            return true
+        }
+        return false
     }
 
     public func SetServer(addr: IPSocketAddress): Unit {
@@ -990,6 +1048,7 @@ public class QuicClient {
     }
 
     private func sendPending(level: Int64, padInitial: Bool, probeBudget: Int64): Unit {
+        rateBlocked = false
         if (level == 0 && initialKeys.isNone()) {
             return
         }
@@ -1032,10 +1091,16 @@ public class QuicClient {
                         if (probesLeft <= 0) { break }
                         probesLeft -= 1
                     }
+                    let singleLen = Int64(single.size)
+                    if (sendRateBps > 0 && singleLen > 0 && (single[0] & 0xF8) == 0x08 &&
+                        !rateAllow(singleLen)) {
+                        rateBlocked = true
+                        break
+                    }
                     let pn = space.NextPacketNumber()
                     var plen: Int64 = 0
                     if (let Some(k) <- appWrite) {
-                        plen = SealShortPacketFromInto(dcid, pn, single, 0, Int64(single.size), k,
+                        plen = SealShortPacketFromInto(dcid, pn, single, 0, singleLen, k,
                             writeKeyPhase, sendBuf)
                     }
                     if (plen <= 0) { break }
@@ -1054,16 +1119,21 @@ public class QuicClient {
             }
             var hasData = false
             var taken: Int64 = 0
+            var rateBytes: Int64 = 0
             while (head + taken < Int64(queue.size)) {
                 let f = queue[head + taken]
+                let fsize = Int64(f.size)
                 // 首帧无条件进（已编码的帧不再切分），其余按预算整帧判定，
                 // 否则包会攒到 1200 + 1024，真实链路上吃 IP 分片。
-                if (pb.size() > 0 && pb.size() + Int64(f.size) > QuicMaxPacketBytes) {
+                if (pb.size() > 0 && pb.size() + fsize > QuicMaxPacketBytes) {
                     break
                 }
                 pb.putAll(f)
                 taken += 1
                 hasData = true
+                if (sendRateBps > 0 && fsize > 0 && (f[0] & 0xF8) == 0x08) {
+                    rateBytes += fsize
+                }
             }
             if (hasData && !congestion.CanSend(inflight, pb.size() + 64)) {
                 // PTO 探测包必须能顶破窗口发出去：cwnd 已经占满正是它要救的场景。
@@ -1071,6 +1141,10 @@ public class QuicClient {
                     break
                 }
                 probesLeft -= 1
+            }
+            if (rateBytes > 0 && !rateAllow(rateBytes)) {
+                rateBlocked = true
+                break
             }
             if (level == 0 && padInitial && first) {
                 // 客户端 Initial 至少 1200 字节（含 IP/UDP 由链路保证，这里按 QUIC 包）
@@ -1406,6 +1480,10 @@ public class QuicClient {
                     lastAckSentMs = now
                     sendPending(2, false)
                 }
+            }
+            // 令牌桶补充后从被限速挡住的位置继续发送；无速率限速时该分支恒不触发。
+            if (rateBlocked && !closed && appWrite.isSome()) {
+                sendPending(2, false)
             }
         } finally {
             lock.unlock()
