@@ -2,7 +2,7 @@
 cjc-version = "1.0.6"
 name = "mutsumi_outbound"
 description = "mutsumi microkernel module mutsumi_outbound"
-version = "0.1.0"
+version = "1.0.0"
 output-type = "static"
 compile-option = "-O2"
 

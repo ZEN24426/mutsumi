@@ -15,9 +15,10 @@ import mutsumi_base.common.io
 import mutsumi_base.common.net
 import mutsumi_base.common.netip
 import mutsumi_core.component.http2
+import mutsumi_contract.constant
 import mutsumi_core.component.tls
 
-let ttUserAgent = "linux MiaoMeng/1.10.0"
+let ttUserAgent = "linux MiaoMeng/${constant.Version}"
 
 func buildAuth(username: String, password: String): String {
     let raw = "${username}:${password}".toArray()

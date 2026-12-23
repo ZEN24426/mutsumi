@@ -2,7 +2,7 @@
 cjc-version = "1.0.6"
 name = "ohos_embed_tests"
 description = "mutsumi OHOS/embed kernel-side gap closure tests (tun wake-stop, embed lifecycle, platform seams)"
-version = "0.1.0"
+version = "1.0.0"
 output-type = "executable"
 compile-option = "-O2"
 

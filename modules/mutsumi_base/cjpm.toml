@@ -2,7 +2,7 @@
 cjc-version = "1.0.6"
 name = "mutsumi_base"
 description = "mutsumi microkernel module mutsumi_base"
-version = "0.1.0"
+version = "1.0.0"
 output-type = "static"
 compile-option = "-O2"
 
