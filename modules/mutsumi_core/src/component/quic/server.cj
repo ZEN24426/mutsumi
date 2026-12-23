@@ -6,7 +6,7 @@ package mutsumi_core.component.quic
 // 供 Hysteria2/TUIC/ShadowQUIC 等服务端入站复用。
 
 import std.collection.{ArrayList, HashMap}
-import std.net.{IPAddress, IPSocketAddress, UdpSocket}
+import std.net.{IPAddress, IPSocketAddress}
 import std.sync.Mutex
 import std.time.DateTime
 
@@ -123,7 +123,7 @@ public class QuicServerListener {
     private let bindAddr: IPSocketAddress
     private let options: QuicServerOptions
     private let handler: QuicServerHandler
-    private var sock: Option<UdpSocket> = None
+    private var sock: Option<PosixUdp> = None
     private var running: Bool = true
     private var boundPort: UInt16 = 0
     private var saltCounter: UInt64 = 0
@@ -140,22 +140,13 @@ public class QuicServerListener {
     }
 
     public func Start(): Option<Exception> {
-        try {
-            let s = UdpSocket(bindAt: bindAddr)
-            s.bind()
-            try {
-                s.setSocketOptionIntNative(1, 8, IntNative(4 * 1024 * 1024))
-                s.setSocketOptionIntNative(1, 7, IntNative(4 * 1024 * 1024))
-            } catch (_: Exception) {}
-            match (s.localAddress as IPSocketAddress) {
-                case Some(a) => boundPort = a.port
-                case None => ()
-            }
-            s.receiveTimeout = Some(Duration.millisecond * 200)
-            sock = Some(s)
-        } catch (e: Exception) {
-            return Some(e)
+        let (sOpt, sErr) = PosixUdp.Bind(bindAddr)
+        if (sOpt.isNone()) {
+            return sErr
         }
+        let s = sOpt.getOrThrow()
+        boundPort = s.Port()
+        sock = Some(s)
         spawn { recvLoop() }
         spawn { tickLoop() }
         return None
@@ -180,7 +171,7 @@ public class QuicServerListener {
         for (c in allConns) { connsCopy.add(c) }
         try {
             if (let Some(s) <- sock) {
-                try { s.close() } catch (_: Exception) {}
+                s.Close()
                 sock = None
             }
         } finally {
@@ -198,10 +189,7 @@ public class QuicServerListener {
         lock.unlock()
         if (let Some(s) <- sOpt) {
             if (options.obfsPassword.size == 0) {
-                try {
-                    s.sendTo(addr, data)
-                } catch (_: Exception) {
-                }
+                let _ = s.SendTo(addr, data)
                 return
             }
             var wires = ArrayList<Array<Byte>>()
@@ -237,7 +225,7 @@ public class QuicServerListener {
                     wires.add(SrvSalamanderSeal(options.obfsPassword, data, salt))
                 }
                 for (w in wires) {
-                    s.sendTo(addr, w)
+                    let _ = s.SendTo(addr, w)
                 }
             } catch (_: Exception) {
             }
@@ -253,43 +241,41 @@ public class QuicServerListener {
             if (sOpt.isNone()) {
                 break
             }
-            try {
-                let (sa, n) = sOpt.getOrThrow().receiveFrom(buf)
-                if (n > 0) {
-                    var pkt = buf[0..n]
-                    if (options.obfsPassword.size > 0) {
-                        match (SrvSalamanderOpen(options.obfsPassword, pkt)) {
-                            case Some(opened) => pkt = opened
-                            case None =>
-                                pkt = Array<Byte>(0, repeat: 0)
+            match (sOpt.getOrThrow().ReceiveFrom(buf, 200)) {
+                case Some(rec) =>
+                    let (addr, n) = rec
+                    if (n > 0) {
+                        var pkt = buf[0..n]
+                        if (options.obfsPassword.size > 0) {
+                            match (SrvSalamanderOpen(options.obfsPassword, pkt)) {
+                                case Some(opened) => pkt = opened
+                                case None =>
+                                    pkt = Array<Byte>(0, repeat: 0)
+                            }
                         }
-                    }
-                    if (pkt.size > 0) {
-                        match (sa as IPSocketAddress) {
-                            case Some(addr) =>
-                                if (options.obfsType == "gecko" && (pkt[0] & 0x80) != 0) {
-                                    let key = addr.toString()
-                                    lock.lock()
-                                    var asm = geckoAsm.get(key)
-                                    if (asm.isNone()) {
-                                        let created = GeckoAssembler()
-                                        geckoAsm.add(key, created)
-                                        asm = Some(created)
-                                    }
-                                    lock.unlock()
-                                    if (let Some(a) <- asm) {
-                                        if (let Some(full) <- a.Accept(pkt, DateTime.now().toUnixTimeStamp().toMilliseconds())) {
-                                            dispatch(full, addr)
-                                        }
-                                    }
-                                } else {
-                                    dispatch(pkt, addr)
+                        if (pkt.size > 0) {
+                            if (options.obfsType == "gecko" && (pkt[0] & 0x80) != 0) {
+                                let key = addr.toString()
+                                lock.lock()
+                                var asm = geckoAsm.get(key)
+                                if (asm.isNone()) {
+                                    let created = GeckoAssembler()
+                                    geckoAsm.add(key, created)
+                                    asm = Some(created)
                                 }
-                            case None => ()
+                                lock.unlock()
+                                if (let Some(a) <- asm) {
+                                    if (let Some(full) <- a.Accept(pkt, DateTime.now().toUnixTimeStamp().toMilliseconds())) {
+                                        dispatch(full, addr)
+                                    }
+                                }
+                            } else {
+                                dispatch(pkt, addr)
+                            }
                         }
                     }
-                }
-            } catch (_: Exception) {}
+                case None => ()
+            }
         }
     }
 
@@ -689,6 +675,7 @@ public class QuicServerConn {
                 onStreamFrame(f)
             } else if (f.kind == FrameDatagram || f.kind == FrameDatagramLen) {
                 datagrams.add(f.data)
+                recvWake.signal()
             } else if (f.kind == FrameMaxData) {
                 if (Int64(f.maxValue) > peerMaxData) {
                     peerMaxData = Int64(f.maxValue)

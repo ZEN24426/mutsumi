@@ -7,7 +7,7 @@ package mutsumi_core.component.quic
 // 流/1-RTT 数据面与 H3 在后续文件中使用本连接。
 
 import std.collection.{ArrayList, HashMap}
-import std.net.{IPAddress, IPSocketAddress, UdpSocket}
+import std.net.{IPAddress, IPSocketAddress}
 import std.sync.Mutex
 import std.time.DateTime
 
@@ -62,7 +62,7 @@ public class QuicStreamState {
 
 public class QuicClient {
     private let options: QuicClientOptions
-    private var sock: Option<UdpSocket> = None
+    private var sock: Option<PosixUdp> = None
     private var serverAddr: IPSocketAddress = IPSocketAddress(IPAddress.parse("127.0.0.1"), UInt16(443))
     private var tls: Option<QuicTlsClient> = None
     private var dcid: Array<Byte> = Array<Byte>(0, repeat: 0)
@@ -200,19 +200,14 @@ public class QuicClient {
             lastError = "transport params rejected"
             return Some(Exception(lastError))
         }
-        try {
-            let s = UdpSocket(bindAt: IPSocketAddress(IPAddress.parse("0.0.0.0"), UInt16(0)))
-            s.bind()
-            try {
-                s.setSocketOptionIntNative(1, 8, IntNative(4 * 1024 * 1024))
-                s.setSocketOptionIntNative(1, 7, IntNative(4 * 1024 * 1024))
-            } catch (_: Exception) {}
-            s.receiveTimeout = Some(Duration.millisecond * 200)
-            sock = Some(s)
-        } catch (e: Exception) {
+        let bindHost = if (server.address.toString().contains(":")) { "::" } else { "0.0.0.0" }
+        let (sOpt, sErr) = PosixUdp.Bind(IPSocketAddress(IPAddress.parse(bindHost), UInt16(0)))
+        if (sOpt.isNone()) {
+            let e = sErr.getOrThrow()
             lastError = "udp socket: ${e.message}"
             return Some(e)
         }
+        sock = sOpt
         if (tlsClient.Handshake() < 0) {
             lastError = "tls handshake: ${tlsClient.LastError()}"
             return Some(Exception(lastError))
@@ -227,14 +222,11 @@ public class QuicClient {
         while (!handshakeDone && DateTime.now().toUnixTimeStamp().toMilliseconds() < deadline && !closed) {
             // 逐包推进（limit=1）：服务端 Initial 里解出的握手密钥必须马上 pumpTls 装上，
             // 同一批的后续 Handshake 包才解得开。攒批握手会永久停在第一轮 flight（实测）。
-            drive(1, true)
+            drive(1, true, 50)
         }
         if (!handshakeDone) {
             lastError = if (lastError != "") { lastError } else { "handshake timeout" }
             return Some(Exception(lastError))
-        }
-        if (let Some(s) <- sock) {
-            s.receiveTimeout = Some(Duration.millisecond * 1)
         }
         return None
     }
@@ -261,7 +253,7 @@ public class QuicClient {
         try {
             closed = true
             if (let Some(s) <- sock) {
-                try { s.close() } catch (_: Exception) {}
+                s.Close()
                 sock = None
             }
             if (let Some(t) <- tls) {
@@ -286,10 +278,8 @@ public class QuicClient {
     func sendUdp(packet: Array<Byte>): Unit {
         if (options.obfsPassword.size == 0) {
             if (let Some(s) <- sock) {
-                try {
-                    s.sendTo(serverAddr, packet)
-                } catch (e: Exception) {
-                    lastError = "udp send: ${e.message}"
+                if (!s.SendTo(serverAddr, packet)) {
+                    lastError = "udp send failed"
                 }
             }
             return
@@ -325,12 +315,11 @@ public class QuicClient {
             wires.add(SalamanderSeal(options.obfsPassword, packet, salt))
         }
         if (let Some(s) <- sock) {
-            try {
-                for (wire in wires) {
-                    s.sendTo(serverAddr, wire)
+            for (wire in wires) {
+                if (!s.SendTo(serverAddr, wire)) {
+                    lastError = "udp send failed"
+                    break
                 }
-            } catch (e: Exception) {
-                lastError = "udp send: ${e.message}"
             }
         }
     }
@@ -433,30 +422,23 @@ public class QuicClient {
         return out
     }
 
-    private func recvInto(s: UdpSocket, buf: Array<Byte>): Option<Int64> {
-        try {
-            let (_, n) = s.receiveFrom(buf)
-            return Some(n)
-        } catch (_: Exception) {
-            return None
-        }
-    }
-
     // 收包阶段：UDP 收取 + obfs 解封 + gecko 重组，把完整 QUIC 数据报塞进 batch。
     // 调用方必须已持 recvMux（recvBuf / Salamander / geckoAssembler 都由这份锁保护），
     // 但不得持状态锁——这段会阻塞到 receiveTimeout。
     // 返回收到的 UDP 数据报个数（含解封失败、gecko 未组齐的包）：旧 Poll 的 drained 就是这个口径，
     // 且 lastRecvMs 也要由「收到包」而非「组出完整数据报」驱动，否则 gecko 分片期会被误判空闲。
-    private func receiveLocked(batch: ArrayList<Array<Byte>>, limit: Int64): Int64 {
+    private func receiveLocked(batch: ArrayList<Array<Byte>>, limit: Int64, firstTimeoutMs: Int64): Int64 {
         var recv: Int64 = 0
         let so = peekSock()
         if (let Some(s) <- so) {
             let buf = recvBuf
+            var waitMs = firstTimeoutMs
             while (Int64(batch.size) < limit) {
-                if (let Some(n) <- recvInto(s, buf)) {
+                if (let Some(n) <- s.Receive(buf, waitMs)) {
                     if (n <= 0) {
                         return recv
                     }
+                    waitMs = 0
                     recv += 1
                     let raw = buf[0..n]
                     if (options.obfsPassword.size > 0) {
@@ -1185,7 +1167,7 @@ public class QuicClient {
         }
     }
 
-    private func peekSock(): Option<UdpSocket> {
+    private func peekSock(): Option<PosixUdp> {
         lock.lock()
         try {
             return sock
@@ -1242,7 +1224,7 @@ public class QuicClient {
     // block=false（Poll 路径）：抢不到 recvMux 说明已有线程在收，本线程直接返回、绝不排队等
     // recvMux——HY2 的每条隧道线程和后台循环都会调 Poll，排队就把并行又退回串行。
     // block=true（握手路径）：此时只有拨号线程自己，正常等待。
-    private func drive(limit: Int64, block: Bool): Unit {
+    private func drive(limit: Int64, block: Bool, timeoutMs: Int64): Unit {
         if (block) {
             recvMux.lock()
         } else if (!recvMux.tryLock()) {
@@ -1255,7 +1237,7 @@ public class QuicClient {
         // 旧包会被 largestReceived 判成非法包号而丢弃（V1 实测 A 组少收约 16KB 流数据）。
         try {
             let batch = ArrayList<Array<Byte>>()
-            let drained = receiveLocked(batch, limit)
+            let drained = receiveLocked(batch, limit, timeoutMs)
             processChunks(batch)
             advance(drained, drained > 0)
         } finally {
@@ -1264,14 +1246,14 @@ public class QuicClient {
     }
 
     public func Poll(): Unit {
-        drive(PollQuicDrain, false)
+        drive(PollQuicDrain, false, 0)
     }
 
     // 阻塞式驱动：给后台收包线程用。recvMux 上排队（而不是 tryLock 后立刻返回再空转），
     // 拿到后阻塞在 socket 的 receiveTimeout 上——收侧阻塞期间不持状态锁，出站线程照常发包。
     // 与 Poll() 的区别正是 hy2 后台循环此前必须靠 2ms sleep 规避的那个自旋争锁。
     public func PollBlocking(): Unit {
-        drive(PollQuicDrain, true)
+        drive(PollQuicDrain, true, 5)
     }
 
     // 读侧事件等待：上层用它取代固定 2ms 轮询。
