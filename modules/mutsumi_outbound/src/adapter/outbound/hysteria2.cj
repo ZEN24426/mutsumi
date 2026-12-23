@@ -72,8 +72,8 @@ class Hy2NetConn <: net.Conn {
     }
 
     public func Write(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
-        let data = buffer[offset..offset + length].toArray()
-        if (inner.Write(data)) {
+        // WriteStream 在返回前已把数据复制进待发帧，直接传只读视图省一次整块复制。
+        if (inner.Write(buffer[offset..offset + length])) {
             return (length, None)
         }
         return (0, Some(Exception("hysteria2 write failed")))

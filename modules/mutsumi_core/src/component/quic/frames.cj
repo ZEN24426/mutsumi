@@ -34,8 +34,8 @@ public let FrameDatagram: Int64 = 0x30
 public let FrameDatagramLen: Int64 = 0x31
 
 public class AckRange {
-    public let start: Int64
-    public let end: Int64
+    public var start: Int64
+    public var end: Int64
 
     public init(start: Int64, end: Int64) {
         this.start = start
@@ -43,22 +43,26 @@ public class AckRange {
     }
 }
 
+let EmptyFrameBytes: Array<Byte> = Array<Byte>(0, repeat: 0)
+let EmptyFrameAckRanges: ArrayList<AckRange> = ArrayList<AckRange>()
+
 public class QuicFrame {
-    public let kind: Int64
+    public var kind: Int64
     public var ackDelay: UInt64 = 0
-    public var ackRanges: ArrayList<AckRange> = ArrayList<AckRange>()
+    // 默认成员共享空对象：每帧省 4 个空数组 + 1 个空列表的分配（热路径每包约 2 帧）。
+    public var ackRanges: ArrayList<AckRange> = EmptyFrameAckRanges
     public var streamId: Int64 = 0
     public var offset: Int64 = 0
     public var fin: Bool = false
     public var hasLength: Bool = true
-    public var data: Array<Byte> = Array<Byte>(0, repeat: 0)
+    public var data: Array<Byte> = EmptyFrameBytes
     public var errorCode: UInt64 = 0
     public var frameType: UInt64 = 0
     public var reason: String = ""
     public var maxValue: UInt64 = 0
-    public var connectionId: Array<Byte> = Array<Byte>(0, repeat: 0)
-    public var statelessResetToken: Array<Byte> = Array<Byte>(0, repeat: 0)
-    public var token: Array<Byte> = Array<Byte>(0, repeat: 0)
+    public var connectionId: Array<Byte> = EmptyFrameBytes
+    public var statelessResetToken: Array<Byte> = EmptyFrameBytes
+    public var token: Array<Byte> = EmptyFrameBytes
 
     public init(kind: Int64) {
         this.kind = kind
@@ -98,6 +102,33 @@ public func EncodeAckFrame(ranges: ArrayList<AckRange>, ackDelay: UInt64, ecn: B
     return out.toArray()
 }
 
+func putVarintAt(out: Array<Byte>, at: Int64, value: UInt64): Int64 {
+    if (value <= 0x3f) {
+        out[at] = UInt8(value)
+        return at + 1
+    } else if (value <= 0x3fff) {
+        out[at] = UInt8(0x40 | UInt8(value >> 8))
+        out[at + 1] = UInt8(value & 0xff)
+        return at + 2
+    } else if (value <= 0x3fffffff) {
+        out[at] = UInt8(0x80 | UInt8(value >> 24))
+        out[at + 1] = UInt8((value >> 16) & 0xff)
+        out[at + 2] = UInt8((value >> 8) & 0xff)
+        out[at + 3] = UInt8(value & 0xff)
+        return at + 4
+    }
+    out[at] = UInt8(0xc0 | UInt8(value >> 56))
+    var shift = 48
+    var p = at + 1
+    while (shift > 0) {
+        out[p] = UInt8((value >> shift) & 0xff)
+        p += 1
+        shift -= 8
+    }
+    out[p] = UInt8(value & 0xff)
+    return p + 1
+}
+
 public func EncodeStreamFrame(streamId: Int64, offset: Int64, data: Array<Byte>, fin: Bool,
     withLength: Bool): Array<Byte> {
     var kind = FrameStream
@@ -110,16 +141,27 @@ public func EncodeStreamFrame(streamId: Int64, offset: Int64, data: Array<Byte>,
     if (offset > 0) {
         kind |= 0x04
     }
-    let hdr = ArrayList<Byte>()
-    hdr.add(UInt8(kind))
-    AppendVarint(UInt64(streamId), hdr)
+    var hlen: Int64 = 1 + VarintLen(UInt64(streamId))
     if (offset > 0) {
-        AppendVarint(UInt64(offset), hdr)
+        hlen += VarintLen(UInt64(offset))
     }
     if (withLength) {
-        AppendVarint(UInt64(data.size), hdr)
+        hlen += VarintLen(UInt64(data.size))
     }
-    return joinFrame(hdr, data)
+    let dlen = Int64(data.size)
+    let out = Array<Byte>(hlen + dlen, repeat: 0)
+    out[0] = UInt8(kind)
+    var p = putVarintAt(out, 1, UInt64(streamId))
+    if (offset > 0) {
+        p = putVarintAt(out, p, UInt64(offset))
+    }
+    if (withLength) {
+        p = putVarintAt(out, p, UInt64(dlen))
+    }
+    if (dlen > 0) {
+        out[hlen..(hlen + dlen)] = data
+    }
+    return out
 }
 
 // 帧头（≤21B 小列表）+ 载荷：一次精确分配，载荷整段切片赋值。
@@ -187,13 +229,88 @@ public func EncodeVarintFrame(kind: Int64, value: UInt64): Array<Byte> {
     return out.toArray()
 }
 
+
+// TryParseStreamFrames：整包只含 STREAM 帧时零分配解析；任何其他帧/畸形/超过槽数返回 -1，
+// 由调用方回退到 DecodeFramesPool。成功返回帧数，数据区间仍是 payload 上的偏移。
+public func TryParseStreamFrames(payload: Array<Byte>, payloadSize: Int64, ids: Array<Int64>, offsets: Array<Int64>,
+    dataOffs: Array<Int64>, lens: Array<Int64>, fins: Array<Bool>, tmp: Array<Int64>): Int64 {
+    if (payloadSize <= 0 || payloadSize > Int64(payload.size)) { return -1 }
+    var pos: Int64 = 0
+    var count: Int64 = 0
+    while (pos < payloadSize) {
+        if (count >= Int64(ids.size)) { return -1 }
+        let raw = payload[pos]
+        if ((raw & 0xF8) != 0x08) { return -1 }
+        let kind = Int64(raw)
+        pos += 1
+        if (!ReadVarintInto(payload, pos, tmp)) { return -1 }
+        let sid = tmp[0]
+        pos = tmp[1]
+        var off: Int64 = 0
+        if ((kind & 0x04) != 0) {
+            if (!ReadVarintInto(payload, pos, tmp)) { return -1 }
+            off = tmp[0]
+            pos = tmp[1]
+        }
+        var dlen: Int64 = 0
+        if ((kind & 0x02) != 0) {
+            if (!ReadVarintInto(payload, pos, tmp)) { return -1 }
+            dlen = tmp[0]
+            pos = tmp[1]
+        } else {
+            dlen = payloadSize - pos
+        }
+        if (dlen < 0 || pos + dlen > payloadSize) { return -1 }
+        ids[count] = sid
+        offsets[count] = off
+        dataOffs[count] = pos
+        lens[count] = dlen
+        fins[count] = (kind & 0x01) != 0
+        count += 1
+        pos += dlen
+    }
+    return count
+}
+
 public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Exception>) {
     let frames = ArrayList<QuicFrame>()
+    let err = decodeFramesWith(payload, None, frames)
+    return (frames, err)
+}
+
+// 复用帧对象解码：热路径每包不再分配 ArrayList + 每帧 QuicFrame。
+public func DecodeFramesPool(payload: Array<Byte>, pool: ArrayList<QuicFrame>,
+    out: ArrayList<QuicFrame>): Option<Exception> {
+    return decodeFramesWith(payload, Some(pool), out)
+}
+
+private func resetFrame(frame: QuicFrame, kind: Int64): Unit {
+    frame.kind = kind
+    frame.ackDelay = 0
+    frame.ackRanges = EmptyFrameAckRanges
+    frame.streamId = 0
+    frame.offset = 0
+    frame.fin = false
+    frame.hasLength = true
+    frame.data = EmptyFrameBytes
+    frame.errorCode = 0
+    frame.frameType = 0
+    frame.reason = ""
+    frame.maxValue = 0
+    frame.connectionId = EmptyFrameBytes
+    frame.statelessResetToken = EmptyFrameBytes
+    frame.token = EmptyFrameBytes
+}
+
+private func decodeFramesWith(payload: Array<Byte>, poolOpt: Option<ArrayList<QuicFrame>>,
+    frames: ArrayList<QuicFrame>): Option<Exception> {
+    frames.clear()
+    var frameCount: Int64 = 0
     var pos: Int64 = 0
     while (pos < payload.size) {
         let typeOpt = ReadVarint(payload, pos)
         if (typeOpt.isNone()) {
-            return (frames, Some(QUICException("truncated frame type")))
+            return Some(QUICException("truncated frame type"))
         }
         let (rawType, p0) = typeOpt.getOrThrow()
         pos = p0
@@ -203,10 +320,37 @@ public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Ex
             while (pos < payload.size && payload[pos] == 0) {
                 pos += 1
             }
-            frames.add(QuicFrame(FramePadding))
+            let pf = if (let Some(pool) <- poolOpt) {
+                if (frameCount < pool.size) {
+                    let f = pool[frameCount]
+                    resetFrame(f, FramePadding)
+                    f
+                } else {
+                    let f = QuicFrame(FramePadding)
+                    pool.add(f)
+                    f
+                }
+            } else {
+                QuicFrame(FramePadding)
+            }
+            frameCount += 1
+            frames.add(pf)
             continue
         }
-        let frame = QuicFrame(kind)
+        let frame = if (let Some(pool) <- poolOpt) {
+            if (frameCount < pool.size) {
+                let f = pool[frameCount]
+                resetFrame(f, kind)
+                f
+            } else {
+                let f = QuicFrame(kind)
+                pool.add(f)
+                f
+            }
+        } else {
+            QuicFrame(kind)
+        }
+        frameCount += 1
         if (kind == FramePing || kind == FrameHandshakeDone) {
             frames.add(frame)
             continue
@@ -214,54 +358,55 @@ public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Ex
         if (kind == FrameAck || kind == FrameAckEcn) {
             let largestOpt = ReadVarint(payload, pos)
             if (largestOpt.isNone()) {
-                return (frames, Some(QUICException("bad ack largest")))
+                return Some(QUICException("bad ack largest"))
             }
             let (largest, p1) = largestOpt.getOrThrow()
             pos = p1
             let delayOpt = ReadVarint(payload, pos)
             if (delayOpt.isNone()) {
-                return (frames, Some(QUICException("bad ack delay")))
+                return Some(QUICException("bad ack delay"))
             }
             let (delay, p2) = delayOpt.getOrThrow()
             pos = p2
             let countOpt = ReadVarint(payload, pos)
             if (countOpt.isNone()) {
-                return (frames, Some(QUICException("bad ack count")))
+                return Some(QUICException("bad ack count"))
             }
             let (rangeCount, p3) = countOpt.getOrThrow()
             pos = p3
             let firstOpt = ReadVarint(payload, pos)
             if (firstOpt.isNone()) {
-                return (frames, Some(QUICException("bad ack first range")))
+                return Some(QUICException("bad ack first range"))
             }
             let (firstRange, p4) = firstOpt.getOrThrow()
             pos = p4
             let largestI = Int64(largest)
             let firstI = Int64(firstRange)
             if (firstI > largestI) {
-                return (frames, Some(QUICException("invalid ack range")))
+                return Some(QUICException("invalid ack range"))
             }
             frame.ackDelay = delay
+            frame.ackRanges = ArrayList<AckRange>()
             frame.ackRanges.add(AckRange(largestI - firstI, largestI))
             var prevStart = largestI - firstI
             var n: UInt64 = 0
             while (n < rangeCount) {
                 let gapOpt = ReadVarint(payload, pos)
                 if (gapOpt.isNone()) {
-                    return (frames, Some(QUICException("bad ack gap")))
+                    return Some(QUICException("bad ack gap"))
                 }
                 let (gap, p5) = gapOpt.getOrThrow()
                 pos = p5
                 let lenOpt = ReadVarint(payload, pos)
                 if (lenOpt.isNone()) {
-                    return (frames, Some(QUICException("bad ack range length")))
+                    return Some(QUICException("bad ack range length"))
                 }
                 let (rlen, p6) = lenOpt.getOrThrow()
                 pos = p6
                 let end = prevStart - Int64(gap) - 2
                 let start = end - Int64(rlen)
                 if (end < 0 || start < 0) {
-                    return (frames, Some(QUICException("invalid ack gap")))
+                    return Some(QUICException("invalid ack gap"))
                 }
                 frame.ackRanges.add(AckRange(start, end))
                 prevStart = start
@@ -272,7 +417,7 @@ public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Ex
                 while (e < 3) {
                     let ecnOpt = ReadVarint(payload, pos)
                     if (ecnOpt.isNone()) {
-                        return (frames, Some(QUICException("bad ack ecn")))
+                        return Some(QUICException("bad ack ecn"))
                     }
                     let (_, pe) = ecnOpt.getOrThrow()
                     pos = pe
@@ -285,18 +430,18 @@ public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Ex
         if (kind == FrameCrypto) {
             let offOpt = ReadVarint(payload, pos)
             if (offOpt.isNone()) {
-                return (frames, Some(QUICException("bad crypto offset")))
+                return Some(QUICException("bad crypto offset"))
             }
             let (off, p1) = offOpt.getOrThrow()
             pos = p1
             let lenOpt = ReadVarint(payload, pos)
             if (lenOpt.isNone()) {
-                return (frames, Some(QUICException("bad crypto length")))
+                return Some(QUICException("bad crypto length"))
             }
             let (dlen, p2) = lenOpt.getOrThrow()
             pos = p2
             if (pos + Int64(dlen) > payload.size) {
-                return (frames, Some(QUICException("truncated crypto data")))
+                return Some(QUICException("truncated crypto data"))
             }
             frame.offset = Int64(off)
             frame.data = payload[pos..pos + Int64(dlen)]
@@ -311,7 +456,7 @@ public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Ex
             let hasOff = (kind & 0x04) != 0
             let sidOpt = ReadVarint(payload, pos)
             if (sidOpt.isNone()) {
-                return (frames, Some(QUICException("bad stream id")))
+                return Some(QUICException("bad stream id"))
             }
             let (sid, p1) = sidOpt.getOrThrow()
             pos = p1
@@ -319,7 +464,7 @@ public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Ex
             if (hasOff) {
                 let offOpt = ReadVarint(payload, pos)
                 if (offOpt.isNone()) {
-                    return (frames, Some(QUICException("bad stream offset")))
+                    return Some(QUICException("bad stream offset"))
                 }
                 let (o, p2) = offOpt.getOrThrow()
                 off = o
@@ -329,7 +474,7 @@ public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Ex
             if (hasLen) {
                 let lenOpt = ReadVarint(payload, pos)
                 if (lenOpt.isNone()) {
-                    return (frames, Some(QUICException("bad stream length")))
+                    return Some(QUICException("bad stream length"))
                 }
                 let (l, p3) = lenOpt.getOrThrow()
                 dlen = Int64(l)
@@ -338,7 +483,7 @@ public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Ex
                 dlen = payload.size - pos
             }
             if (pos + dlen > payload.size) {
-                return (frames, Some(QUICException("truncated stream data")))
+                return Some(QUICException("truncated stream data"))
             }
             frame.streamId = Int64(sid)
             frame.offset = Int64(off)
@@ -353,12 +498,12 @@ public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Ex
             if (kind == FrameDatagramLen) {
                 let lenOpt = ReadVarint(payload, pos)
                 if (lenOpt.isNone()) {
-                    return (frames, Some(QUICException("bad datagram length")))
+                    return Some(QUICException("bad datagram length"))
                 }
                 let (l, p1) = lenOpt.getOrThrow()
                 pos = p1
                 if (pos + Int64(l) > payload.size) {
-                    return (frames, Some(QUICException("truncated datagram")))
+                    return Some(QUICException("truncated datagram"))
                 }
                 frame.data = payload[pos..pos + Int64(l)]
                 pos += Int64(l)
@@ -372,12 +517,12 @@ public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Ex
         if (kind == FrameNewToken) {
             let lenOpt = ReadVarint(payload, pos)
             if (lenOpt.isNone()) {
-                return (frames, Some(QUICException("bad new token length")))
+                return Some(QUICException("bad new token length"))
             }
             let (tl, p1) = lenOpt.getOrThrow()
             pos = p1
             if (pos + Int64(tl) > payload.size) {
-                return (frames, Some(QUICException("truncated new token")))
+                return Some(QUICException("truncated new token"))
             }
             frame.token = payload[pos..pos + Int64(tl)]
             pos += Int64(tl)
@@ -387,7 +532,7 @@ public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Ex
         if (kind == FrameConnectionClose || kind == FrameConnectionCloseApp) {
             let codeOpt = ReadVarint(payload, pos)
             if (codeOpt.isNone()) {
-                return (frames, Some(QUICException("bad close code")))
+                return Some(QUICException("bad close code"))
             }
             let (code, p1) = codeOpt.getOrThrow()
             pos = p1
@@ -395,7 +540,7 @@ public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Ex
             if (kind == FrameConnectionClose) {
                 let ftOpt = ReadVarint(payload, pos)
                 if (ftOpt.isNone()) {
-                    return (frames, Some(QUICException("bad close frame type")))
+                    return Some(QUICException("bad close frame type"))
                 }
                 let (ft, p2) = ftOpt.getOrThrow()
                 frame.frameType = ft
@@ -403,12 +548,12 @@ public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Ex
             }
             let rlOpt = ReadVarint(payload, pos)
             if (rlOpt.isNone()) {
-                return (frames, Some(QUICException("bad close reason length")))
+                return Some(QUICException("bad close reason length"))
             }
             let (rl, p3) = rlOpt.getOrThrow()
             pos = p3
             if (pos + Int64(rl) > payload.size) {
-                return (frames, Some(QUICException("truncated close reason")))
+                return Some(QUICException("truncated close reason"))
             }
             frame.reason = String.fromUtf8(payload[pos..pos + Int64(rl)])
             pos += Int64(rl)
@@ -418,19 +563,19 @@ public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Ex
         if (kind == FrameResetStream) {
             let a = ReadVarint(payload, pos)
             if (a.isNone()) {
-                return (frames, Some(QUICException("bad reset stream")))
+                return Some(QUICException("bad reset stream"))
             }
             let (sid, p1) = a.getOrThrow()
             pos = p1
             let b = ReadVarint(payload, pos)
             if (b.isNone()) {
-                return (frames, Some(QUICException("bad reset error")))
+                return Some(QUICException("bad reset error"))
             }
             let (ec, p2) = b.getOrThrow()
             pos = p2
             let c = ReadVarint(payload, pos)
             if (c.isNone()) {
-                return (frames, Some(QUICException("bad reset final size")))
+                return Some(QUICException("bad reset final size"))
             }
             let (fs, p3) = c.getOrThrow()
             pos = p3
@@ -443,13 +588,13 @@ public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Ex
         if (kind == FrameStopSending) {
             let a = ReadVarint(payload, pos)
             if (a.isNone()) {
-                return (frames, Some(QUICException("bad stop sending")))
+                return Some(QUICException("bad stop sending"))
             }
             let (sid, p1) = a.getOrThrow()
             pos = p1
             let b = ReadVarint(payload, pos)
             if (b.isNone()) {
-                return (frames, Some(QUICException("bad stop error")))
+                return Some(QUICException("bad stop error"))
             }
             let (ec, p2) = b.getOrThrow()
             pos = p2
@@ -461,23 +606,23 @@ public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Ex
         if (kind == FrameNewConnectionId) {
             let seqOpt = ReadVarint(payload, pos)
             if (seqOpt.isNone()) {
-                return (frames, Some(QUICException("bad new cid seq")))
+                return Some(QUICException("bad new cid seq"))
             }
             let (seq, p1) = seqOpt.getOrThrow()
             pos = p1
             let retireOpt = ReadVarint(payload, pos)
             if (retireOpt.isNone()) {
-                return (frames, Some(QUICException("bad retire prior")))
+                return Some(QUICException("bad retire prior"))
             }
             let (retire, p2) = retireOpt.getOrThrow()
             pos = p2
             if (pos >= payload.size) {
-                return (frames, Some(QUICException("bad new cid length")))
+                return Some(QUICException("bad new cid length"))
             }
             let cidLen = Int64(payload[pos])
             pos += 1
             if (cidLen < 1 || cidLen > 20 || pos + cidLen + 16 > payload.size) {
-                return (frames, Some(QUICException("bad new cid")))
+                return Some(QUICException("bad new cid"))
             }
             frame.maxValue = seq
             frame.offset = Int64(retire)
@@ -491,14 +636,14 @@ public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Ex
         if (kind == FrameRetireConnectionId || kind == FramePathChallenge || kind == FramePathResponse) {
             let vOpt = ReadVarint(payload, pos)
             if (vOpt.isNone()) {
-                return (frames, Some(QUICException("bad frame varint")))
+                return Some(QUICException("bad frame varint"))
             }
             let (v, p1) = vOpt.getOrThrow()
             frame.maxValue = v
             pos = p1
             if (kind != FrameRetireConnectionId) {
                 if (pos + 8 > payload.size) {
-                    return (frames, Some(QUICException("truncated path token")))
+                    return Some(QUICException("truncated path token"))
                 }
                 frame.token = payload[pos..pos + 8]
                 pos += 8
@@ -509,7 +654,7 @@ public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Ex
         // 其余单 varint 帧：MAX_DATA/MAX_STREAM_DATA/MAX_STREAMS/BLOCKED 等
         let firstVal = ReadVarint(payload, pos)
         if (firstVal.isNone()) {
-            return (frames, Some(QUICException("bad varint frame ${kind}")))
+            return Some(QUICException("bad varint frame ${kind}"))
         }
         let (v1, p1) = firstVal.getOrThrow()
         pos = p1
@@ -517,7 +662,7 @@ public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Ex
             frame.streamId = Int64(v1)
             let second = ReadVarint(payload, pos)
             if (second.isNone()) {
-                return (frames, Some(QUICException("bad stream varint frame")))
+                return Some(QUICException("bad stream varint frame"))
             }
             let (v2, p2) = second.getOrThrow()
             frame.maxValue = v2
@@ -527,5 +672,5 @@ public func DecodeFrames(payload: Array<Byte>): (ArrayList<QuicFrame>, Option<Ex
         }
         frames.add(frame)
     }
-    return (frames, None)
+    return None
 }

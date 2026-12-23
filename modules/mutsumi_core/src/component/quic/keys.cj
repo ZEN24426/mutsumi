@@ -5,7 +5,13 @@ package mutsumi_core.component.quic
 
 import std.collection.ArrayList
 
-import mutsumi_base.common.crypto.{hkdfExpand, hkdfExtract, SHA256}
+import mutsumi_base.common.crypto.{AES, EvpAead, EvpAeadFamily, hkdfExpand, hkdfExtract, SHA256}
+
+@C
+foreign func AES_set_encrypt_key(key: CPointer<UInt8>, bits: Int32, schedule: CPointer<UInt8>): Int32
+
+@C
+foreign func AES_encrypt(input: CPointer<UInt8>, output: CPointer<UInt8>, schedule: CPointer<UInt8>): Unit
 
 // RFC 9001 §5.2 初始盐（QUIC v1）。
 public let InitialSaltV1: Array<Byte> = [
@@ -17,11 +23,73 @@ public class PacketKeys {
     public let key: Array<Byte>
     public let iv: Array<Byte>
     public let hp: Array<Byte>
+    // 每密钥只构造一次：EVP 引擎与头保护 AES 块不再按包重建（热路径降分配）。
+    let evpOpt: Option<EvpAead>
+    let hpBlock: AES
+    let hpSchedule: Array<UInt8>
+    let hpNativeReady: Bool
+    // 复用 scratch：调用方须按连接锁串行使用同一 PacketKeys（QUIC 客户端/服务端均如此）。
+    let nonceScratch: Array<Byte>
+    let sampleScratch: Array<Byte>
+    let maskScratch: Array<Byte>
+    let aadScratch: Array<Byte>
 
     public init(key: Array<Byte>, iv: Array<Byte>, hp: Array<Byte>) {
         this.key = key
         this.iv = iv
         this.hp = hp
+        this.evpOpt = EvpAead.tryNew(EvpAeadFamily.AesGcm, key)
+        this.hpBlock = AES(hp)
+        let sched = Array<UInt8>(256, repeat: 0)
+        var ready = false
+        if (hp.size == 16) {
+            let hk = unsafe { acquireArrayRawData(hp) }
+            let hs = unsafe { acquireArrayRawData(sched) }
+            let rc = unsafe { AES_set_encrypt_key(hk.pointer, 128, hs.pointer) }
+            unsafe { releaseArrayRawData(hs) }
+            unsafe { releaseArrayRawData(hk) }
+            ready = rc == 0
+        }
+        this.hpSchedule = sched
+        this.hpNativeReady = ready
+        this.nonceScratch = Array<Byte>(12, repeat: 0)
+        this.sampleScratch = Array<Byte>(16, repeat: 0)
+        this.maskScratch = Array<Byte>(16, repeat: 0)
+        this.aadScratch = Array<Byte>(256, repeat: 0)
+    }
+}
+
+func writeNonceInto(keys: PacketKeys, packetNumber: Int64): Unit {
+    let nonce = keys.nonceScratch
+    var i: Int64 = 0
+    while (i < Int64(keys.iv.size) && i < Int64(nonce.size)) {
+        nonce[i] = keys.iv[i]
+        i += 1
+    }
+    var j: Int64 = 0
+    while (j < 8 && j < Int64(nonce.size)) {
+        nonce[nonce.size - 1 - j] ^= UInt8((UInt64(packetNumber) >> UInt64(8 * j)) & 0xff)
+        j += 1
+    }
+}
+
+// 从 src[off..off+16] 取样本做头保护掩码，结果落在 keys.maskScratch。
+func hpMaskInto(keys: PacketKeys, src: Array<Byte>, off: Int64): Unit {
+    var i: Int64 = 0
+    while (i < 16) {
+        keys.sampleScratch[i] = src[off + i]
+        i += 1
+    }
+    if (keys.hpNativeReady) {
+        let hin = unsafe { acquireArrayRawData(keys.sampleScratch) }
+        let hout = unsafe { acquireArrayRawData(keys.maskScratch) }
+        let hsc = unsafe { acquireArrayRawData(keys.hpSchedule) }
+        unsafe { AES_encrypt(hin.pointer, hout.pointer, hsc.pointer) }
+        unsafe { releaseArrayRawData(hsc) }
+        unsafe { releaseArrayRawData(hout) }
+        unsafe { releaseArrayRawData(hin) }
+    } else {
+        keys.hpBlock.encryptBlock(keys.sampleScratch, keys.maskScratch)
     }
 }
 

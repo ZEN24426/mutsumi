@@ -5,7 +5,7 @@ package mutsumi_core.component.quic
 
 import std.collection.ArrayList
 
-import mutsumi_base.common.crypto.{AES, GCM}
+import mutsumi_base.common.crypto.{AES, EvpAead, GCM}
 
 public func CopyBytes(a: Array<Byte>): Array<Byte> {
     let out = Array<Byte>(a.size, repeat: 0)
@@ -17,14 +17,84 @@ public func CopyBytes(a: Array<Byte>): Array<Byte> {
     return out
 }
 
+public func CopyBytesRange(a: Array<Byte>, off: Int64, len: Int64): Array<Byte> {
+    let out = Array<Byte>(len, repeat: 0)
+    copyRangeBytes(out, 0, a, off, len)
+    return out
+}
+
+
+// 以缓存 EVP 引擎做原地加解密；EVP 不可用时回退旧 GCM 路径（逐字节等价）。
+func sealAead(keys: PacketKeys, src: Array<Byte>, srcOff: Int64, srcLen: Int64,
+    aad: Array<Byte>, aadOff: Int64, aadLen: Int64, dst: Array<Byte>, dstOff: Int64): Unit {
+    match (keys.evpOpt) {
+        case Some(evp) =>
+            let _ = evp.SealInto(keys.nonceScratch, src, srcOff, srcLen, aad, aadOff, aadLen,
+                dst, dstOff)
+        case None =>
+            let pt = Array<Byte>(srcLen, repeat: 0)
+            var i: Int64 = 0
+            while (i < srcLen) {
+                pt[i] = src[srcOff + i]
+                i += 1
+            }
+            let ad = Array<Byte>(aadLen, repeat: 0)
+            i = 0
+            while (i < aadLen) {
+                ad[i] = aad[aadOff + i]
+                i += 1
+            }
+            let ct = GCM(AES(keys.key)).Seal(keys.nonceScratch, pt, ad)
+            i = 0
+            while (i < Int64(ct.size)) {
+                dst[dstOff + i] = ct[i]
+                i += 1
+            }
+    }
+}
+
+func openAead(keys: PacketKeys, src: Array<Byte>, srcOff: Int64, srcLen: Int64,
+    aad: Array<Byte>, aadOff: Int64, aadLen: Int64, dst: Array<Byte>, dstOff: Int64): Option<Int64> {
+    match (keys.evpOpt) {
+        case Some(evp) =>
+            return evp.OpenInto(keys.nonceScratch, src, srcOff, srcLen, aad, aadOff, aadLen,
+                dst, dstOff)
+        case None =>
+            let cs = Array<Byte>(srcLen, repeat: 0)
+            var i: Int64 = 0
+            while (i < srcLen) {
+                cs[i] = src[srcOff + i]
+                i += 1
+            }
+            let ad = Array<Byte>(aadLen, repeat: 0)
+            i = 0
+            while (i < aadLen) {
+                ad[i] = aad[aadOff + i]
+                i += 1
+            }
+            let (plain, err) = GCM(AES(keys.key)).Open(keys.nonceScratch, cs, ad)
+            if (err.isSome()) {
+                return None
+            }
+            i = 0
+            while (i < Int64(plain.size)) {
+                dst[dstOff + i] = plain[i]
+                i += 1
+            }
+            return Some(Int64(plain.size))
+    }
+}
+
+let EmptyPacketBytes: Array<Byte> = Array<Byte>(0, repeat: 0)
+
 public class LongPacket {
     public var first: Byte = 0
     public var version: UInt32 = 0
-    public var dcid: Array<Byte> = Array<Byte>(0, repeat: 0)
-    public var scid: Array<Byte> = Array<Byte>(0, repeat: 0)
-    public var token: Array<Byte> = Array<Byte>(0, repeat: 0)
+    public var dcid: Array<Byte> = EmptyPacketBytes
+    public var scid: Array<Byte> = EmptyPacketBytes
+    public var token: Array<Byte> = EmptyPacketBytes
     public var packetNumber: Int64 = 0
-    public var frames: Array<Byte> = Array<Byte>(0, repeat: 0)
+    public var frames: Array<Byte> = EmptyPacketBytes
 }
 
 public func HeaderProtectionMask(hpKey: Array<Byte>, sample: Array<Byte>): Array<Byte> {
@@ -76,7 +146,6 @@ public func SealLongPacket(firstBase: Byte, version: UInt32, dcid: Array<Byte>, 
             header.add(b)
         }
     }
-    // length = PN + ciphertext(frames+16)
     AppendVarint(UInt64(pnLen + frames.size + 16), header)
     let pnOff = header.size
     let pnb = pnBytes(packetNumber, pnLen)
@@ -84,19 +153,14 @@ public func SealLongPacket(firstBase: Byte, version: UInt32, dcid: Array<Byte>, 
         header.add(b)
     }
     let aad = header.toArray()
-    let nonce = NonceFor(keys.iv, packetNumber)
-    let ciphertext = GCM(AES(keys.key)).Seal(nonce, frames, aad)
-    // 头 + 密文一次精确分配后整段切片赋值，不再逐字节搬进 ArrayList。
     let hlen = Int64(aad.size)
-    let clen = Int64(ciphertext.size)
-    let out = Array<Byte>(hlen + clen, repeat: 0)
+    let total = hlen + Int64(frames.size) + 16
+    let out = Array<Byte>(total, repeat: 0)
     out[0..hlen] = aad
-    if (clen > 0) {
-        out[hlen..(hlen + clen)] = ciphertext
-    }
-    // 样本从 PN 起点 +4 开始，固定 16 字节；PN 长 4 时正好是密文开头。
-    let sample = out[pnOff + 4..pnOff + 20]
-    let mask = HeaderProtectionMask(keys.hp, sample)
+    writeNonceInto(keys, packetNumber)
+    sealAead(keys, frames, 0, Int64(frames.size), aad, 0, hlen, out, hlen)
+    hpMaskInto(keys, out, pnOff + 4)
+    let mask = keys.maskScratch
     out[0] = out[0] ^ (mask[0] & 0x0f)
     for (i in 0..pnLen) {
         out[pnOff + i] = out[pnOff + i] ^ mask[1 + i]
@@ -161,31 +225,39 @@ public func OpenLongPacket(packet: Array<Byte>, keys: PacketKeys,
     if (packetEnd > packet.size || packetEnd <= pnOff + 4 || pnOff + 20 > packetEnd) {
         return (result, Some(QUICException("bad payload length or sample unavailable")))
     }
-    let sample = packet[pnOff + 4..pnOff + 20]
-    let mask = HeaderProtectionMask(keys.hp, sample)
+    hpMaskInto(keys, packet, pnOff + 4)
+    let mask = keys.maskScratch
     let realFirst = first ^ (mask[0] & 0x0f)
     let pnLen = Int64(realFirst & 0x03) + 1
     if (pnOff + pnLen > packetEnd) {
         return (result, Some(QUICException("truncated packet number")))
     }
     let aad = Array<Byte>(pnOff + pnLen, repeat: 0)
-    for (i in 0..pnOff + pnLen) {
+    var i: Int64 = 0
+    while (i < pnOff + pnLen) {
         aad[i] = packet[i]
+        i += 1
     }
     aad[0] = realFirst
     var truncated: Int64 = 0
-    for (i in 0..pnLen) {
+    i = 0
+    while (i < pnLen) {
         let b = packet[pnOff + i] ^ mask[1 + i]
         aad[pnOff + i] = b
         truncated = (truncated << 8) | Int64(b)
+        i += 1
     }
     let pn = DecodePacketNumber(pnLen, largestPN, truncated)
     result.packetNumber = pn
-    let ciphertext = packet[pnOff + pnLen..packetEnd]
-    let nonce = NonceFor(keys.iv, pn)
-    let (plain, err) = GCM(AES(keys.key)).Open(nonce, ciphertext, aad)
-    if (err.isSome()) {
-        return (result, Some(QUICException("packet decryption failed: ${err.getOrThrow().message}")))
+    let ctOff = pnOff + pnLen
+    let ctLen = packetEnd - ctOff
+    if (ctLen < 16) {
+        return (result, Some(QUICException("bad payload length or sample unavailable")))
+    }
+    let plain = Array<Byte>(ctLen - 16, repeat: 0)
+    writeNonceInto(keys, pn)
+    if (openAead(keys, packet, ctOff, ctLen, aad, 0, pnOff + pnLen, plain, 0).isNone()) {
+        return (result, Some(QUICException("packet decryption failed")))
     }
     result.frames = plain
     return (result, None)
@@ -199,82 +271,211 @@ public class QUICException <: Exception {
 public class ShortPacket {
     public var first: Byte = 0
     public var packetNumber: Int64 = 0
-    public var frames: Array<Byte> = Array<Byte>(0, repeat: 0)
+    public var plainLen: Int64 = 0
+    public var frames: Array<Byte> = EmptyPacketBytes
 }
 
 // SealShortPacket：1-RTT 短头包（PN 固定 4 字节；DCID 长度由连接保存）。
 public func SealShortPacket(dcid: Array<Byte>, packetNumber: Int64, frames: Array<Byte>,
     keys: PacketKeys, keyPhase: Bool): Array<Byte> {
+    return SealShortPacketFrom(dcid, packetNumber, frames, 0, Int64(frames.size), keys, keyPhase)
+}
+
+// 从 src[srcOff..srcOff+srcSize] 直接封装，避免调用方先切一份一致大小的载荷数组。
+public func SealShortPacketFrom(dcid: Array<Byte>, packetNumber: Int64,
+    src: Array<Byte>, srcOff: Int64, srcSize: Int64,
+    keys: PacketKeys, keyPhase: Bool): Array<Byte> {
+    let pnLen: Int64 = 4
+    let dlen = Int64(dcid.size)
+    let hlen = 1 + dlen + pnLen
+    let packet = Array<Byte>(hlen + srcSize + 16, repeat: 0)
+    let len = SealShortPacketFromInto(dcid, packetNumber, src, srcOff, srcSize, keys, keyPhase, packet)
+    if (len <= 0) {
+        return Array<Byte>(0, repeat: 0)
+    }
+    return packet[0..len]
+}
+
+// 封装进调用方复用的发送缓冲（dst 至少 hlen+srcSize+16，hlen = 1+dcid.size+4）。
+// sendto 同步复制后调用方可立即复用该缓冲。
+public func SealShortPacketFromInto(dcid: Array<Byte>, packetNumber: Int64,
+    src: Array<Byte>, srcOff: Int64, srcSize: Int64,
+    keys: PacketKeys, keyPhase: Bool, dst: Array<Byte>): Int64 {
     let pnLen: Int64 = 4
     var first: Byte = 0x40
     if (keyPhase) {
         first |= 0x04
     }
     first |= UInt8(pnLen - 1)
-    // 短头长度固定可算：1 + dcid + pnLen。头直接写进预分配数组，省掉 ArrayList 往返。
     let dlen = Int64(dcid.size)
     let hlen = 1 + dlen + pnLen
+    let total = hlen + srcSize + 16
+    if (Int64(dst.size) < total) {
+        return 0
+    }
     let pnOff = 1 + dlen
-    let aad = Array<Byte>(hlen, repeat: 0)
+    let aad = keys.aadScratch
     aad[0] = first
-    if (dlen > 0) {
-        aad[1..(1 + dlen)] = dcid
+    var i: Int64 = 0
+    while (i < dlen) {
+        aad[1 + i] = dcid[i]
+        i += 1
     }
-    aad[pnOff..(pnOff + pnLen)] = pnBytes(packetNumber, pnLen)
-    let ciphertext = GCM(AES(keys.key)).Seal(NonceFor(keys.iv, packetNumber), frames, aad)
-    let clen = Int64(ciphertext.size)
-    let packet = Array<Byte>(hlen + clen, repeat: 0)
-    packet[0..hlen] = aad
-    if (clen > 0) {
-        packet[hlen..(hlen + clen)] = ciphertext
+    i = 0
+    while (i < pnLen) {
+        aad[pnOff + pnLen - 1 - i] = UInt8((packetNumber >> (8 * i)) & 0xff)
+        i += 1
     }
-    let sample = packet[pnOff + 4..pnOff + 20]
-    let mask = HeaderProtectionMask(keys.hp, sample)
-    packet[0] = packet[0] ^ (mask[0] & 0x1f)
-    for (i in 0..pnLen) {
-        packet[pnOff + i] = packet[pnOff + i] ^ mask[1 + i]
+    i = 0
+    while (i < hlen) {
+        dst[i] = aad[i]
+        i += 1
     }
-    return packet
+    writeNonceInto(keys, packetNumber)
+    sealAead(keys, src, srcOff, srcSize, aad, 0, hlen, dst, hlen)
+    hpMaskInto(keys, dst, pnOff + 4)
+    let mask = keys.maskScratch
+    dst[0] = dst[0] ^ (mask[0] & 0x1f)
+    i = 0
+    while (i < pnLen) {
+        dst[pnOff + i] = dst[pnOff + i] ^ (mask[1 + i])
+        i += 1
+    }
+    return total
 }
 
 public func OpenShortPacket(packet: Array<Byte>, dcidLen: Int64, keys: PacketKeys,
     largestPN: Int64): (ShortPacket, Option<Exception>) {
+    return OpenShortPacketAt(packet, 0, Int64(packet.size), dcidLen, keys, largestPN)
+}
+
+// 从 packet[off..end] 解一个短头包，省掉外层切片；认证失败返回异常。
+public func OpenShortPacketAt(packet: Array<Byte>, off: Int64, end: Int64, dcidLen: Int64,
+    keys: PacketKeys, largestPN: Int64): (ShortPacket, Option<Exception>) {
+    return openShortPacketInner(packet, off, end, dcidLen, keys, largestPN, None)
+}
+
+// 解密到调用方复用的明文缓冲（scratch）；调用方保证在 handlePacket 内消费完切片，
+// 不把 frames 的视图存进任何长期队列。
+// 成功时把字段写进调用方复用的 ShortPacket，返回 true；不分配 ShortPacket/Option/异常对象。
+public func OpenShortPacketAtIntoOut(packet: Array<Byte>, off: Int64, end: Int64, dcidLen: Int64,
+    keys: PacketKeys, largestPN: Int64, plain: Array<Byte>, out: ShortPacket): Bool {
+    let size = end - off
+    if (off < 0 || end > Int64(packet.size) || size < 1 + dcidLen + 20 || dcidLen < 0 || dcidLen > 20) {
+        return false
+    }
+    let first = packet[off]
+    if ((first & 0x80) != 0) {
+        return false
+    }
+    let pnOff = 1 + dcidLen
+    hpMaskInto(keys, packet, off + pnOff + 4)
+    let mask = keys.maskScratch
+    let realFirst = first ^ (mask[0] & 0x1f)
+    let pnLen = Int64(realFirst & 0x03) + 1
+    if (pnOff + pnLen > size) {
+        return false
+    }
+    let aad = keys.aadScratch
+    var i: Int64 = 0
+    while (i < pnOff) {
+        aad[i] = packet[off + i]
+        i += 1
+    }
+    aad[0] = realFirst
+    var truncated: Int64 = 0
+    i = 0
+    while (i < pnLen) {
+        let b = packet[off + pnOff + i] ^ mask[1 + i]
+        aad[pnOff + i] = b
+        truncated = (truncated << 8) | Int64(b)
+        i += 1
+    }
+    let pn = DecodePacketNumber(pnLen, largestPN, truncated)
+    let ctOff = off + pnOff + pnLen
+    let ctLen = end - ctOff
+    if (ctLen < 16) {
+        return false
+    }
+    let need = ctLen - 16
+    if (Int64(plain.size) < need) {
+        return false
+    }
+    writeNonceInto(keys, pn)
+    if (openAead(keys, packet, ctOff, ctLen, aad, 0, pnOff + pnLen, plain, 0).isNone()) {
+        return false
+    }
+    out.first = realFirst
+    out.packetNumber = pn
+    out.plainLen = need
+    return true
+}
+
+public func OpenShortPacketAtInto(packet: Array<Byte>, off: Int64, end: Int64, dcidLen: Int64,
+    keys: PacketKeys, largestPN: Int64, plain: Array<Byte>): (ShortPacket, Option<Exception>) {
+    return openShortPacketInner(packet, off, end, dcidLen, keys, largestPN, Some(plain))
+}
+
+private func openShortPacketInner(packet: Array<Byte>, off: Int64, end: Int64, dcidLen: Int64,
+    keys: PacketKeys, largestPN: Int64, scratch: Option<Array<Byte>>): (ShortPacket, Option<Exception>) {
     let result = ShortPacket()
-    if (dcidLen < 0 || dcidLen > 20 || packet.size < 1 + dcidLen + 20) {
+    let size = end - off
+    if (off < 0 || end > Int64(packet.size) || size < 1 + dcidLen + 20 || dcidLen < 0 || dcidLen > 20) {
         return (result, Some(QUICException("short packet too short")))
     }
-    let first = packet[0]
+    let first = packet[off]
     if ((first & 0x80) != 0) {
         return (result, Some(QUICException("not a short header packet")))
     }
     let pnOff = 1 + dcidLen
-    let sample = packet[pnOff + 4..pnOff + 20]
-    let mask = HeaderProtectionMask(keys.hp, sample)
+    hpMaskInto(keys, packet, off + pnOff + 4)
+    let mask = keys.maskScratch
     let realFirst = first ^ (mask[0] & 0x1f)
     let pnLen = Int64(realFirst & 0x03) + 1
-    if (pnOff + pnLen > packet.size) {
+    if (pnOff + pnLen > size) {
         return (result, Some(QUICException("truncated short packet number")))
     }
-    let aad = Array<Byte>(pnOff + pnLen, repeat: 0)
-    for (i in 0..pnOff + pnLen) {
-        aad[i] = packet[i]
+    let aad = keys.aadScratch
+    var i: Int64 = 0
+    while (i < pnOff) {
+        aad[i] = packet[off + i]
+        i += 1
     }
     aad[0] = realFirst
     var truncated: Int64 = 0
-    for (i in 0..pnLen) {
-        let b = packet[pnOff + i] ^ mask[1 + i]
+    i = 0
+    while (i < pnLen) {
+        let b = packet[off + pnOff + i] ^ mask[1 + i]
         aad[pnOff + i] = b
         truncated = (truncated << 8) | Int64(b)
+        i += 1
     }
     let pn = DecodePacketNumber(pnLen, largestPN, truncated)
     result.first = realFirst
     result.packetNumber = pn
-    let ciphertext = packet[pnOff + pnLen..packet.size]
-    let (plain, err) = GCM(AES(keys.key)).Open(NonceFor(keys.iv, pn), ciphertext, aad)
-    if (err.isSome()) {
+    let ctOff = off + pnOff + pnLen
+    let ctLen = end - ctOff
+    if (ctLen < 16) {
         return (result, Some(QUICException("short dec failed first=${realFirst} pn=${pn} pnLen=${pnLen}")))
     }
-    result.frames = plain
+    let need = ctLen - 16
+    writeNonceInto(keys, pn)
+    match (scratch) {
+        case Some(buf) =>
+            if (buf.size < need) {
+                return (result, Some(QUICException("short dec scratch too small")))
+            }
+            if (openAead(keys, packet, ctOff, ctLen, aad, 0, pnOff + pnLen, buf, 0).isNone()) {
+                return (result, Some(QUICException("short dec failed first=${realFirst} pn=${pn} pnLen=${pnLen}")))
+            }
+            result.frames = buf[0..need]
+        case None =>
+            let plain = Array<Byte>(need, repeat: 0)
+            if (openAead(keys, packet, ctOff, ctLen, aad, 0, pnOff + pnLen, plain, 0).isNone()) {
+                return (result, Some(QUICException("short dec failed first=${realFirst} pn=${pn} pnLen=${pnLen}")))
+            }
+            result.frames = plain
+    }
     return (result, None)
 }
 
@@ -292,6 +493,10 @@ public class PacketBuf {
 
     public func size(): Int64 {
         return len
+    }
+
+    public func reset(): Unit {
+        len = 0
     }
 
     public func ensure(need: Int64): Unit {

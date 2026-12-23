@@ -6,7 +6,7 @@ package mutsumi_core.component.quic
 // 供 Hysteria2/TUIC/ShadowQUIC 等服务端入站复用。
 
 import std.collection.{ArrayList, HashMap}
-import std.net.{IPAddress, IPSocketAddress, UdpSocket}
+import std.net.{IPAddress, IPSocketAddress}
 import std.sync.Mutex
 import std.time.DateTime
 
@@ -29,8 +29,8 @@ public class QuicServerOptions {
     public var requireClientCert: Bool = false
     public var maxIdleTimeoutMs: Int64 = 30000
     public var maxDatagramSize: Int64 = 1280
-    public var maxStreamWindow: Int64 = 16777216
-    public var maxConnWindow: Int64 = 67108864
+    public var maxStreamWindow: Int64 = 4 * 1024 * 1024
+    public var maxConnWindow: Int64 = 8 * 1024 * 1024
     public var maxStreams: Int64 = 1000
     public var obfsType: String = ""
     public var obfsPassword: Array<Byte> = Array<Byte>(0, repeat: 0)
@@ -49,17 +49,21 @@ class SrvChunk {
     var offset: Int64 = -1          // -1 表示新数据（发送时分配）
     var data: Array<Byte>
     var pos: Int64 = 0              // data 中已被抽干消费的字节数（批 164：替代整体切片重写）
+    var end: Int64 = 0              // data 中本分片有效区间的尾（重传分片可共享原数组）
     var fin: Bool = false
     var retransmit: Bool = false
 
     init(data: Array<Byte>, fin!: Bool = false) {
         this.data = data
+        this.end = Int64(data.size)
         this.fin = fin
     }
 
-    init(offset: Int64, data: Array<Byte>, fin: Bool) {
+    init(offset: Int64, data: Array<Byte>, fin: Bool, start: Int64, len: Int64) {
         this.offset = offset
         this.data = data
+        this.pos = start
+        this.end = start + len
         this.fin = fin
         this.retransmit = true
     }
@@ -67,10 +71,14 @@ class SrvChunk {
 
 class SrvOutRef {
     var data: Array<Byte>
+    var srcOff: Int64
+    var len: Int64
     var fin: Bool
 
-    init(data: Array<Byte>, fin: Bool) {
+    init(data: Array<Byte>, srcOff: Int64, len: Int64, fin: Bool) {
         this.data = data
+        this.srcOff = srcOff
+        this.len = len
         this.fin = fin
     }
 }
@@ -115,7 +123,7 @@ public class QuicServerListener {
     private let bindAddr: IPSocketAddress
     private let options: QuicServerOptions
     private let handler: QuicServerHandler
-    private var sock: Option<UdpSocket> = None
+    private var sock: Option<PosixUdp> = None
     private var running: Bool = true
     private var boundPort: UInt16 = 0
     private var saltCounter: UInt64 = 0
@@ -132,22 +140,13 @@ public class QuicServerListener {
     }
 
     public func Start(): Option<Exception> {
-        try {
-            let s = UdpSocket(bindAt: bindAddr)
-            s.bind()
-            try {
-                s.setSocketOptionIntNative(1, 8, IntNative(4 * 1024 * 1024))
-                s.setSocketOptionIntNative(1, 7, IntNative(4 * 1024 * 1024))
-            } catch (_: Exception) {}
-            match (s.localAddress as IPSocketAddress) {
-                case Some(a) => boundPort = a.port
-                case None => ()
-            }
-            s.receiveTimeout = Some(Duration.millisecond * 200)
-            sock = Some(s)
-        } catch (e: Exception) {
-            return Some(e)
+        let (sOpt, sErr) = PosixUdp.Bind(bindAddr)
+        if (sOpt.isNone()) {
+            return sErr
         }
+        let s = sOpt.getOrThrow()
+        boundPort = s.Port()
+        sock = Some(s)
         spawn { recvLoop() }
         spawn { tickLoop() }
         return None
@@ -172,7 +171,7 @@ public class QuicServerListener {
         for (c in allConns) { connsCopy.add(c) }
         try {
             if (let Some(s) <- sock) {
-                try { s.close() } catch (_: Exception) {}
+                s.Close()
                 sock = None
             }
         } finally {
@@ -185,13 +184,21 @@ public class QuicServerListener {
 
     @OverflowWrapping
     func SendTo(data: Array<Byte>, addr: IPSocketAddress): Unit {
+        SendToRange(data, Int64(data.size), addr)
+    }
+
+    func SendToRange(data: Array<Byte>, len: Int64, addr: IPSocketAddress): Unit {
         lock.lock()
         let sOpt = sock
         lock.unlock()
         if (let Some(s) <- sOpt) {
+            if (options.obfsPassword.size == 0) {
+                let _ = s.SendToRange(addr, data, len)
+                return
+            }
+            let payload = data[0..len]
             var wires = ArrayList<Array<Byte>>()
             try {
-            if (options.obfsPassword.size > 0) {
                 lock.lock()
                 saltCounter += 1
                 let cnt = saltCounter
@@ -205,12 +212,12 @@ public class QuicServerListener {
                     seed.add(UInt8((x >> 29) & 0xff))
                     i += 1
                 }
-                if (options.obfsType == "gecko" && data.size > 0 && (data[0] & 0x80) != 0) {
+                if (options.obfsType == "gecko" && payload.size > 0 && (payload[0] & 0x80) != 0) {
                     lock.lock()
                     geckoMsgId += 1
                     let mid = geckoMsgId
                     lock.unlock()
-                    for (frag in GeckoFragment(data, mid, options.geckoMinPacket,
+                    for (frag in GeckoFragment(payload, mid, options.geckoMinPacket,
                         options.geckoMaxPacket, 8, seed.toArray())) {
                         let saltInput = ArrayList<Byte>()
                         for (b in seed.toArray()) { saltInput.add(b) }
@@ -220,13 +227,10 @@ public class QuicServerListener {
                     }
                 } else {
                     let salt = blake2b(seed.toArray(), 8)
-                    wires.add(SrvSalamanderSeal(options.obfsPassword, data, salt))
+                    wires.add(SrvSalamanderSeal(options.obfsPassword, payload, salt))
                 }
-            } else {
-                wires.add(data)
-            }
                 for (w in wires) {
-                    s.sendTo(addr, w)
+                    let _ = s.SendTo(addr, w)
                 }
             } catch (_: Exception) {
             }
@@ -242,43 +246,41 @@ public class QuicServerListener {
             if (sOpt.isNone()) {
                 break
             }
-            try {
-                let (sa, n) = sOpt.getOrThrow().receiveFrom(buf)
-                if (n > 0) {
-                    var pkt = buf[0..n]
-                    if (options.obfsPassword.size > 0) {
-                        match (SrvSalamanderOpen(options.obfsPassword, pkt)) {
-                            case Some(opened) => pkt = opened
-                            case None =>
-                                pkt = Array<Byte>(0, repeat: 0)
+            match (sOpt.getOrThrow().ReceiveFrom(buf, 200)) {
+                case Some(rec) =>
+                    let (addr, n) = rec
+                    if (n > 0) {
+                        var pkt = buf[0..n]
+                        if (options.obfsPassword.size > 0) {
+                            match (SrvSalamanderOpen(options.obfsPassword, pkt)) {
+                                case Some(opened) => pkt = opened
+                                case None =>
+                                    pkt = Array<Byte>(0, repeat: 0)
+                            }
                         }
-                    }
-                    if (pkt.size > 0) {
-                        match (sa as IPSocketAddress) {
-                            case Some(addr) =>
-                                if (options.obfsType == "gecko" && (pkt[0] & 0x80) != 0) {
-                                    let key = addr.toString()
-                                    lock.lock()
-                                    var asm = geckoAsm.get(key)
-                                    if (asm.isNone()) {
-                                        let created = GeckoAssembler()
-                                        geckoAsm.add(key, created)
-                                        asm = Some(created)
-                                    }
-                                    lock.unlock()
-                                    if (let Some(a) <- asm) {
-                                        if (let Some(full) <- a.Accept(pkt, DateTime.now().toUnixTimeStamp().toMilliseconds())) {
-                                            dispatch(full, addr)
-                                        }
-                                    }
-                                } else {
-                                    dispatch(pkt, addr)
+                        if (pkt.size > 0) {
+                            if (options.obfsType == "gecko" && (pkt[0] & 0x80) != 0) {
+                                let key = addr.toString()
+                                lock.lock()
+                                var asm = geckoAsm.get(key)
+                                if (asm.isNone()) {
+                                    let created = GeckoAssembler()
+                                    geckoAsm.add(key, created)
+                                    asm = Some(created)
                                 }
-                            case None => ()
+                                lock.unlock()
+                                if (let Some(a) <- asm) {
+                                    if (let Some(full) <- a.Accept(pkt, DateTime.now().toUnixTimeStamp().toMilliseconds())) {
+                                        dispatch(full, addr)
+                                    }
+                                }
+                            } else {
+                                dispatch(pkt, addr)
+                            }
                         }
                     }
-                }
-            } catch (_: Exception) {}
+                case None => ()
+            }
         }
     }
 
@@ -433,6 +435,11 @@ public class QuicServerConn {
     private var connConsumed: Int64 = 0
     private var connMaxSent: Int64 = 0
     private let lock: Mutex = Mutex()
+    private let decPlain: Array<Byte> = Array<Byte>(65535, repeat: 0)
+    private let framePool: ArrayList<QuicFrame> = ArrayList<QuicFrame>()
+    private let framesOut: ArrayList<QuicFrame> = ArrayList<QuicFrame>()
+    private let sendBuf: Array<Byte> = Array<Byte>(4096, repeat: 0)
+    private let sendScratch: PacketBuf = PacketBuf(2400)
     // 应用层发送限速（Hysteria2 服务端 up/协商带宽）；0 表示不限速。
     private var sendRateBps: Int64 = 0
     private var rateTokens: Float64 = 0.0
@@ -528,9 +535,9 @@ public class QuicServerConn {
                 if ((first & 0x80) == 0) {
                     let pnOff = pos + 1 + localCid.size
                     if (pnOff + 20 > data.size) { return }
-                    let sliced = data[pos..data.size]
                     if (let Some(k) <- appRead) {
-                        let (pp, ee) = OpenShortPacket(sliced, localCid.size, k, spaces[2].largestReceived)
+                        let (pp, ee) = OpenShortPacketAtInto(data, pos, Int64(data.size), localCid.size, k,
+                            spaces[2].largestReceived, decPlain)
                         if (ee.isNone()) {
                             let rpn = pp.packetNumber
                             if (rpn > spaces[2].largestReceived) { spaces[2].largestReceived = rpn }
@@ -541,8 +548,8 @@ public class QuicServerConn {
                         if (appReadSecretOk()) {
                             let nextSecret = ExpandLabel(currentReadSecret(), "quic ku", 32)
                             let nextKeys = phaseKeys(nextSecret, appReadHp)
-                            let (p2, e2) = OpenShortPacket(sliced, localCid.size, nextKeys,
-                                spaces[2].largestReceived)
+                            let (p2, e2) = OpenShortPacketAtInto(data, pos, Int64(data.size), localCid.size, nextKeys,
+                                spaces[2].largestReceived, decPlain)
                             if (e2.isNone()) {
                                 installReadKeys(nextSecret, nextKeys)
                                 // 对端发起 key update：本端必须同步更新发送密钥并翻转写相位，
@@ -635,7 +642,8 @@ public class QuicServerConn {
         if (spaces[level].Contains(pn)) {
             return
         }
-        let (frames, err) = DecodeFrames(payload)
+        let frames = framesOut
+        let err = DecodeFramesPool(payload, framePool, frames)
         if (err.isSome() && frames.size == 0) {
             return
         }
@@ -671,14 +679,15 @@ public class QuicServerConn {
             }
             ackEliciting = true
             if (f.kind == FrameCrypto) {
-                feedCrypto(level, f.offset, f.data)
+                feedCrypto(level, f.offset, CopyBytes(f.data))
             } else if (f.kind == FrameConnectionClose || f.kind == FrameConnectionCloseApp) {
                 closed = true
                 return
             } else if (f.kind >= FrameStream && f.kind <= 0x0f) {
                 onStreamFrame(f)
             } else if (f.kind == FrameDatagram || f.kind == FrameDatagramLen) {
-                datagrams.add(f.data)
+                datagrams.add(CopyBytes(f.data))
+                recvWake.signal()
             } else if (f.kind == FrameMaxData) {
                 if (Int64(f.maxValue) > peerMaxData) {
                     peerMaxData = Int64(f.maxValue)
@@ -746,9 +755,9 @@ public class QuicServerConn {
             let chunk = f.data[start..f.data.size]
             if (abs > st.recvOffset) {
                 if (let Some(exist) <- st.pending.get(abs)) {
-                    if (chunk.size > exist.size) { st.pending.add(abs, chunk) }
+                    if (chunk.size > exist.size) { st.pending.add(abs, CopyBytes(chunk)) }
                 } else {
-                    st.pending.add(abs, chunk)
+                    st.pending.add(abs, CopyBytes(chunk))
                 }
             } else {
                 st.recvData.Add(chunk)
@@ -978,7 +987,7 @@ public class QuicServerConn {
             }
         }
         var ackFrame: Option<Array<Byte>> = None
-        if (space.ackRanges.size > 0) {
+        if ((level < 2 || ackPending2) && space.ackRanges.size > 0) {
             if (let Some(ack) <- space.BuildAckFrame(UInt64(0), false)) {
                 ackFrame = Some(ack)
             }
@@ -987,8 +996,14 @@ public class QuicServerConn {
         // 拆成多个包按序发出，避免拼出超长包在真实链路上吃 IP 分片。
         var taken: Int64 = 0
         var first = true
+        var inflight = inflightBytes()
         while (true) {
-            let pb = PacketBuf(QuicMaxPacketBytes)
+            let pb = if (level == 2) {
+                sendScratch.reset()
+                sendScratch
+            } else {
+                PacketBuf(QuicMaxPacketBytes)
+            }
             var hasAck = false
             if (first) {
                 if (let Some(ack) <- ackFrame) {
@@ -1008,8 +1023,11 @@ public class QuicServerConn {
                 hasData = true
             }
             let refs = ArrayList<SrvSentRef>()
+            var streamAdded = false
             if (level == 2) {
-                hasData = packStreams(pb, hasData, refs)
+                let (h2, a2) = packStreams(pb, hasData, refs, congestion.cwnd - inflight)
+                hasData = h2
+                streamAdded = a2
             }
             if (pb.size() == 0) { break }
             if (level == 0) {
@@ -1017,37 +1035,50 @@ public class QuicServerConn {
             }
             let pn = space.NextPacketNumber()
             let frames = pb.view()
-            var packet = Array<Byte>(0, repeat: 0)
+            var longPacket = NoPayloadBytes
+            var plen: Int64 = 0
             if (level == 0) {
-                packet = SealLongPacket(0xc0, UInt32(1), peerCid, localCid, Array<Byte>(0, repeat: 0), pn,
+                longPacket = SealLongPacket(0xc0, UInt32(1), peerCid, localCid, Array<Byte>(0, repeat: 0), pn,
                     frames, initialWrite)
+                plen = Int64(longPacket.size)
             } else if (level == 1) {
                 if (let Some(k) <- hsWrite) {
-                    packet = SealLongPacket(0xe0, UInt32(1), peerCid, localCid, Array<Byte>(0, repeat: 0), pn,
+                    longPacket = SealLongPacket(0xe0, UInt32(1), peerCid, localCid, Array<Byte>(0, repeat: 0), pn,
                         frames, k)
+                    plen = Int64(longPacket.size)
                 }
             } else {
                 if (let Some(k) <- appWrite) {
-                    packet = SealShortPacket(peerCid, pn, frames, k, writeKeyPhase)
+                    plen = SealShortPacketFromInto(peerCid, pn, frames, 0, Int64(frames.size), k,
+                        writeKeyPhase, sendBuf)
                 }
             }
-            if (packet.size == 0) { break }
+            if (plen <= 0) { break }
             let eliciting = hasData || (level < 2 && !hasAck) || (level == 2 && hasData)
             if (eliciting) {
-                space.sent.add(pn, SentPacket(pn, NowUs(), true,
-                    packet.size, frames))
+                if (level == 2) {
+                    // 1-RTT 重传走 sentRefs/流级队列，不保留包载荷；frames 指向复用缓冲。
+                    space.sent.add(pn, SentPacket(pn, NowUs(), true, plen, true))
+                } else {
+                    space.sent.add(pn, SentPacket(pn, NowUs(), true, plen, frames))
+                }
+                inflight += plen
                 if (level == 2 && refs.size > 0) {
                     sentRefs.add(pn, refs)
                 }
             }
-            listener.SendTo(packet, remote)
+            if (level == 2) {
+                listener.SendToRange(sendBuf, plen, remote)
+            } else {
+                listener.SendTo(longPacket, remote)
+            }
             if (level == 2 && hasAck) {
                 lastAckMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
                 ackPending2 = false
                 ackElicitingCount = 0
             }
             first = false
-            if (taken >= Int64(queue.size)) { break }
+            if (taken >= Int64(queue.size) && !streamAdded) { break }
         }
         // 只摘掉已装进包的帧；本轮没装下的留在队列里等下一次 sendPending。
         dropQueued(queue, taken)
@@ -1070,7 +1101,7 @@ public class QuicServerConn {
             // 队头是「只有 FIN、没有数据」的分片时不过流控门：零长 STREAM 帧不占额度
             // （RFC 9002 §4.5 只计数据字节），拿它去撞已抽干的窗口会把 EOF 一直压到超时，
             // 对端表现为「数据齐了但 never FIN」。
-            let headLeft = Int64(head.data.size) - head.pos
+            let headLeft = head.end - head.pos
             let finOnly = headLeft <= 0 && head.fin
             if (!finOnly && !head.retransmit
                 && min(st.peerMax - st.sent, peerMaxData - connSent) <= 0) {
@@ -1088,16 +1119,16 @@ public class QuicServerConn {
     }
 
     private func packStreams(pb: PacketBuf, hadData: Bool,
-        refs: ArrayList<SrvSentRef>): Bool {
+        refs: ArrayList<SrvSentRef>, cwndLeft: Int64): (Bool, Bool) {
         var any = hadData
-        let cwndLeft = congestion.cwnd - inflightBytes()
+        var added = false
         let pickId = selectStream()
         for ((id, st) in streams) {
             if (st.closed || id != pickId) { continue }
             while (st.sendQueue.size > 0) {
                 let entry = st.sendQueue[0]
                 let isNew = !entry.retransmit
-                let remain = Int64(entry.data.size) - entry.pos
+                let remain = entry.end - entry.pos
                 var offset = entry.offset
                 var take = remain
                 if (isNew) {
@@ -1132,7 +1163,7 @@ public class QuicServerConn {
                 if (offset > 0) {
                     fsize += VarintLen(UInt64(offset))
                 }
-                if (fsize + pb.size() > 1150 && any) { break }
+                if (pb.size() > 0 && pb.size() + fsize + take > 2300) { break }
                 // 拥塞窗口：本包累计字节不得超过剩余 cwnd（预留 ~64B 包头/AEAD）。
                 if (pb.size() + fsize + 64 > cwndLeft) {
                     // PTO 探测分片必须能顶破窗口发出去：cwnd 占满正是它要救的场景。
@@ -1159,15 +1190,13 @@ public class QuicServerConn {
                     Array<Byte>(0, repeat: 0)
                 }
                 pb.putAll(chunk)
+                added = true
                 if (isNew) {
                     st.sendOffset += take
                     st.sent += take
                     connSent += take
-                    let keep = Array<Byte>(take, repeat: 0)
-                    if (take > 0) {
-                        keep[0..take] = chunk
-                    }
-                    st.outstanding.add(offset, SrvOutRef(keep, fin))
+                    // 保留原数组区间引用，不再为每个 1100B 分片复制一份等 ACK。
+                    st.outstanding.add(offset, SrvOutRef(entry.data, entry.pos, take, fin))
                 }
                 if (fin) {
                     st.finQueued = true
@@ -1190,7 +1219,7 @@ public class QuicServerConn {
                 if (fin) { break }
             }
         }
-        return any
+        return (any, added)
     }
 
     // 把指定的在途包按 offset 重新排进各流的 sendQueue（丢包恢复与 PTO 探测共用）。
@@ -1210,7 +1239,7 @@ public class QuicServerConn {
                                 if (q.retransmit && q.offset == ref.offset) { dup = true; break }
                             }
                             if (!dup) {
-                                st.sendQueue.add(SrvChunk(ref.offset, out.data, out.fin))
+                                st.sendQueue.add(SrvChunk(ref.offset, out.data, out.fin, out.srcOff, out.len))
                             }
                         }
                     }
@@ -1470,7 +1499,7 @@ public class QuicServerConn {
             }
             let take = min(credit, data.size - off)
             let copy = Array<Byte>(take, repeat: 0)
-            for (i in 0..take) { copy[i] = data[off + i] }
+            copy[0..take] = data[off..off + take]
             st.sendQueue.add(SrvChunk(copy))
             st.sendQueued += take
             connQueued += take
