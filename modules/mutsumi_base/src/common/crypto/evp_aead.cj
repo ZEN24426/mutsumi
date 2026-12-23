@@ -18,6 +18,9 @@ package mutsumi_base.common.crypto
 // EVP_CIPHER_CTX_ctrl、EVP_CTRL_GCM_GET_TAG/SET_TAG）直接复用，这里只补缺的两个
 // 算法构造函数与 IV 长度控制字。
 
+import std.collection.ArrayList
+import std.sync.Mutex
+
 @C
 foreign func EVP_aes_192_gcm(): CPointer<Unit>
 
@@ -40,10 +43,54 @@ public enum EvpAeadFamily {
     | ChaChaPoly
 }
 
+/// 复用槽：EVP_CIPHER_CTX 与输出长度槽一起入池，热路径不再每次 new/free ctx，
+/// 也不再每调用分配一个 1 元素的 Int32 数组。
+class EvpCtxSlot {
+    let ctx: CPointer<Unit>
+    let outl: Array<Int32>
+
+    init(ctx: CPointer<Unit>, outl: Array<Int32>) {
+        this.ctx = ctx
+        this.outl = outl
+    }
+}
+
+let evpCtxPoolCap: Int64 = 64
+let evpCtxPoolLock = Mutex()
+let evpCtxPool = ArrayList<EvpCtxSlot>()
+
+func borrowEvpCtx(): Option<EvpCtxSlot> {
+    evpCtxPoolLock.lock()
+    if (evpCtxPool.size > 0) {
+        let idx = evpCtxPool.size - 1
+        let slot = evpCtxPool.get(idx).getOrThrow()
+        evpCtxPool.remove(idx..(idx + 1))
+        evpCtxPoolLock.unlock()
+        return Some(slot)
+    }
+    evpCtxPoolLock.unlock()
+    let ctx = unsafe { EVP_CIPHER_CTX_new() }
+    if (ctx.isNull()) {
+        return None
+    }
+    return Some(EvpCtxSlot(ctx, Array<Int32>(1, repeat: 0)))
+}
+
+func releaseEvpCtx(slot: EvpCtxSlot): Unit {
+    evpCtxPoolLock.lock()
+    if (evpCtxPool.size < evpCtxPoolCap) {
+        evpCtxPool.add(slot)
+        evpCtxPoolLock.unlock()
+    } else {
+        evpCtxPoolLock.unlock()
+        unsafe { EVP_CIPHER_CTX_free(slot.ctx) }
+    }
+}
+
 /// 就地 AEAD 引擎。一个实例绑定一个密钥，可跨任意多条记录/分块复用。
-/// 实例本身无可变状态（key 只读、输出长度槽每次现场分配），因此同一密钥的引擎
-/// 可以被读写两个方向甚至多个调用方并发持有；内部不持有跨调用的 C 资源
-/// （每次操作现场 new/free EVP_CTX），所以没有生命周期/泄漏问题。
+/// 实例本身无可变状态（key 只读），因此同一密钥的引擎可以被读写两个方向甚至
+/// 多个调用方并发持有；EVP_CIPHER_CTX 走固定上限的全局对象池，
+/// 每次操作借出/归还，池满才释放，生命周期与泄漏边界清晰。
 public class EvpAead {
     public static let NonceLen: Int64 = 12
 
@@ -99,13 +146,13 @@ public class EvpAead {
         aad: Array<Byte>, aadOff: Int64, aadLen: Int64, dst: Array<Byte>, dstOff: Int64): Int64 {
         checkRanges(nonce, src, srcOff, srcLen, aad, aadOff, aadLen, dst, dstOff,
             srcLen + EvpAead.TagLen)
-        // 输出长度槽现场分配（AEAD 下 Update 恒返回 inl、Final 恒返回 0，
-        // 这个值我们不消费，只是 EVP 要求给一个可写的 Int32 地址）。
-        let outl = Array<Int32>(1, repeat: 0)
-        let ctx = unsafe { EVP_CIPHER_CTX_new() }
-        if (ctx.isNull()) {
+        let slotOpt = borrowEvpCtx()
+        if (slotOpt.isNone()) {
             throw Exception("openssl: EVP_CIPHER_CTX_new failed")
         }
+        let slot = slotOpt.getOrThrow()
+        let ctx = slot.ctx
+        let outl = slot.outl
         let hk = unsafe { acquireArrayRawData(key) }
         let hn = unsafe { acquireArrayRawData(nonce) }
         let hd = unsafe { acquireArrayRawData(dst) }
@@ -142,7 +189,7 @@ public class EvpAead {
             unsafe { releaseArrayRawData(hd) }
             unsafe { releaseArrayRawData(hn) }
             unsafe { releaseArrayRawData(hk) }
-            unsafe { EVP_CIPHER_CTX_free(ctx) }
+            releaseEvpCtx(slot)
         }
     }
 
@@ -156,11 +203,13 @@ public class EvpAead {
         }
         checkRanges(nonce, src, srcOff, srcLen, aad, aadOff, aadLen, dst, dstOff,
             srcLen - EvpAead.TagLen)
-        let ctx = unsafe { EVP_CIPHER_CTX_new() }
-        if (ctx.isNull()) {
+        let slotOpt = borrowEvpCtx()
+        if (slotOpt.isNone()) {
             return None
         }
-        let outl = Array<Int32>(1, repeat: 0)
+        let slot = slotOpt.getOrThrow()
+        let ctx = slot.ctx
+        let outl = slot.outl
         let hk = unsafe { acquireArrayRawData(key) }
         let hn = unsafe { acquireArrayRawData(nonce) }
         let hd = unsafe { acquireArrayRawData(dst) }
@@ -191,7 +240,7 @@ public class EvpAead {
             unsafe { releaseArrayRawData(hd) }
             unsafe { releaseArrayRawData(hn) }
             unsafe { releaseArrayRawData(hk) }
-            unsafe { EVP_CIPHER_CTX_free(ctx) }
+            releaseEvpCtx(slot)
         }
     }
 
