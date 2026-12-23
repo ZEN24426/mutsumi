@@ -10,7 +10,6 @@ import std.net.{IPAddress, IPSocketAddress}
 
 import mutsumi_inbound.adapter.inbound
 import mutsumi_base.common.net
-import mutsumi_base.common.netip
 import mutsumi_base.common.utils.StringToBps
 import mutsumi_core.component.quic
 import mutsumi_contract.constant
@@ -33,7 +32,7 @@ class HyUdpPacket <: constant.UDPPacket {
         return this.payload
     }
 
-    public func WriteBack(b: Array<Byte>, addr: net.Addr): (Int64, Option<Exception>) {
+    public func WriteBack(b: Array<Byte>, _: net.Addr): (Int64, Option<Exception>) {
         this.reply(b)
         return (b.size, None)
     }

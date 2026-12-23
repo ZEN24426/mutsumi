@@ -22,7 +22,7 @@ class writeBackProxy <: constant.WriteBackProxy {
 // 在未 Store 时 WriteBack 会空指针，这里以显式哑实现替代（不会被走到：
 // NewWriteBackProxy 构造后立即 UpdateWriteBack）。
 class dummyWriteBack <: constant.WriteBack {
-    public func WriteBack(b: Array<Byte>, addr: net.Addr): (Int64, Option<Exception>) {
+    public func WriteBack(_: Array<Byte>, _: net.Addr): (Int64, Option<Exception>) {
         return (0, Some(Exception("nat: writeBackProxy not initialized")))
     }
 }

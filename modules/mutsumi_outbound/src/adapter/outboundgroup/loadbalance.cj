@@ -12,7 +12,7 @@ package mutsumi_outbound.adapter.outboundgroup
 //   - key/idx 加法回绕统一 carryingAdd；
 //   - metadata 非 null（Go *C.Metadata nil 检查删除，调用方恒传）。
 
-import std.collection.{ArrayList, HashMap}
+import std.collection.{ArrayList}
 import std.overflow.CarryingOp
 import std.sync.Mutex
 
@@ -161,7 +161,7 @@ class roundRobin <: strategyFn {
         this.url = url
     }
 
-    public func pick(proxies: Array<constant.Proxy>, metadata: constant.Metadata, touch: Bool): constant.Proxy {
+    public func pick(proxies: Array<constant.Proxy>, _: constant.Metadata, touch: Bool): constant.Proxy {
         mu.lock()
         var i: Int64 = 0
         let length = proxies.size
@@ -196,7 +196,7 @@ class consistentHashing <: strategyFn {
         this.keyOf = keyOf
     }
 
-    public func pick(proxies: Array<constant.Proxy>, metadata: constant.Metadata, touch: Bool): constant.Proxy {
+    public func pick(proxies: Array<constant.Proxy>, metadata: constant.Metadata, _: Bool): constant.Proxy {
         var key = utils.MapHash(keyOf(metadata))
         let buckets = Int32(proxies.size)
         let maxRetry: Int64 = 5
@@ -235,7 +235,7 @@ class stickySessions <: strategyFn {
         ])
     }
 
-    public func pick(proxies: Array<constant.Proxy>, metadata: constant.Metadata, touch: Bool): constant.Proxy {
+    public func pick(proxies: Array<constant.Proxy>, metadata: constant.Metadata, _: Bool): constant.Proxy {
         let key = utils.MapHash(keyOf(metadata))
         let length = proxies.size
         let cached = lruCache.Get(key)

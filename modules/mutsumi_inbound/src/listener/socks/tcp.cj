@@ -13,7 +13,6 @@ import mutsumi_contract.constant
 import mutsumi_inbound.listener.auth as authStore
 import mutsumi_inbound.listener.config as LC
 import mutsumi_inbound.listener.reality as reality
-import mutsumi_log.log
 import mutsumi_proto.transport.socks4
 import mutsumi_proto.transport.socks5
 

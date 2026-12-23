@@ -173,7 +173,7 @@ public class GostRelay <: Base {
         return any
     }
 
-    public func StreamConnContext(ctx: context.Context, c: net.Conn,
+    public func StreamConnContext(_: context.Context, c: net.Conn,
         metadata: constant.Metadata): (net.Conn, Option<Exception>) {
         // 上游顺序：dial → (WS | TLS → smux(v1, keepalive 默认开)) → CONNECT
         let (conn, terr) = relayTransport(c)

@@ -6,7 +6,6 @@ import mutsumi_base.common.utils.{GoQuote, TrimSpace}
 import mutsumi_schema.common.yaml.{
     YPos, MAP_TAG, SEQ_TAG, STR_TAG, NULL_TAG, BINARY_TAG, MERGE_TAG,
     ScalarInfo, ScalarResolve, BoolWordOf, SK_BOOL, SK_INT, SK_UINT, SK_FLOAT, SK_STR,
-    SK_TIMESTAMP
 }
 import mutsumi_core.component.process
 import mutsumi_contract.constant
@@ -412,7 +411,7 @@ private class Y160Check {
         }
     }
 
-    func checkScalar(n: YPos, t: GoType, sp: Sn): Unit {
+    func checkScalar(n: YPos, t: GoType, _: Sn): Unit {
         if (t.kind == GK_IFACE || t.kind == GK_STR) {
             // GK_STR：d.scalar 的 String 分支 SetString(n.Value)——任何标量都收
             return
@@ -449,7 +448,7 @@ private class Y160Check {
         return ScalarResolve(n.raw)
     }
 
-    func boolScalar(n: YPos, t: GoType): Unit {
+    func boolScalar(n: YPos, _: GoType): Unit {
         let si = info(n)
         var ok = false
         if (si.kind == SK_BOOL) {

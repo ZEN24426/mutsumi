@@ -60,7 +60,7 @@ func originForm(uri: String): String {
 }
 
 // writeSimpleResponse：写一个无 body 的状态响应（对齐 responseWith + resp.Write）。
-func writeSimpleResponse(conn: net.Conn, proto: String, code: Int64, status: String,
+func writeSimpleResponse(conn: net.Conn, _: String, code: Int64, status: String,
     extraHeaders: Array<(String, String)>): Option<Exception> {
     var head = "HTTP/1.1 ${code} ${status}\r\n"
     head += "Content-Length: 0\r\n"

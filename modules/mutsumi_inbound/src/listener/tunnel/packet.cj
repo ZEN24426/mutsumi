@@ -23,7 +23,7 @@ class PacketImpl <: constant.UDPPacket & constant.UDPPacketInAddr {
 
     // WriteBack write UDP packet with source(ip, port) = `addr`
     // 注：与 socks 包不同，LT 的 WriteBack 不加 SOCKS 头（目标在 NewUDP 时固定）。
-    public func WriteBack(b: Array<Byte>, addr: net.Addr): (Int64, Option<Exception>) {
+    public func WriteBack(b: Array<Byte>, _: net.Addr): (Int64, Option<Exception>) {
         return this.pc.WriteTo(b, 0, b.size, this.rAddr)
     }
 

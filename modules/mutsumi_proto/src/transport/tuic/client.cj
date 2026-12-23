@@ -9,7 +9,6 @@ import std.sync.Mutex
 import std.time.DateTime
 
 import mutsumi_base.common.context
-import mutsumi_base.common.crypto.cryptoRand
 import mutsumi_base.common.net as cnet
 import mutsumi_base.common.netip
 import mutsumi_core.component.quic
@@ -139,13 +138,13 @@ public class TuicTCPConn <: cnet.Conn {
         return remoteV
     }
 
-    public func SetDeadline(t: Int64): Unit {
+    public func SetDeadline(_: Int64): Unit {
     }
 
-    public func SetReadDeadline(t: Int64): Unit {
+    public func SetReadDeadline(_: Int64): Unit {
     }
 
-    public func SetWriteDeadline(t: Int64): Unit {
+    public func SetWriteDeadline(_: Int64): Unit {
     }
 }
 

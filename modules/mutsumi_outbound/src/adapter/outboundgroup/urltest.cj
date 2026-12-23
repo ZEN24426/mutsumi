@@ -110,7 +110,7 @@ public class URLTest <: GroupBase & ProxyGroup & SelectAble {
     }
 
     // Unwrap implements C.ProxyAdapter
-    public override func Unwrap(metadata: constant.Metadata, touch: Bool): Option<constant.Proxy> {
+    public override func Unwrap(_: constant.Metadata, touch: Bool): Option<constant.Proxy> {
         return Some(fast(touch))
     }
 
@@ -225,7 +225,7 @@ public class URLTest <: GroupBase & ProxyGroup & SelectAble {
     }
 
     // URLTest implements ProxyGroup（覆写 GroupBase.URLTest：固定分组 testUrl）
-    public override func URLTest(ctx: context.Context, url: String, expectedStatus: utils.IntRanges<UInt16>): (HashMap<String, UInt16>, Option<Exception>) {
+    public override func URLTest(ctx: context.Context, _: String, expectedStatus: utils.IntRanges<UInt16>): (HashMap<String, UInt16>, Option<Exception>) {
         return super.URLTest(ctx, testUrlV, expectedStatus)
     }
 }

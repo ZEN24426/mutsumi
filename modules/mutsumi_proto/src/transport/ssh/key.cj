@@ -60,11 +60,6 @@ class KeyCursor {
         return bytes(u32())
     }
 
-    func skip(n: Int64): Bool {
-        if (n < 0 || off + n > d.size) { return false }
-        off += n
-        return true
-    }
 }
 
 public class Ed25519Key {
@@ -134,7 +129,7 @@ public func ParseOpenSSHEd25519(pem: String): (Option<Ed25519Key>, Option<Except
     if (nkeys <= 0) {
         return (None, Some(Exception("ssh: empty private key")))
     }
-    let _pub = c.str()
+    let _ = c.str()
     let privOpt = c.str()
     if (privOpt.isNone()) {
         return (None, Some(Exception("ssh: missing private key blob")))

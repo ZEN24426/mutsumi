@@ -21,7 +21,7 @@ public class GEOSITE <: constant.Rule & constant.DomainMatcher {
         return constant.RuleType.GEOSITE
     }
 
-    public func Match(metadata: constant.Metadata, helper: constant.RuleMatchHelper): (Bool, String) {
+    public func Match(metadata: constant.Metadata, _: constant.RuleMatchHelper): (Bool, String) {
         return (MatchDomain(ToLower(metadata.RuleHost())), adapterV)
     }
 

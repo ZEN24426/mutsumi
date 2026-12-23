@@ -525,7 +525,7 @@ public func GetSsConfig(): String {
 }
 
 // ReCreateVmess 重建 Vmess 入站监听器（[-] 桩）。
-public func ReCreateVmess(vmessConfig: String, tunnel: constant.Tunnel): Unit {
+public func ReCreateVmess(vmessConfig: String, _: constant.Tunnel): Unit {
     lastVmessConfig = vmessConfig
     if (vmessConfig == "") {
         return

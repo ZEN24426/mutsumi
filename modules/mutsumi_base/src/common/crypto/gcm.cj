@@ -142,7 +142,7 @@ public class GCM <: AEAD {
         var off = 0
         let rem = data.size % 16
         let full = data.size / 16
-        for (i in 0..full) {
+        for (_ in 0..full) {
             xor16(y, data, off)
             mul(y, h)
             off += 16

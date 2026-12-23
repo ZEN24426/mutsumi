@@ -46,7 +46,7 @@ public class DomainStrategy <: MrsRuleStrategy {
         return P.RuleBehavior.Domain
     }
 
-    public func Match(metadata: constant.Metadata, helper: constant.RuleMatchHelper): Bool {
+    public func Match(metadata: constant.Metadata, _: constant.RuleMatchHelper): Bool {
         if (let Some(ds) <- domainSetV) {
             return ds.Has(ToLower(metadata.RuleHost()))
         }

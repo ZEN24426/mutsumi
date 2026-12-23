@@ -3,7 +3,7 @@ package mutsumi_log.log
 import std.console.Console
 import std.sync.{AtomicBool, AtomicUInt32}
 import mutsumi_base.common.observable
-import std.time.{DateTime, TimeZone}
+import std.time.{DateTime}
 import std.env.getVariable
 import mutsumi_base.common.utils.GoQuote
 

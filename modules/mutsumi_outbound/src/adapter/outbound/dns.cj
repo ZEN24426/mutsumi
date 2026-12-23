@@ -25,7 +25,7 @@ public class Dns <: Base {
     }
 
     // DialContext implements C.ProxyAdapter
-    public func DialContext(ctx: context.Context, metadata: constant.Metadata): constant.Conn {
+    public func DialContext(_: context.Context, _: constant.Metadata): constant.Conn {
         let (left, right) = net.Pipe()
         spawn {
             let _ = resolver.RelayDnsConn(context.Background(), right, 0)
@@ -44,7 +44,7 @@ public class Dns <: Base {
         return NewPacketConn(dnsPacketConn(ictx, cancel), this)
     }
 
-    public func ResolveUDP(ctx: context.Context, metadata: constant.Metadata): Option<Exception> {
+    public func ResolveUDP(_: context.Context, metadata: constant.Metadata): Option<Exception> {
         if (!metadata.Resolved()) {
             metadata.DstIP = netip.MustParseAddr("127.0.0.2")
         }
@@ -196,13 +196,13 @@ class dnsPacketConn <: net.PacketConn {
         return udpAddrLocalhost
     }
 
-    public func SetDeadline(t: Int64): Unit {
+    public func SetDeadline(_: Int64): Unit {
     }
 
-    public func SetReadDeadline(t: Int64): Unit {
+    public func SetReadDeadline(_: Int64): Unit {
     }
 
-    public func SetWriteDeadline(t: Int64): Unit {
+    public func SetWriteDeadline(_: Int64): Unit {
     }
 }
 

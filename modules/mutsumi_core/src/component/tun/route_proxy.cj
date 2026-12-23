@@ -8,7 +8,6 @@ package mutsumi_core.component.tun
 import std.collection.{ArrayList, HashMap}
 import std.random.Random
 import std.sync.{ConditionID, MultiConditionMonitor, Mutex}
-import std.time.*
 
 import mutsumi_base.common.io
 import mutsumi_base.common.net
@@ -250,7 +249,7 @@ class RouteTcpStream <: net.Conn {
     }
     public func SetDeadline(t: Int64): Unit { flow.readDeadline = t }
     public func SetReadDeadline(t: Int64): Unit { flow.readDeadline = t }
-    public func SetWriteDeadline(t: Int64): Unit {}
+    public func SetWriteDeadline(_: Int64): Unit {}
 }
 
 func netipZeroPort(): netip.AddrPort {

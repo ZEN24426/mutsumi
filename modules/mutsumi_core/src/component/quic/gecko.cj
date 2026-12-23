@@ -7,7 +7,6 @@ package mutsumi_core.component.quic
 
 import std.collection.{ArrayList, HashMap}
 
-import mutsumi_base.common.crypto.blake2b
 
 public let GeckoFragmentFlag: Byte = 0x80
 public let GeckoHeaderLen: Int64 = 5

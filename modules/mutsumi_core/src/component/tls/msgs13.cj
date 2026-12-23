@@ -182,7 +182,7 @@ public class Cursor {
     /// 读取恰好 n 个 u16（组列表、签名算法列表都用它）。
     public func u16List(n: Int64): Array<Int64> {
         let out = ArrayList<Int64>()
-        for (i in 0..n) {
+        for (_ in 0..n) {
             let v = u16()
             if (bad) {
                 break

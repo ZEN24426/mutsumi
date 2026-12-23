@@ -10,7 +10,6 @@ import mutsumi_base.common.context
 import mutsumi_schema.common.json.Tag
 import mutsumi_base.common.net
 import mutsumi_contract.constant
-import mutsumi_log.log.Warnln
 import mutsumi_proto.transport.tuic as tuic
 
 class TuicOutAddr <: net.ProxyAddr {
@@ -59,7 +58,7 @@ class TuicPacketConn <: net.PacketConn {
     }
 
     public func WriteTo(buffer: Array<Byte>, offset: Int64, length: Int64,
-        addr: net.Addr): (Int64, Option<Exception>) {
+        _: net.Addr): (Int64, Option<Exception>) {
         let data = Array<Byte>(length, repeat: 0)
         for (i in 0..length) { data[i] = buffer[offset + i] }
         if (inner.Send(data)) {
@@ -72,13 +71,13 @@ class TuicPacketConn <: net.PacketConn {
         return local
     }
 
-    public func SetDeadline(t: Int64): Unit {
+    public func SetDeadline(_: Int64): Unit {
     }
 
-    public func SetReadDeadline(t: Int64): Unit {
+    public func SetReadDeadline(_: Int64): Unit {
     }
 
-    public func SetWriteDeadline(t: Int64): Unit {
+    public func SetWriteDeadline(_: Int64): Unit {
     }
 
     public func Close(): Unit {
@@ -174,7 +173,7 @@ public class Tuic <: Base {
         }
     }
 
-    public func DialContext(ctx: context.Context, metadata: constant.Metadata): constant.Conn {
+    public func DialContext(_: context.Context, metadata: constant.Metadata): constant.Conn {
         let c = ensureClient()
         let hp = net.SplitHostPort(metadata.RemoteAddress())
         let portOpt = Int64.tryParse(hp.Port)
@@ -188,7 +187,7 @@ public class Tuic <: Base {
         }
     }
 
-    public func ListenPacketContext(ctx: context.Context, metadata: constant.Metadata): constant.PacketConn {
+    public func ListenPacketContext(_: context.Context, metadata: constant.Metadata): constant.PacketConn {
         let c = ensureClient()
         let target = metadata.RemoteAddress()
         match (c.OpenUDP(target)) {

@@ -5,7 +5,6 @@ package mutsumi_core.component.quic
 // 收侧用 MSG_DONTWAIT 先取包，仅无可读时进入 poll（同时等 UDP fd 与唤醒管道），
 // Close 写唤醒字节即可让阻塞中的 poll 毫秒级返回，fd 延迟到最后一个读者退出再关。
 
-import std.collection.ArrayList
 import std.net.{IPAddress, IPSocketAddress}
 import std.sync.Mutex
 

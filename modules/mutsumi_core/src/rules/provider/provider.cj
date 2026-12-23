@@ -378,7 +378,7 @@ public func RulesParseInline(rs: Array<String>, strategy: RuleStrategy): RuleStr
 }
 
 // RulesMrsParse 对齐 Go rulesMrsParse；zstd 未移植 fail-fast。
-public func RulesMrsParse(buf: Array<Byte>, strategy: RuleStrategy): RuleStrategy {
+public func RulesMrsParse(_: Array<Byte>, strategy: RuleStrategy): RuleStrategy {
     if (strategy is MrsRuleStrategy) {
         throw UnsupportedException("mrs rule-set is zstd-compressed: std 无 zstd 解压库（压缩组件未移植）")
     }
@@ -413,8 +413,8 @@ public func ConvertToMrs(buf: Array<Byte>, behavior: P.RuleBehavior, format: P.R
 }
 
 // throwParse：ConvertToMrs 不解析 classical 规则（其非 MrsRuleStrategy，不会触达解析）。
-func throwParse(tp: String, payload: String, target: String, params: Array<String>,
-    subRules: HashMap<String, Array<constant.Rule>>): constant.Rule {
+func throwParse(_: String, _: String, _: String, _: Array<String>,
+    _: HashMap<String, Array<constant.Rule>>): constant.Rule {
     throw IllegalArgumentException("parse function not provided")
 }
 

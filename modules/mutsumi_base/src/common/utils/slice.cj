@@ -20,7 +20,7 @@ public func Map<T, N>(arr: Array<T>, block: (T) -> N): Array<N> {
 // String → 单元素切片；切片/数组 → 逐元素 toString；其他类型报错。
 public func ToStringSlice(value: Any): (Array<String>, Option<Exception>) {
     if (value is String) {
-        return (Array<String>(1, { i => (value as String).getOrThrow() }), None)
+        return (Array<String>(1, { _ => (value as String).getOrThrow() }), None)
     }
     if (value is Array<String>) {
         return ((value as Array<String>).getOrThrow(), None)

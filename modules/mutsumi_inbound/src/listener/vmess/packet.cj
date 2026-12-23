@@ -189,7 +189,7 @@ class Packet <: constant.UDPPacket & constant.UDPPacketInAddr {
     }
 
     // WriteBack：addr 参数忽略（目标固定为请求头 destination——上游 serverPacketConn.WriteTo 同）。
-    public func WriteBack(b: Array<Byte>, addr: net.Addr): (Int64, Option<Exception>) {
+    public func WriteBack(b: Array<Byte>, _: net.Addr): (Int64, Option<Exception>) {
         return this.conn.Write(b, 0, b.size)
     }
 

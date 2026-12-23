@@ -152,7 +152,7 @@ func evpGCMSealInto(key: Array<Byte>, nonce: Array<Byte>, plaintext: Array<Byte>
 func sealPinned(ctx: CPointer<Unit>, cipher: CPointer<Unit>, kp: CPointer<UInt8>, np: CPointer<UInt8>,
     ap: CPointer<UInt8>, aadLen: Int64, pp: CPointer<UInt8>, ptOff: Int64, ptLen: Int64,
     op: CPointer<UInt8>, lp: CPointer<Int32>, outOff: Int64, outlArr: Array<Int32>,
-    out: Array<Byte>): Int64 {
+    _: Array<Byte>): Int64 {
     let rc0 = unsafe { EVP_EncryptInit_ex(ctx, cipher, CPointer<Unit>(), kp, np) }
     if (rc0 != 1) {
         throw Exception("openssl: EVP_EncryptInit_ex failed")

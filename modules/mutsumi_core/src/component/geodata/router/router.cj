@@ -228,7 +228,7 @@ public func NewNotIpMatcherGroup(matcher: IPMatcher): IPMatcher {
 // ---- 错误路径占位 matcher（geodata 单飞 fn 出错时仍须返回同型值）----
 
 class EmptyDomainMatcher <: DomainMatcher {
-    public func ApplyDomain(domain: String): Bool {
+    public func ApplyDomain(_: String): Bool {
         return false
     }
 
@@ -238,7 +238,7 @@ class EmptyDomainMatcher <: DomainMatcher {
 }
 
 class EmptyIPMatcher <: IPMatcher {
-    public func Match(ip: netip.Addr): Bool {
+    public func Match(_: netip.Addr): Bool {
         return false
     }
 

@@ -19,7 +19,6 @@ import mutsumi_base.common.utils
 import mutsumi_contract.constant
 import mutsumi_inbound.listener.config as LC
 import mutsumi_inbound.listener.shadowtls as stlsListener
-import mutsumi_log.log
 import mutsumi_proto.transport.simpleobfs as obfs
 import mutsumi_proto.transport.snell as T
 import mutsumi_proto.transport.socks5

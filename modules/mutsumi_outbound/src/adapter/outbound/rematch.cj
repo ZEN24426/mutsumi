@@ -18,12 +18,12 @@ public class Rematch <: Base {
         this.targetSubRule = targetSubRule
     }
 
-    public func DialContext(ctx: context.Context, metadata: constant.Metadata): constant.Conn {
+    public func DialContext(_: context.Context, metadata: constant.Metadata): constant.Conn {
         applyMetadata(metadata)
         return NewConn(nopConn(), this)
     }
 
-    public func ListenPacketContext(ctx: context.Context, metadata: constant.Metadata): constant.PacketConn {
+    public func ListenPacketContext(_: context.Context, metadata: constant.Metadata): constant.PacketConn {
         applyMetadata(metadata)
         return NewPacketConn(nopPacketConn(), this)
     }

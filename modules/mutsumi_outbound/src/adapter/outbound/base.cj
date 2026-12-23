@@ -103,12 +103,12 @@ open public class Base <: ProxyAdapter {
         return tpV
     }
 
-    open public func DialContext(ctx: context.Context, metadata: constant.Metadata): constant.Conn {
+    open public func DialContext(_: context.Context, _: constant.Metadata): constant.Conn {
         throw constant.ErrNotSupport()
     }
 
     // ListenPacketContext implements C.ProxyAdapter
-    open public func ListenPacketContext(ctx: context.Context, metadata: constant.Metadata): constant.PacketConn {
+    open public func ListenPacketContext(_: context.Context, _: constant.Metadata): constant.PacketConn {
         throw constant.ErrNotSupport()
     }
 
@@ -136,7 +136,7 @@ open public class Base <: ProxyAdapter {
     }
 
     // IsL3Protocol implements C.ProxyAdapter
-    open public func IsL3Protocol(metadata: constant.Metadata): Bool {
+    open public func IsL3Protocol(_: constant.Metadata): Bool {
         return false
     }
 
@@ -161,7 +161,7 @@ open public class Base <: ProxyAdapter {
     }
 
     // Unwrap implements C.ProxyAdapter（open：outboundgroup 分组覆写）
-    open public func Unwrap(metadata: constant.Metadata, touch: Bool): Option<constant.Proxy> {
+    open public func Unwrap(_: constant.Metadata, _: Bool): Option<constant.Proxy> {
         return None
     }
 

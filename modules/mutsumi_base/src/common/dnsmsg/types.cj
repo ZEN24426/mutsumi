@@ -883,7 +883,7 @@ public class A <: RR {
         return Hdr.toString() + IPString(A)
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         return packDataA(A, msg, off)
     }
 
@@ -936,7 +936,7 @@ public class AAAA <: RR {
         return Hdr.toString() + IPString(AAAA)
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         return packDataAAAA(AAAA, msg, off)
     }
 
@@ -985,7 +985,7 @@ public class AFSDB <: RR {
         return Hdr.toString() + Subtype.toString() + " " + sprintName(Hostname)
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packUint16(Subtype, msg, o)
         o = packDomainName(Hostname, msg, o, compression, false)
@@ -1038,7 +1038,7 @@ public class CAA <: RR {
         return Hdr.toString() + Flag.toString() + " " + Tag + " " + sprintTxtOctet(Value)
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packUint8(Flag, msg, o)
         o = packString(Tag, msg, o)
@@ -1108,7 +1108,7 @@ public class CERT <: RR {
         return Hdr.toString() + certtype + " " + KeyTag.toString() + " " + algorithm + " " + Certificate
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packUint16(Type, msg, o)
         o = packUint16(KeyTag, msg, o)
@@ -1207,7 +1207,7 @@ public class DHCID <: RR {
         return Hdr.toString() + Digest
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         return packStringBase64(Digest, msg, off)
     }
 
@@ -1247,7 +1247,7 @@ public class DNAME <: RR {
         return Hdr.toString() + sprintName(Target)
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, _: Bool): Int64 {
         return packDomainName(Target, msg, off, compression, false)
     }
 
@@ -1295,7 +1295,7 @@ public class DS <: RR {
         return Hdr.toString() + KeyTag.toString() + " " + Algorithm.toString() + " " + DigestType.toString() + " " + asciiToUpper(Digest)
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packUint16(KeyTag, msg, o)
         o = packUint8(Algorithm, msg, o)
@@ -1358,7 +1358,7 @@ public class HINFO <: RR {
         return Hdr.toString() + sprintTxt([Cpu, Os])
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packString(Cpu, msg, o)
         o = packString(Os, msg, o)
@@ -1408,7 +1408,7 @@ public class ISDN <: RR {
         return Hdr.toString() + sprintTxt([Address, SubAddress])
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packString(Address, msg, o)
         o = packString(SubAddress, msg, o)
@@ -1458,7 +1458,7 @@ public class KX <: RR {
         return Hdr.toString() + Preference.toString() + " " + sprintName(Exchanger)
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packUint16(Preference, msg, o)
         o = packDomainName(Exchanger, msg, o, compression, false)
@@ -1649,7 +1649,7 @@ public class NAPTR <: RR {
         return Hdr.toString() + Order.toString() + " " + Preference.toString() + " " + "\"" + Flags + "\" " + "\"" + Service + "\" " + "\"" + Regexp + "\" " + Replacement
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packUint16(Order, msg, o)
         o = packUint16(Preference, msg, o)
@@ -1766,7 +1766,7 @@ public class NSEC <: RR {
         return s
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packDomainName(NextDomain, msg, o, compression, false)
         o = packDataNsec(TypeBitMap, msg, o)
@@ -1833,7 +1833,7 @@ public class NSEC3 <: RR {
         return s
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packUint8(Hash, msg, o)
         o = packUint8(Flags, msg, o)
@@ -1927,7 +1927,7 @@ public class NSEC3PARAM <: RR {
         return s
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packUint8(Hash, msg, o)
         o = packUint8(Flags, msg, o)
@@ -1995,7 +1995,7 @@ public class NULL <: RR {
         return ";" + Hdr.toString() + Data
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         return packStringAny(Data, msg, off)
     }
 
@@ -2035,7 +2035,7 @@ public class OPENPGPKEY <: RR {
         return Hdr.toString() + PublicKey
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         return packStringBase64(PublicKey, msg, off)
     }
 
@@ -2116,7 +2116,7 @@ public class RFC3597 <: RR {
         return s
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         return packStringHex(Rdata, msg, off)
     }
 
@@ -2169,7 +2169,7 @@ public class RP <: RR {
         return Hdr.toString() + sprintName(Mbox) + " " + sprintName(Txt)
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packDomainName(Mbox, msg, o, compression, false)
         o = packDomainName(Txt, msg, o, compression, false)
@@ -2243,7 +2243,7 @@ public class RRSIG <: RR {
         return s
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packUint16(TypeCovered, msg, o)
         o = packUint8(Algorithm, msg, o)
@@ -2336,7 +2336,7 @@ public class RT <: RR {
         return Hdr.toString() + Preference.toString() + " " + sprintName(Host)
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packUint16(Preference, msg, o)
         o = packDomainName(Host, msg, o, compression, false)
@@ -2403,7 +2403,7 @@ public class SMIMEA <: RR {
         return s
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packUint8(Usage, msg, o)
         o = packUint8(Selector, msg, o)
@@ -2465,7 +2465,7 @@ public class SPF <: RR {
         return Hdr.toString() + sprintTxt(Txt)
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packStringTxt(Txt, msg, o)
         return o
@@ -2515,7 +2515,7 @@ public class SRV <: RR {
         return Hdr.toString() + Priority.toString() + " " + Weight.toString() + " " + Port.toString() + " " + sprintName(Target)
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packUint16(Priority, msg, o)
         o = packUint16(Weight, msg, o)
@@ -2580,7 +2580,7 @@ public class SSHFP <: RR {
         return Hdr.toString() + Algorithm.toString() + " " + Type.toString() + " " + asciiToUpper(FingerPrint)
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packUint8(Algorithm, msg, o)
         o = packUint8(Type, msg, o)
@@ -2643,7 +2643,7 @@ public class TLSA <: RR {
         return Hdr.toString() + Usage.toString() + " " + Selector.toString() + " " + MatchingType.toString() + " " + Certificate
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packUint8(Usage, msg, o)
         o = packUint8(Selector, msg, o)
@@ -2705,7 +2705,7 @@ public class TXT <: RR {
         return Hdr.toString() + sprintTxt(Txt)
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packStringTxt(Txt, msg, o)
         return o
@@ -2753,7 +2753,7 @@ public class URI <: RR {
         return Hdr.toString() + Priority.toString() + " " + Weight.toString() + " " + sprintTxtOctet(Target)
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packUint16(Priority, msg, o)
         o = packUint16(Weight, msg, o)
@@ -2806,7 +2806,7 @@ public class X25 <: RR {
         return Hdr.toString() + PSDNAddress
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packString(PSDNAddress, msg, o)
         return o

@@ -516,11 +516,6 @@ public class QuicClient {
     // Cangjie 的 arr[a..b] 是别名视图而非复制（实测改 a[0] 后 s[0] 同步变）。
     // 收包侧所有数据报共用 recvBuf，所以入 batch 前必须逐字节复制，否则后一次
     // receiveFrom 会覆写前面已收的数据报。
-    private func copyBytes(v: Array<Byte>): Array<Byte> {
-        let out = Array<Byte>(Int64(v.size), repeat: 0)
-        out[0..Int64(v.size)] = v[0..Int64(v.size)]
-        return out
-    }
 
     // 收包阶段：UDP 收取 + obfs 解封 + gecko 重组，把完整 QUIC 数据报塞进 batch。
     // 调用方必须已持 recvMux（recvBuf / Salamander / geckoAssembler 都由这份锁保护），
@@ -633,7 +628,7 @@ public class QuicClient {
                         handlePacket(2, decodedFrames, rpn)
                         return
                     }
-                    let (p1, e1) = OpenShortPacketAtInto(data, pos, payloadSize, recvDcidLen, k,
+                    let (_, e1) = OpenShortPacketAtInto(data, pos, payloadSize, recvDcidLen, k,
                         spaces[2].largestReceived, decPlain)
                     lastError = e1.getOrThrow().message
                     return
@@ -649,7 +644,7 @@ public class QuicClient {
             var p = pos + 5
             let dcidLen = Int64(data[p]); p += 1
             if (p + dcidLen > payloadSize) { return }
-            let packetDcid = data[p..p + dcidLen]; p += dcidLen
+            let _ = data[p..p + dcidLen]; p += dcidLen
             let scidLen = Int64(data[p]); p += 1
             if (p + scidLen > payloadSize) { return }
             let packetScid = data[p..p + scidLen]; p += scidLen

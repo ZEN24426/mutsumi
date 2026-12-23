@@ -61,7 +61,7 @@ public func resolveIPWithResolver(ctx: context.Context, host: String, prefer: co
 }
 
 // resolveUDPAddr：解析 UDP 地址（socks5/http 等出站拨号用）。
-public func resolveUDPAddr(ctx: context.Context, network: String, address: String,
+public func resolveUDPAddr(ctx: context.Context, _: String, address: String,
         prefer: constant.DNSPrefer): (net.UDPAddr, Option<Exception>) {
     let hp = net.SplitHostPort(address)
     let (ip0, rerr) = resolveIPWithResolver(ctx, hp.Host, prefer, resolver.ProxyServerHostResolver)

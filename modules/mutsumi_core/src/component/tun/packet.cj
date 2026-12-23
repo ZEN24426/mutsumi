@@ -97,17 +97,6 @@ func sliceOf(b: Array<Byte>, start: Int64, end: Int64): Array<Byte> {
     return out
 }
 
-func bytesEqual(a: Array<Byte>, b: Array<Byte>): Bool {
-    if (a.size != b.size) {
-        return false
-    }
-    for (i in 0..a.size) {
-        if (a[i] != b[i]) {
-            return false
-        }
-    }
-    return true
-}
 
 // sum16：按大端 16 位累加 data[start..end)。
 func sum16(data: Array<Byte>, start: Int64, end: Int64): Int64 {

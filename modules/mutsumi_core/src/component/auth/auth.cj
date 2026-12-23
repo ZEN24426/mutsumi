@@ -59,7 +59,7 @@ public func NewAuthenticator(users: Array<AuthUser>): Option<Authenticator> {
 }
 
 class AlwaysValidImpl <: Authenticator {
-    public func Verify(user: String, pass: String): Bool {
+    public func Verify(_: String, _: String): Bool {
         return true
     }
 

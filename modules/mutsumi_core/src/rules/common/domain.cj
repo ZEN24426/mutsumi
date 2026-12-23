@@ -22,7 +22,7 @@ public class Domain <: constant.Rule {
         return constant.RuleType.Domain
     }
 
-    public func Match(metadata: constant.Metadata, helper: constant.RuleMatchHelper): (Bool, String) {
+    public func Match(metadata: constant.Metadata, _: constant.RuleMatchHelper): (Bool, String) {
         return (ToLower(metadata.RuleHost()) == domainV, adapterV)
     }
 
@@ -52,7 +52,7 @@ public class DomainSuffix <: constant.Rule {
         return constant.RuleType.DomainSuffix
     }
 
-    public func Match(metadata: constant.Metadata, helper: constant.RuleMatchHelper): (Bool, String) {
+    public func Match(metadata: constant.Metadata, _: constant.RuleMatchHelper): (Bool, String) {
         let domain = ToLower(metadata.RuleHost())
         return (hasSuffixStr(domain, "." + suffixV) || domain == suffixV, adapterV)
     }
@@ -83,7 +83,7 @@ public class DomainKeyword <: constant.Rule {
         return constant.RuleType.DomainKeyword
     }
 
-    public func Match(metadata: constant.Metadata, helper: constant.RuleMatchHelper): (Bool, String) {
+    public func Match(metadata: constant.Metadata, _: constant.RuleMatchHelper): (Bool, String) {
         return (ToLower(metadata.RuleHost()).contains(keywordV), adapterV)
     }
 
@@ -116,7 +116,7 @@ public class DomainRegex <: constant.Rule {
         return constant.RuleType.DomainRegex
     }
 
-    public func Match(metadata: constant.Metadata, helper: constant.RuleMatchHelper): (Bool, String) {
+    public func Match(metadata: constant.Metadata, _: constant.RuleMatchHelper): (Bool, String) {
         return (regexV.matches(ToLower(metadata.RuleHost())), adapterV)
     }
 
@@ -146,7 +146,7 @@ public class DomainWildcard <: constant.Rule {
         return constant.RuleType.DomainWildcard
     }
 
-    public func Match(metadata: constant.Metadata, helper: constant.RuleMatchHelper): (Bool, String) {
+    public func Match(metadata: constant.Metadata, _: constant.RuleMatchHelper): (Bool, String) {
         return (wildcard.Match(patternV, ToLower(metadata.RuleHost())), adapterV)
     }
 

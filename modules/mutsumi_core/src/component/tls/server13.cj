@@ -167,10 +167,6 @@ public class Tls13ServerConn <: net.Conn {
         false
     }
 
-    func hex2(v: Int64): String {
-        let hexChars = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
-        "${hexChars[(v >> 12) & 0xf]}${hexChars[(v >> 8) & 0xf]}${hexChars[(v >> 4) & 0xf]}${hexChars[v & 0xf]}"
-    }
 
     // ---- 传输：记录 -> 消息 ----
 
@@ -792,7 +788,7 @@ public class Tls13ServerConn <: net.Conn {
         tr.hashOf(suite.hash())
     }
 
-    func pickAlpn(h: ParsedHello): Unit {
+    func pickAlpn(_: ParsedHello): Unit {
         for (p in cfg.alpn) {
             if (session.offeredAlpn.contains(p)) {
                 session.negotiatedAlpn = p

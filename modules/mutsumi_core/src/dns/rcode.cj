@@ -27,7 +27,7 @@ public class RcodeClient <: DnsClient {
         this.addr = addr
     }
 
-    public func ExchangeContext(ctx: context.Context, m: dnsmsg.Msg): (Option<dnsmsg.Msg>, Option<Exception>) {
+    public func ExchangeContext(_: context.Context, m: dnsmsg.Msg): (Option<dnsmsg.Msg>, Option<Exception>) {
         m.Response = true
         m.Rcode = rcode
         return (Some(m), None)

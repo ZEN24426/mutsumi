@@ -746,7 +746,7 @@ func unpackQuestion(msg: Array<UInt8>, off: Int64): (Question, Int64) {
 
 // packWireHeader 打包 wire 头部（Go 的 Header.pack；compression 参数仅为
 // 签名对齐，头部打包不使用压缩）。
-func packWireHeader(dh: WireHeader, msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+func packWireHeader(dh: WireHeader, msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
     var o = packUint16(dh.Id, msg, off)
     o = packUint16(dh.Bits, msg, o)
     o = packUint16(dh.Qdcount, msg, o)

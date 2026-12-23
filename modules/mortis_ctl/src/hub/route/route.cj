@@ -25,9 +25,7 @@ import mutsumi_base.common.net
 import mutsumi_core.component.tls
 import mutsumi_contract.constant
 import std.time.DateTime
-import mortis_ctl.hub.executor
 import mutsumi_log.log
-import mutsumi_core.tunnel
 import mutsumi_core.tunnel.statistic
 
 // ===== 全局状态 =====
@@ -369,10 +367,10 @@ func authentication(secret: String): Middleware {
 // ===== 路由装配 =====
 
 // router：构造完整路由器。
-func router(isDebug: Bool, secret: String, dohServer: String, cors: Cors): Router {
+func router(_: Bool, secret: String, dohServer: String, cors: Cors): Router {
     let r = Router()
     r.Use(corsMiddleware(cors))
-    // isDebug：/debug mount [-]（无 FreeOSMemory/pprof 对应物）
+    // /debug mount [-]（无 FreeOSMemory/pprof 对应物）
     let group = Router()
     if (secret != "") {
         group.Use(authentication(secret))

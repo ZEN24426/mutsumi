@@ -374,11 +374,6 @@ func isDomainNameLabelSpecial(b: UInt8): Bool {
 }
 
 // escapeByte 返回 b 的 \DDD 转义字符串。
-func escapeByte(b: UInt8): String {
-    let out = ArrayList<UInt8>()
-    appendEscapeByte(out, b)
-    return String.fromUtf8(out.toArray())
-}
 
 // appendEscapeByte 把 b 的 \DDD 转义追加到 out。
 func appendEscapeByte(out: ArrayList<UInt8>, b: UInt8): Unit {
@@ -672,8 +667,3 @@ func appendStrRange(dst: ArrayList<UInt8>, s: String, start: Int64, end: Int64):
 }
 
 // appendByteRange 把 src[start..end) 追加到 dst。
-func appendByteRange(dst: ArrayList<UInt8>, src: Array<UInt8>, start: Int64, end: Int64): Unit {
-    for (i in start..end) {
-        dst.add(src[i])
-    }
-}

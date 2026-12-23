@@ -4,7 +4,7 @@ package mutsumi_core.component.sniffer
 // Cangjie 无结构体嵌入，BaseSniffer 以组合方式由各协议嗅探器持有，
 // Sniffer 接口方法在各嗅探器中显式委托。
 
-import mutsumi_base.common.utils.{IntRanges, NewUInt16Ranges, NewUInt16RangesFromList}
+import mutsumi_base.common.utils.{IntRanges, NewUInt16RangesFromList}
 import mutsumi_contract.constant
 
 public class BaseSniffer {

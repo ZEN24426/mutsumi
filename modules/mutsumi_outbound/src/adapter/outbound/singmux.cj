@@ -6,7 +6,6 @@ package mutsumi_outbound.adapter.outbound
 // 差异（[-]）：brutal 未实现；支持 h2mux/smux(xtaci)/yamux + padding；
 //   statistic 字段解码忽略。
 
-import std.collection.ArrayList
 
 import mutsumi_base.common.context
 import mutsumi_schema.common.json

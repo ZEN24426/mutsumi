@@ -1045,7 +1045,7 @@ public class OPT <: RR {
         return l
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, _: CompressionMap, _: Bool): Int64 {
         return packDataOpt(Option, msg, off)
     }
 
@@ -1158,7 +1158,7 @@ public class OPT <: RR {
                 case _: EDNS0_PADDING => s += "\n; PADDING: " + o.toString()
                 case _: EDNS0_EDE => s += "\n; EDE: " + o.toString()
                 case _: EDNS0_ESU => s += "\n; ESU: " + o.toString()
-                case _ => ""
+                case _ => ()
             }
         }
         return s

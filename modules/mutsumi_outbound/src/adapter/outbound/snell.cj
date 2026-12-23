@@ -119,7 +119,7 @@ public class Snell <: Base {
         }
     }
 
-    public func StreamConnContext(ctx: context.Context, c: net.Conn,
+    public func StreamConnContext(_: context.Context, c: net.Conn,
         metadata: constant.Metadata): (net.Conn, Option<Exception>) {
         let obfConn = obfsWrap(c)
         let sc = try {

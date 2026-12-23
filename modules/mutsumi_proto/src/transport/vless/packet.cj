@@ -18,7 +18,7 @@ public class vlessPacketConn <: net.PacketConn {
     }
 
     public func WriteTo(buffer: Array<Byte>, offset: Int64, length: Int64,
-        addr: net.Addr): (Int64, Option<Exception>) {
+        _: net.Addr): (Int64, Option<Exception>) {
         let lenBuf = Array<Byte>(2, repeat: 0)
         lenBuf[0] = UInt8((UInt32(length) >> 8) & 0xff)
         lenBuf[1] = UInt8(UInt32(length) & 0xff)

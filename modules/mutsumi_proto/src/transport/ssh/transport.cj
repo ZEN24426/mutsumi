@@ -46,9 +46,6 @@ let sshLocalMaxPacket: Int64 = 32768
 let sshReaderTimeoutMs: Int64 = 30000
 
 let msgDisconnect: UInt8 = 1
-let msgIgnore: UInt8 = 2
-let msgUnimplemented: UInt8 = 3
-let msgDebug: UInt8 = 4
 let msgServiceRequest: UInt8 = 5
 let msgServiceAccept: UInt8 = 6
 let msgKexInit: UInt8 = 20
@@ -70,7 +67,6 @@ let msgChannelExtendedData: UInt8 = 95
 let msgChannelEof: UInt8 = 96
 let msgChannelClose: UInt8 = 97
 let msgChannelRequest: UInt8 = 98
-let msgChannelSuccess: UInt8 = 99
 let msgChannelFailure: UInt8 = 100
 
 func putU32(out: ArrayList<Byte>, v: Int64): Unit {
@@ -187,9 +183,6 @@ public class SshChannel <: net.Conn {
         this.mon.unlock()
     }
 
-    func notify(): Unit {
-        mon.notifyAll(cid)
-    }
 
     func confirm(rid: Int64, win: Int64, maxpkt: Int64): Unit {
         mon.lock()
@@ -347,13 +340,13 @@ public class SshChannel <: net.Conn {
         return sess.RemoteAddr()
     }
 
-    public func SetDeadline(t: Int64): Unit {
+    public func SetDeadline(_: Int64): Unit {
     }
 
-    public func SetReadDeadline(t: Int64): Unit {
+    public func SetReadDeadline(_: Int64): Unit {
     }
 
-    public func SetWriteDeadline(t: Int64): Unit {
+    public func SetWriteDeadline(_: Int64): Unit {
     }
 }
 
@@ -588,7 +581,7 @@ public class SshClient <: SshSession {
         }
         let cur = Cursor(iS)
         let _ = cur.u8()
-        for (i in 0..16) { let _ = cur.u8() }
+        for (_ in 0..16) { let _ = cur.u8() }
         let serverKex = cur.strText()
         let serverHost = cur.strText()
         let serverC2S = cur.strText()
@@ -865,7 +858,7 @@ public class SshClient <: SshSession {
                 if (let Some(ch) <- chOpt) { ch.confirm(rid, win, maxpkt) }
             } else if (msg == msgChannelOpenFailure) {
                 let sid = c.u32()
-                let _reason = c.u32()
+                let _ = c.u32()
                 let desc = c.strText()
                 if (let Some(ch) <- getChannel(sid)) { ch.fail(desc) }
             } else if (msg == msgChannelWindowAdjust) {

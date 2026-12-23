@@ -12,7 +12,6 @@ package mutsumi_core.component.tls
 // REALITY 需要"自定义分片"（max_fragment_len）与"只加密不联网"的能力，
 // 所以这里是一组纯函数 + 一个薄状态机，而不是绑定 socket 的类。
 
-import std.collection.ArrayList
 
 import mutsumi_base.common.crypto.AEAD
 // hkdfExpandLabel / concat / be16 由同包的 key_schedule.cj 提供（标签编码只有一处定义）。
@@ -210,7 +209,7 @@ public func openRecordInto(eng: RecordEngine, iv: Array<Byte>, seq: Int64, recor
     if (len < RECORD_HEADER_LEN + AEAD_TAG_LEN) {
         return None
     }
-    let ctype = Int64(record[off])
+    let _ = Int64(record[off])
     let major = Int64(record[off + 1])
     let minor = Int64(record[off + 2])
     if (major != 0x03 || minor < 0x01 || minor > 0x04) {

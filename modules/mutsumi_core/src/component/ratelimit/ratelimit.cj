@@ -36,9 +36,6 @@ let rateMargin: Float64 = 0.01
 /// 可用 maxWait=0x7fffffffffffffff 表达 Go 的 infinityDuration（take 里只做 > 比较）。
 public let INFINITY_NS: Int64 = 0x7fffffffffffffff
 
-func nowNs(): Int64 {
-    DateTime.now().toUnixTimeStamp().toNanoseconds()
-}
 
 public class Bucket {
     let clock: Clock

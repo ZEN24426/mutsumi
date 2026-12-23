@@ -63,7 +63,6 @@ public class DomainSet {
             while (restart) {
                 restart = false
                 let c = revLowerAt(kb, i)
-                var matched = false
                 // 标签扫描：对齐 Go `for ; ; bmIdx++`
                 while (true) {
                     if (getBit(labelBitmap, bmIdx) != 0) {
@@ -115,7 +114,6 @@ public class DomainSet {
                     } else if (lbl == WILDCARD_BYTE) {
                         stack.add((bmIdx, i))
                     } else if (lbl == c) {
-                        matched = true
                         break
                     }
                     bmIdx += 1
@@ -123,7 +121,6 @@ public class DomainSet {
                 if (restart) {
                     continue
                 }
-                // matched == true 是唯一正常出口
                 nodeId = bmIdx - nodeId + 1
                 if (i == keyLen - 1) {
                     if (getBit(leaves, nodeId) != 0) {
@@ -355,6 +352,6 @@ func countZeros(bm: Array<UInt64>, ranks: Array<Int32>, i: Int64): Int64 {
 }
 
 // selectIthOne 借助 rank/select 索引返回第 i 个（0-based）1 的位置
-func selectIthOne(bm: Array<UInt64>, ranks: Array<Int32>, selects: Array<Int32>, i: Int64): Int64 {
+func selectIthOne(bm: Array<UInt64>, _: Array<Int32>, selects: Array<Int32>, i: Int64): Int64 {
     return select32R64(bm, selects, i)
 }

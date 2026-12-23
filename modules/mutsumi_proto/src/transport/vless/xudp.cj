@@ -15,8 +15,6 @@ package mutsumi_proto.transport.vless
 //   - [-] 读侧 FQDN keep 帧（上游 Socksaddr 支持 Fqdn；MiaoMeng net.Addr 只有
 //     IP 型 UDPAddr，XUDP 服务端回帧实际恒 IP，FQDN 报错）。
 
-import std.collection.ArrayList
-
 import mutsumi_base.common.crypto.cryptoRand
 import mutsumi_base.common.io
 import mutsumi_base.common.net
@@ -45,21 +43,7 @@ func xudpAddrBytes(addr: net.UDPAddr): (Byte, Array<Byte>) {
     return (ATYP_IPV6, ip.As16())
 }
 
-func xudpAddrPortLen(addr: net.UDPAddr): Int64 {
-    let (_, addrBytes) = xudpAddrBytes(addr)
-    return 2 + 1 + addrBytes.size
-}
 
-func xudpWriteAddrPort(out: ArrayList<Byte>, addr: net.UDPAddr): Unit {
-    let port = addr.Port
-    out.add(UInt8((UInt32(port) >> 8) & 0xff))
-    out.add(UInt8(UInt32(port) & 0xff))
-    let (atyp, addrBytes) = xudpAddrBytes(addr)
-    out.add(atyp)
-    for (b in addrBytes) {
-        out.add(b)
-    }
-}
 
 // xudpAddrPortArray：[BE16 port][atyp][addr] 数组（帧批量组装用）。
 func xudpAddrPortArray(addr: net.UDPAddr): Array<Byte> {

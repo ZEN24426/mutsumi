@@ -800,7 +800,7 @@ public class SVCB <: RR {
         return s
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packUint16(Priority, msg, o)
         o = packDomainName(Target, msg, o, compression, false)
@@ -869,7 +869,7 @@ public class HTTPS <: RR {
         return s
     }
 
-    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, compress: Bool): Int64 {
+    public func pack(msg: Array<UInt8>, off: Int64, compression: CompressionMap, _: Bool): Int64 {
         var o = off
         o = packUint16(Priority, msg, o)
         o = packDomainName(Target, msg, o, compression, false)

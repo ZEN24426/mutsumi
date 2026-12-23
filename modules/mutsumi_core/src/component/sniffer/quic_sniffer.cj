@@ -273,19 +273,19 @@ public func DecryptQUICInitialPacket(b: Array<Byte>, start: Int64, hdrLen: Int64
 // NoopPacketSender：裸构造（对照 Go &quicPacketSender{} 的 nil 内嵌）的占位，
 // 子测试仅触达 addCryptoData/tryAssemble/readQUICData 路径，不会走到委托。
 class NoopPacketSender <: constant.PacketSender {
-    public func Send(packet: constant.PacketAdapter): Unit {
+    public func Send(_: constant.PacketAdapter): Unit {
     }
 
-    public func Process(conn: constant.PacketConn, wb: constant.WriteBackProxy): Unit {
+    public func Process(_: constant.PacketConn, _: constant.WriteBackProxy): Unit {
     }
 
     public func Close(): Unit {
     }
 
-    public func DoSniff(metadata: constant.Metadata): Unit {
+    public func DoSniff(_: constant.Metadata): Unit {
     }
 
-    public func AddMapping(originMetadata: constant.Metadata, metadata: constant.Metadata): Unit {
+    public func AddMapping(_: constant.Metadata, _: constant.Metadata): Unit {
     }
 
     public func RestoreReadFrom(addr: netip.Addr): netip.Addr {
@@ -316,7 +316,7 @@ public class QUICSniffer <: sniffer.Sniffer & sniffer.MultiPacketSniffer {
         return this.base.SupportPort(port)
     }
 
-    public func SniffData(b: Array<Byte>): sniffer.SniffResult {
+    public func SniffData(_: Array<Byte>): sniffer.SniffResult {
         // Go 返回 ErrorUnsupportedSniffer：QUIC 走 WrapperSender 多包路径，
         // SniffData 不可达，映射 Fail。
         return sniffer.SniffResult.Fail

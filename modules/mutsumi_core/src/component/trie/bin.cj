@@ -236,7 +236,7 @@ public func ReadDomainMapBin<T>(r: Reader, readValue: (Reader) -> (T, Option<Exc
     }
     let length = Int64(lenV)
     let vals = ArrayList<T>()
-    for (i in 0..length) {
+    for (_ in 0..length) {
         let (v, e4) = readValue(r)
         match (e4) {
             case Some(e) => return (DomainMap<T>(), Some(e))

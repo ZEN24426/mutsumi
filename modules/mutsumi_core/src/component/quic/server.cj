@@ -6,7 +6,7 @@ package mutsumi_core.component.quic
 // 供 Hysteria2/TUIC/ShadowQUIC 等服务端入站复用。
 
 import std.collection.{ArrayList, HashMap}
-import std.net.{IPAddress, IPSocketAddress}
+import std.net.{IPSocketAddress}
 import std.sync.Mutex
 import std.time.DateTime
 
@@ -520,7 +520,6 @@ public class QuicServerConn {
         sendWake.signal()
     }
 
-    private func dbgOff(): Unit {}
 
     func HandleDatagram(data: Array<Byte>): Unit {
         lock.lock()
@@ -965,7 +964,7 @@ public class QuicServerConn {
         return false
     }
 
-    private func sendPending(level: Int64, padInitial: Bool): Unit {
+    private func sendPending(level: Int64, _: Bool): Unit {
         // 调用方须持锁
         if (closed) { return }
         if (level == 2 && appWrite.isNone()) { return }
@@ -1103,8 +1102,8 @@ public class QuicServerConn {
             // 对端表现为「数据齐了但 never FIN」。
             let headLeft = head.end - head.pos
             let finOnly = headLeft <= 0 && head.fin
-            if (!finOnly && !head.retransmit
-                && min(st.peerMax - st.sent, peerMaxData - connSent) <= 0) {
+            if (!finOnly && !head.retransmit &&
+                min(st.peerMax - st.sent, peerMaxData - connSent) <= 0) {
                 continue
             }
             // 重传分片整体优先（空洞不补，其后的新数据在对端无处安放），但同档内仍按

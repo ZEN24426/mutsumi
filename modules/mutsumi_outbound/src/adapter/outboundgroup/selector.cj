@@ -3,7 +3,7 @@ package mutsumi_outbound.adapter.outboundgroup
 // 对照 mihomo adapter/outboundgroup/selector.go。
 // 差异：Go 内嵌 GroupBase → Cangjie 类继承；错误契约 throw。
 
-import std.collection.{ArrayList, HashMap}
+import std.collection.{ArrayList}
 
 import mutsumi_schema.common.json
 import mutsumi_schema.common.json.Tag
@@ -103,7 +103,7 @@ public class Selector <: GroupBase & ProxyGroup & SelectAble {
     }
 
     // Unwrap implements C.ProxyAdapter
-    public override func Unwrap(metadata: constant.Metadata, touch: Bool): Option<constant.Proxy> {
+    public override func Unwrap(_: constant.Metadata, touch: Bool): Option<constant.Proxy> {
         return Some(selectedProxy(touch))
     }
 

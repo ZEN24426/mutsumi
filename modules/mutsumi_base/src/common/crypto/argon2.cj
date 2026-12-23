@@ -11,13 +11,6 @@ let argon2ModeID: Int64 = 2
 let argon2BlockLength: Int64 = 128
 let argon2SyncPoints: Int64 = 4
 
-func le64(v: UInt64): Array<Byte> {
-    let b = Array<Byte>(8, repeat: 0)
-    for (i in 0..8) {
-        b[i] = UInt8((v >> UInt64(8 * i)) & 0xff)
-    }
-    return b
-}
 
 func appendBytes(dst: ArrayList<Byte>, src: Array<Byte>): Unit {
     for (b in src) {

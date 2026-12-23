@@ -46,18 +46,6 @@ func bytesHasPrefix(b: Array<Byte>, prefix: Array<Byte>): Bool {
     return true
 }
 
-func bytesHasSuffix(b: Array<Byte>, suffix: Array<Byte>): Bool {
-    if (b.size < suffix.size) {
-        return false
-    }
-    let off = b.size - suffix.size
-    for (i in 0..suffix.size) {
-        if (b[off + i] != suffix[i]) {
-            return false
-        }
-    }
-    return true
-}
 
 // bytesIndex 返回 sep 在 b 中首次出现的下标，未找到返回 -1。
 func bytesIndex(b: Array<Byte>, sep: Byte): Int64 {
@@ -91,13 +79,6 @@ func bytesCut(b: Array<Byte>, sep: Byte): (Array<Byte>, Array<Byte>, Bool) {
 }
 
 // bytesTrimRight 去除尾部 cutset 中出现的字节。
-func bytesTrimRight(b: Array<Byte>, cutset: Byte): Array<Byte> {
-    var n = b.size
-    while (n > 0 && b[n - 1] == cutset) {
-        n -= 1
-    }
-    return b[0..n]
-}
 
 // bytesTrimSpace 去除首尾 ASCII 空白（对照 Go bytes.TrimSpace 的常用子集）。
 func bytesTrimSpace(b: Array<Byte>): Array<Byte> {

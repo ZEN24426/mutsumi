@@ -362,7 +362,7 @@ public func ServeConn(conn: net.Conn, tunnel: constant.Tunnel, tp: constant.Type
         conn.Close()
         return
     }
-    let (sOpt, se) = http2.NewH2Server(mconn, { p: String, st: net.Conn =>
+    let (_, se) = http2.NewH2Server(mconn, { p: String, st: net.Conn =>
         let _ = p
         serveStream(st, tunnel, tp, additions)
     })

@@ -574,7 +574,7 @@ public func NewH2ServerEx(conn: net.Conn,
             return (None, Some(Exception("h2: invalid connection preface")))
         }
     }
-    let s = H2Server(conn, { _p: String, _c: net.Conn => () },
+    let s = H2Server(conn, { _: String, _: net.Conn => () },
         autoRespond: false, onStreamEx: Some(onStreamEx))
     s.start()
     return (Some(s), None)

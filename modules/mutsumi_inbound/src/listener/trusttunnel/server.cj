@@ -82,10 +82,8 @@ public class Listener <: constant.Listener {
                 if (!running) { break }
                 continue
             }
-            match (sockOpt) {
-                case Some(sock) => spawn { handleConn(sock) }
-                case None => ()
-            }
+            let sock = sockOpt.getOrThrow()
+            spawn { handleConn(sock) }
         }
     }
 

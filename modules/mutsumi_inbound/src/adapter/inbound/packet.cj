@@ -5,7 +5,6 @@ package mutsumi_inbound.adapter.inbound
 // 限定名零改动 —— Cangjie 的包不会自动再导出 import 进来的类型，别名必须显式写；实测与判据口径见
 // records/EDGE3-VISIBILITY-133.md（含坑 562：别名只消源码边、不消符号边）。
 
-import mutsumi_base.common.net
 import mutsumi_contract.constant
 import mutsumi_proto.transport.socks5
 

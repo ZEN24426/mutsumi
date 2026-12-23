@@ -465,22 +465,6 @@ public class XSmuxStream <: net.Conn {
                 allow = n
                 this.sess.mon.unlock()
                 break
-                if (this.writeDeadline > 0 && smuxNowMs() >= this.writeDeadline) {
-                    this.sess.mon.unlock()
-                    return (sent, Some(Exception("i/o timeout")))
-                }
-                var waitMs: Int64 = 1000
-                if (this.writeDeadline > 0) {
-                    let left = this.writeDeadline - smuxNowMs()
-                    if (left <= 0) {
-                        this.sess.mon.unlock()
-                        return (sent, Some(Exception("i/o timeout")))
-                    }
-                    if (left < waitMs) {
-                        waitMs = left
-                    }
-                }
-                this.sess.mon.wait(this.sess.cid, timeout: Duration.millisecond * waitMs)
             }
             let chunk = Array<Byte>(allow, repeat: 0)
             for (i in 0..allow) {

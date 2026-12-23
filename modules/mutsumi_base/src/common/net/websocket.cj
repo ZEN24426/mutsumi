@@ -4,11 +4,10 @@ package mutsumi_base.common.net
 // 差异：MaskWebSocket（客户端帧掩码算法）[-]——route 仅写服务端帧（不掩码），
 // 不读客户端帧，掩码算法无消费方；需要时按 RFC6455 §5.3 补齐。
 
-import std.collection.{ArrayList, HashMap}
+import std.collection.{ArrayList}
 import std.sync.Mutex
 
 import mutsumi_base.common.base64
-import mutsumi_base.common.crypto.cryptoRand
 import mutsumi_base.common.io
 import mutsumi_base.common.sha1
 

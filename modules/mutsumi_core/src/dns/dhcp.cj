@@ -20,7 +20,6 @@ let dhcpIfaceTTL: Int64 = 20_000
 let dhcpDHCPTTL: Int64 = 3_600_000
 
 // DHCP 事务超时（对照 DHCPTimeout = 1min）。
-let dhcpDHCPTimeout: Int64 = 60_000
 
 // DhcpClient DHCP DNS 客户端（对照 Go dhcpClient）。
 // 差异：

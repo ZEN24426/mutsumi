@@ -83,7 +83,7 @@ public class FileVehicle <: P.Vehicle {
         return "file://" + pathV
     }
 
-    public func Read(ctx: Context, oldHash: HashType): (Array<Byte>, HashType) {
+    public func Read(_: Context, _: HashType): (Array<Byte>, HashType) {
         let buf = fs.File.readFrom(pathV)
         return (buf, MakeHash(buf))
     }
@@ -136,7 +136,7 @@ public class HTTPVehicle <: P.Vehicle {
         safeWrite(pathV, buf)
     }
 
-    public func Read(ctx: Context, oldHash: HashType): (Array<Byte>, HashType) {
+    public func Read(_: Context, oldHash: HashType): (Array<Byte>, HashType) {
         let etagOn = ETag()
         let reqHeader = HashMap<String, String>()
         for (k in headerV.keys()) {

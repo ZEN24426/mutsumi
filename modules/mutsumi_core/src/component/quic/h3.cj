@@ -6,7 +6,7 @@ package mutsumi_core.component.quic
 // - 响应：HEADERS 解析出 :status；不解压动态表
 // 未实现：动态 QPACK、服务器推送、重定向、请求体流式发送。
 
-import std.collection.{ArrayList, HashMap}
+import std.collection.{ArrayList}
 
 import mutsumi_base.common.hpack.huffmanDecode
 

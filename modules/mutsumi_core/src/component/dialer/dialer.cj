@@ -22,11 +22,10 @@ import std.net.{TcpSocket, TcpServerSocket, UdpSocket, IPSocketAddress, IPAddres
 import std.sync.{AtomicBool, MultiConditionMonitor, ConditionID}
 import std.time.DateTime
 import mutsumi_base.common.context.{Context, CanceledError}
-import mutsumi_base.common.net.{Conn, PacketConn, Listener, UDPAddr, SplitHostPort, JoinHostPort, SysTCPConn, SysUDPConn, SysPacketConn, SysListener}
+import mutsumi_base.common.net.{Conn, PacketConn, Listener, SplitHostPort, JoinHostPort, SysTCPConn, SysUDPConn, SysPacketConn, SysListener}
 import mutsumi_base.common.netip
 import mutsumi_core.component.resolver
 import mutsumi_core.component.mptcp
-import mutsumi_log.log.{Warnln}
 
 // DefaultTCPTimeout / DefaultUDPTimeout 的定义已归位 mutsumi_contract.constant（#123 接缝边 4）：
 // 原先 constant/adapters.cj 反向 import 本包只为取这两个值，是模块图里唯一一处契约→数据面。
@@ -155,7 +154,7 @@ func resolveInterfaceName(explicit: String, destination: netip.Addr): String {
     return name
 }
 
-func dialTCP(ctx: Context, network: String, destination: netip.Addr, port: String, opt: DialerOption): (Option<Conn>, Option<Exception>) {
+func dialTCP(ctx: Context, _: String, destination: netip.Addr, port: String, opt: DialerOption): (Option<Conn>, Option<Exception>) {
     let portV = match (parsePort(port)) {
         case Some(p) =>
             p
@@ -208,7 +207,7 @@ func dialTCP(ctx: Context, network: String, destination: netip.Addr, port: Strin
     return (Some(SysTCPConn(sock)), None)
 }
 
-func dialUDP(ctx: Context, network: String, destination: netip.Addr, port: String, opt: DialerOption): (Option<Conn>, Option<Exception>) {
+func dialUDP(_: Context, network: String, destination: netip.Addr, port: String, opt: DialerOption): (Option<Conn>, Option<Exception>) {
     let portV = match (parsePort(port)) {
         case Some(p) =>
             p
@@ -595,7 +594,7 @@ func resolveListenHost(host: String, network: String): (Option<IPAddress>, Optio
 }
 
 // ListenPacket：UDP 监听（对照 Go dialer.ListenPacket + listenConfig）
-public func ListenPacket(ctx: Context, network: String, address: String, rAddrPort: netip.AddrPort, options: Array<DialOption>): (Option<PacketConn>, Option<Exception>) {
+public func ListenPacket(_: Context, network: String, address: String, rAddrPort: netip.AddrPort, options: Array<DialOption>): (Option<PacketConn>, Option<Exception>) {
     let opt = applyOptions(options)
 
     var host = ""
@@ -673,7 +672,7 @@ public func ListenPacket(ctx: Context, network: String, address: String, rAddrPo
 }
 
 // Listen：TCP 监听（对照 Go dialer.Listen）
-public func Listen(ctx: Context, network: String, address: String, options: Array<DialOption>): (Option<Listener>, Option<Exception>) {
+public func Listen(_: Context, network: String, address: String, options: Array<DialOption>): (Option<Listener>, Option<Exception>) {
     let opt = applyOptions(options)
 
     var host = ""
@@ -737,7 +736,7 @@ public func Listen(ctx: Context, network: String, address: String, options: Arra
 }
 
 // ParseNetwork：平台特化钩子（Linux 直通，对照 bind_linux.go ParseNetwork）
-public func ParseNetwork(network: String, addr: netip.Addr): String {
+public func ParseNetwork(network: String, _: netip.Addr): String {
     return network
 }
 

@@ -21,7 +21,6 @@ public let MagicHost: String = "sp.mux.sing-box.arpa"
 public let MagicPort: UInt16 = 444
 public let ProtocolH2Mux: Byte = 2
 let flagUDP: UInt16 = 1
-let flagAddr: UInt16 = 2
 let statusSuccess: Byte = 0
 let statusError: Byte = 1
 
@@ -540,7 +539,7 @@ public class Client {
             let padLen = randPaddingLen()
             hsList.add(UInt8((UInt32(padLen) >> 8) & 0xff))
             hsList.add(UInt8(UInt32(padLen) & 0xff))
-            for (i in 0..padLen) {
+            for (_ in 0..padLen) {
                 hsList.add(0)
             }
         }

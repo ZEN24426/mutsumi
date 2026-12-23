@@ -98,7 +98,7 @@ public class Direct <: Base {
         return None
     }
 
-    public func IsL3Protocol(metadata: constant.Metadata): Bool {
+    public func IsL3Protocol(_: constant.Metadata): Bool {
         return true // 告知 DNSDialer 不要把域名交给 DialContext，避免回环到 DefaultResolver
     }
 }

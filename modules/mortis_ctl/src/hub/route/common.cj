@@ -5,13 +5,11 @@ package mortis_ctl.hub.route
 //   - getEscapeParam：路径参数 URL 反转义
 //   - render.JSON / NoContent / PlainText / Status / DecodeJSON
 //   - wsUpgrade：RFC6455 §4.1 握手校验 + Hijack + 101 应答
-//   - wsWriteServerMessage / wsWriteServerText / wsWriteServerBinary
+//   - wsWriteServerMessage / wsWriteServerText
 // 差异：
 //   - render.JSON 经 common/json Marshal（RawJson 透传预序列化文本）
 //   - wsUpgrade 校验失败时按上游逐条写 text/plain 错误响应（等价复刻）
 
-import std.collection.HashMap
-import std.convert.*
 import std.sync.AtomicBool
 import std.sync.Mutex
 import std.time.DateTime
@@ -29,24 +27,24 @@ func getEscapeParam(r: Request, paramName: String): String {
 // ===== render =====
 
 // renderJSON：写 JSON 响应（Content-Type: application/json）。
-func renderJSON(w: ResponseWriter, r: Request, v: Any): Unit {
+func renderJSON(w: ResponseWriter, _: Request, v: Any): Unit {
     w.Header().Set("Content-Type", "application/json")
     w.WriteString(json.Marshal(v))
 }
 
 // renderJSONText：写已序列化好的 JSON 文本（与 renderJSON 同头同语义，省一次 Marshal）。
-func renderJSONText(w: ResponseWriter, r: Request, text: String): Unit {
+func renderJSONText(w: ResponseWriter, _: Request, text: String): Unit {
     w.Header().Set("Content-Type", "application/json")
     w.WriteString(text)
 }
 
 // renderNoContent：204 无内容。
-func renderNoContent(w: ResponseWriter, r: Request): Unit {
+func renderNoContent(w: ResponseWriter, _: Request): Unit {
     w.WriteHeader(204)
 }
 
 // renderPlainText：纯文本响应。
-func renderPlainText(w: ResponseWriter, r: Request, text: String): Unit {
+func renderPlainText(w: ResponseWriter, _: Request, text: String): Unit {
     w.Header().Set("Content-Type", "text/plain; charset=utf-8")
     w.WriteString(text)
 }
@@ -197,11 +195,6 @@ func wsWriteServerMessage(w: net.Conn, op: UInt8, p: Array<Byte>): Option<Except
 // wsWriteServerText：文本帧。
 func wsWriteServerText(w: net.Conn, p: Array<Byte>): Option<Exception> {
     return wsWriteServerMessage(w, 0x1, p)
-}
-
-// wsWriteServerBinary：二进制帧。
-func wsWriteServerBinary(w: net.Conn, p: Array<Byte>): Option<Exception> {
-    return wsWriteServerMessage(w, 0x2, p)
 }
 
 // ===== WS 读腿（批次 A）=====

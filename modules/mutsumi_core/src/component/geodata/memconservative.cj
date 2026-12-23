@@ -323,7 +323,7 @@ public class MemConservativeLoader <: LoaderImplementation {
         return (geoip.Cidr, None)
     }
 
-    public func LoadIPByBytes(geoipBytes: Array<UInt8>, country: String): (Array<router.CIDR>, Option<Exception>) {
+    public func LoadIPByBytes(_: Array<UInt8>, _: String): (Array<router.CIDR>, Option<Exception>) {
         return (Array<router.CIDR>(0, { _ => router.CIDR() }),
             Some(IllegalStateException("memConservative do not support LoadIPByBytes")))
     }
@@ -337,7 +337,7 @@ public class MemConservativeLoader <: LoaderImplementation {
         return (geosite.Domain, None)
     }
 
-    public func LoadSiteByBytes(geositeBytes: Array<UInt8>, list: String): (Array<router.Domain>, Option<Exception>) {
+    public func LoadSiteByBytes(_: Array<UInt8>, _: String): (Array<router.Domain>, Option<Exception>) {
         return (Array<router.Domain>(0, { _ => router.Domain() }),
             Some(IllegalStateException("memConservative do not support LoadSiteByBytes")))
     }

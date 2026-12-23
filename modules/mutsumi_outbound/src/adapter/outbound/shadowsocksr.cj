@@ -4,7 +4,6 @@ package mutsumi_outbound.adapter.outbound
 // 当前阶段：plain/空 obfs + origin 协议 + 流密码（aes-*-cfb/ctr、rc4-md5、chacha20-ietf 等，
 // 复用 shadowsocks StreamCipher）。obfs/protocol 插件后续批次补齐。
 
-import std.collection.ArrayList
 
 import mutsumi_base.common.context
 import mutsumi_base.common.crypto.cryptoRand

@@ -80,7 +80,7 @@ class Packet <: constant.UDPPacket & constant.UDPPacketInAddr {
 
     // WriteBack 以 addr 为源（ip, port）写回 UDP 报文（vless UDP 帧：[BE16 len][payload]）。
     // 差异：Go net.Addr 可 nil 校验；Cangjie 接口非空，省略。
-    public func WriteBack(b: Array<Byte>, addr: net.Addr): (Int64, Option<Exception>) {
+    public func WriteBack(b: Array<Byte>, _: net.Addr): (Int64, Option<Exception>) {
         this.writeMu.lock()
         try {
             let out = Array<Byte>(2 + b.size, repeat: 0)
@@ -89,7 +89,7 @@ class Packet <: constant.UDPPacket & constant.UDPPacketInAddr {
             for (i in 0..b.size) {
                 out[2 + i] = b[i]
             }
-            let (n, err) = this.conn.Write(out, 0, out.size)
+            let (_, err) = this.conn.Write(out, 0, out.size)
             if (err.isSome()) {
                 return (0, err)
             }

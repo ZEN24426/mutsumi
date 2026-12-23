@@ -6,7 +6,6 @@ package mutsumi_core.component.tun
 import std.sync.Mutex
 
 import mutsumi_base.common.atomic
-import mutsumi_base.common.io
 
 public type TunUdpHandler = (UdpDatagram) -> Option<Array<Byte>>
 

@@ -197,7 +197,7 @@ class packetSender <: constant.PacketSender {
         this.q.close()
     }
 
-    public func DoSniff(metadata: constant.Metadata): Unit {
+    public func DoSniff(_: constant.Metadata): Unit {
         return
     }
 }

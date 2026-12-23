@@ -11,7 +11,7 @@ package mutsumi_core.component.dhcp
 import mutsumi_base.common.netip
 import mutsumi_core.component.iface
 import std.collection.ArrayList
-import std.net.{IPAddress, IPSocketAddress, SocketAddress, SocketTimeoutException, UdpSocket}
+import std.net.{IPAddress, IPSocketAddress, SocketTimeoutException, UdpSocket}
 import std.random.Random
 import std.sync.{MultiConditionMonitor, ConditionID}
 import std.time.DateTime
@@ -29,8 +29,6 @@ let DHCP_MAGIC: Array<UInt8> = [0x63, 0x82, 0x53, 0x63]
 // DHCP option 码（RFC 2132）。
 let OPT_PAD: UInt8 = 0
 let OPT_END: UInt8 = 255
-let OPT_SUBNET_MASK: UInt8 = 1
-let OPT_ROUTER: UInt8 = 3
 let OPT_DNS: UInt8 = 6
 let OPT_DHCP_MESSAGE_TYPE: UInt8 = 53
 let OPT_PARAMETER_REQUEST_LIST: UInt8 = 55

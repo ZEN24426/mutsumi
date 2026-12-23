@@ -131,7 +131,7 @@ public class Base {
     }
 
     // Listen implements constant.InboundListener
-    public func Listen(tunnel: constant.Tunnel): Unit {
+    public func Listen(_: constant.Tunnel): Unit {
     }
 
     public func Additions(): Array<inbound.Addition> {

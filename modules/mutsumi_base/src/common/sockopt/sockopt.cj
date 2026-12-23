@@ -9,17 +9,17 @@ import mutsumi_base.common.net
 // 供调用方（component/dialer）记日志降级，避免静默失效。
 // 后续若引入 FFI（libc setsockopt）可在此处替换实现。
 
-public func MarkControl(fd: Int64, mark: Int64): Option<Exception> {
+public func MarkControl(_: Int64, _: Int64): Option<Exception> {
     return Some(UnsupportedException(
         "sockopt: SO_MARK is not implemented (no fd access in Cangjie std.net)"))
 }
 
-public func ReuseControl(fd: Int64): Option<Exception> {
+public func ReuseControl(_: Int64): Option<Exception> {
     return Some(UnsupportedException(
         "sockopt: SO_REUSEADDR is not implemented (no fd access in Cangjie std.net)"))
 }
 
-public func UDPReuseaddr(c: net.PacketConn): Option<Exception> {
+public func UDPReuseaddr(_: net.PacketConn): Option<Exception> {
     return Some(UnsupportedException(
         "sockopt: UDP SO_REUSEADDR is not implemented (no fd access in Cangjie std.net)"))
 }

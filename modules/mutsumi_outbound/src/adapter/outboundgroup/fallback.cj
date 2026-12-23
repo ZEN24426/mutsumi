@@ -4,7 +4,7 @@ package mutsumi_outbound.adapter.outboundgroup
 // 差异：Go 内嵌 GroupBase → Cangjie 类继承；错误契约 throw；
 // [-] FallbackOption 为空结构（Go 亦然）。
 
-import std.collection.{ArrayList, HashMap}
+import std.collection.{ArrayList}
 
 import mutsumi_contract.common.callback
 import mutsumi_base.common.context
@@ -25,7 +25,7 @@ public class Fallback <: GroupBase & ProxyGroup & SelectAble {
     private var selectedV: String
     private let expectedStatusV: String
 
-    init(option: GroupCommonOption, fallbackOption: FallbackOption, emptyFallback: constant.Proxy, providers: Array<P.ProxyProvider>) {
+    init(option: GroupCommonOption, _: FallbackOption, emptyFallback: constant.Proxy, providers: Array<P.ProxyProvider>) {
         super(groupBaseOptionFromCommon(option, constant.AdapterType.Fallback, emptyFallback, providers))
         this.disableUDPV = option.DisableUDP
         this.testUrlV = option.URL
@@ -111,7 +111,7 @@ public class Fallback <: GroupBase & ProxyGroup & SelectAble {
     }
 
     // Unwrap implements C.ProxyAdapter
-    public override func Unwrap(metadata: constant.Metadata, touch: Bool): Option<constant.Proxy> {
+    public override func Unwrap(_: constant.Metadata, touch: Bool): Option<constant.Proxy> {
         return Some(findAliveProxy(touch))
     }
 

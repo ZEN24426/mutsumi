@@ -6,9 +6,8 @@ package mutsumi_core.component.cidr
 
 import std.collection.ArrayList
 
-import mutsumi_base.common.io.{Reader, Writer, ReadFull, EOFException}
+import mutsumi_base.common.io.{Reader, Writer, ReadFull}
 import mutsumi_base.common.netip.{Addr, Prefix, IPRange, IPRangeFrom, IPSet, IPSetBuilder, RangeOfPrefix, ParsePrefix, ParseAddr, AddrFrom16}
-import mutsumi_base.common.utils.IntRanges
 import mutsumi_contract.constant
 
 public class IpCidrSet <: constant.IpMatcher {
@@ -139,7 +138,7 @@ public class IpCidrSet <: constant.IpMatcher {
 public func ReadIpCidrSet(r: Reader): (IpCidrSet, Option<Exception>) {
     // version
     let version = Array<Byte>(1, repeat: 0)
-    let (n0, e0) = ReadFull(r, version, 0, 1)
+    let (_, e0) = ReadFull(r, version, 0, 1)
     if (e0.isSome()) {
         return (IpCidrSet(), e0)
     }

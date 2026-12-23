@@ -26,7 +26,7 @@ public class Reject <: Base {
     }
 
     // DialContext implements C.ProxyAdapter
-    public func DialContext(ctx: context.Context, metadata: constant.Metadata): constant.Conn {
+    public func DialContext(_: context.Context, _: constant.Metadata): constant.Conn {
         if (drop) {
             return NewConn(dropConn(), this)
         }
@@ -42,7 +42,7 @@ public class Reject <: Base {
         return NewPacketConn(nopPacketConn(), this)
     }
 
-    public func ResolveUDP(ctx: context.Context, metadata: constant.Metadata): Option<Exception> {
+    public func ResolveUDP(_: context.Context, metadata: constant.Metadata): Option<Exception> {
         if (!metadata.Resolved()) {
             metadata.DstIP = netip.IPv4Unspecified()
         }
@@ -116,19 +116,19 @@ class emptyAddr <: net.Addr {
 }
 
 class nopConn <: net.Conn {
-    public func Read(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
+    public func Read(_: Array<Byte>, _: Int64, _: Int64): (Int64, Option<Exception>) {
         return (0, Some(EOFException()))
     }
 
-    public func ReadBuffer(buffer: buf.Buffer): Option<Exception> {
+    public func ReadBuffer(_: buf.Buffer): Option<Exception> {
         return Some(EOFException())
     }
 
-    public func Write(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
+    public func Write(_: Array<Byte>, _: Int64, _: Int64): (Int64, Option<Exception>) {
         return (0, Some(EOFException()))
     }
 
-    public func WriteBuffer(buffer: buf.Buffer): Option<Exception> {
+    public func WriteBuffer(_: buf.Buffer): Option<Exception> {
         return Some(EOFException())
     }
 
@@ -143,24 +143,24 @@ class nopConn <: net.Conn {
         return emptyAddr()
     }
 
-    public func SetDeadline(t: Int64): Unit {
+    public func SetDeadline(_: Int64): Unit {
     }
 
-    public func SetReadDeadline(t: Int64): Unit {
+    public func SetReadDeadline(_: Int64): Unit {
     }
 
-    public func SetWriteDeadline(t: Int64): Unit {
+    public func SetWriteDeadline(_: Int64): Unit {
     }
 }
 
 let udpAddrIPv4Unspecified: net.UDPAddr = net.UDPAddr(netip.MustParseAddr("0.0.0.0"), 0)
 
 class nopPacketConn <: net.PacketConn {
-    public func WriteTo(b: Array<Byte>, offset: Int64, length: Int64, addr: net.Addr): (Int64, Option<Exception>) {
+    public func WriteTo(_: Array<Byte>, _: Int64, length: Int64, _: net.Addr): (Int64, Option<Exception>) {
         return (length, None)
     }
 
-    public func ReadFrom(b: Array<Byte>, offset: Int64, length: Int64): (Int64, net.Addr, Option<Exception>) {
+    public func ReadFrom(_: Array<Byte>, _: Int64, _: Int64): (Int64, net.Addr, Option<Exception>) {
         return (0, udpAddrIPv4Unspecified, Some(EOFException()))
     }
 
@@ -171,31 +171,31 @@ class nopPacketConn <: net.PacketConn {
         return udpAddrIPv4Unspecified
     }
 
-    public func SetDeadline(t: Int64): Unit {
+    public func SetDeadline(_: Int64): Unit {
     }
 
-    public func SetReadDeadline(t: Int64): Unit {
+    public func SetReadDeadline(_: Int64): Unit {
     }
 
-    public func SetWriteDeadline(t: Int64): Unit {
+    public func SetWriteDeadline(_: Int64): Unit {
     }
 }
 
 class dropConn <: net.Conn {
-    public func Read(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
+    public func Read(_: Array<Byte>, _: Int64, _: Int64): (Int64, Option<Exception>) {
         return (0, Some(EOFException()))
     }
 
-    public func ReadBuffer(buffer: buf.Buffer): Option<Exception> {
+    public func ReadBuffer(_: buf.Buffer): Option<Exception> {
         sleep(constant.DefaultDropTime)
         return Some(EOFException())
     }
 
-    public func Write(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
+    public func Write(_: Array<Byte>, _: Int64, _: Int64): (Int64, Option<Exception>) {
         return (0, Some(EOFException()))
     }
 
-    public func WriteBuffer(buffer: buf.Buffer): Option<Exception> {
+    public func WriteBuffer(_: buf.Buffer): Option<Exception> {
         return Some(EOFException())
     }
 
@@ -210,12 +210,12 @@ class dropConn <: net.Conn {
         return emptyAddr()
     }
 
-    public func SetDeadline(t: Int64): Unit {
+    public func SetDeadline(_: Int64): Unit {
     }
 
-    public func SetReadDeadline(t: Int64): Unit {
+    public func SetReadDeadline(_: Int64): Unit {
     }
 
-    public func SetWriteDeadline(t: Int64): Unit {
+    public func SetWriteDeadline(_: Int64): Unit {
     }
 }

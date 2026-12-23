@@ -9,7 +9,6 @@ package mutsumi_core.ntp.ntp
 //   - time.Ticker + ctx → sleep 循环 + AtomicBool 取消标志；
 //   - 上游 interval 参数为分钟数（executor 传 NTP config.Interval int）。
 
-import std.collection.ArrayList
 import std.convert.*
 import std.net.{IPAddress, IPSocketAddress, UdpSocket}
 import std.sync.{AtomicBool, Mutex}
@@ -97,7 +96,7 @@ public class Service {
 
 // ReCreateNTPService 重建全局 NTP 服务（server 空或 interval<=0 关闭）。
 public func ReCreateNTPService(server: String, intervalMinutes: Int64, dialerProxy: String,
-    tunnel: constant.Tunnel, syncSystemTime: Bool): Unit {
+    _: constant.Tunnel, syncSystemTime: Bool): Unit {
     try {
         globalMu.lock()
         if (let Some(s) <- globalSrv) {

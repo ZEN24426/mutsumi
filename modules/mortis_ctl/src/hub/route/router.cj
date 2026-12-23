@@ -145,7 +145,6 @@ public class Router {
         }
 
         let pathSegs = splitPath(req.Path)
-        let isRoot = pathSegs.size == 1 && pathSegs[0] == ""
 
         // 路由表匹配
         var pathMatched: Bool = false
@@ -198,7 +197,7 @@ public class Router {
         // 未匹配：405/404 同样经中间件包装（chi 语义：中间件覆盖 NotFound/
         // MethodNotAllowed，CORS preflight 拦截即在此发生）
         if (pathMatched) {
-            let final = applyMiddlewares({ w2: ResponseWriter, r2: Request =>
+            let final = applyMiddlewares({ w2: ResponseWriter, _: Request =>
                 w2.WriteHeader(405)
                 w2.Header().Set("Content-Type", "application/json")
                 w2.WriteString("{\"message\":\"Method Not Allowed\"}")

@@ -20,7 +20,6 @@ package mutsumi_core.component.iface
 import std.collection.{ArrayList, HashMap}
 import std.fs
 import std.math.countOnes
-import std.sync.Mutex
 
 import mutsumi_base.common.netip
 import mutsumi_base.common.singledo

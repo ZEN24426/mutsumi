@@ -44,7 +44,7 @@ public class TLSSniffer <: Sniffer {
     }
 }
 
-public func IsValidTLSVersion(major: Byte, minor: Byte): Bool {
+public func IsValidTLSVersion(major: Byte, _: Byte): Bool {
     return major == 3
 }
 

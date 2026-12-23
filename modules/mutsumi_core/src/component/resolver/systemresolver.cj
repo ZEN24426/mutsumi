@@ -45,24 +45,24 @@ public class SystemResolverImpl <: Resolver {
         return (out.toArray(), None)
     }
 
-    public func LookupIP(ctx: Context, host: String): (Array<netip.Addr>, Option<Exception>) {
+    public func LookupIP(_: Context, host: String): (Array<netip.Addr>, Option<Exception>) {
         return lookupIP(host, "ip")
     }
 
-    public func LookupIPv4(ctx: Context, host: String): (Array<netip.Addr>, Option<Exception>) {
+    public func LookupIPv4(_: Context, host: String): (Array<netip.Addr>, Option<Exception>) {
         return lookupIP(host, "ip4")
     }
 
-    public func LookupIPv6(ctx: Context, host: String): (Array<netip.Addr>, Option<Exception>) {
+    public func LookupIPv6(_: Context, host: String): (Array<netip.Addr>, Option<Exception>) {
         return lookupIP(host, "ip6")
     }
 
-    public func ResolveECH(ctx: Context, host: String): (Array<UInt8>, Option<Exception>) {
+    public func ResolveECH(_: Context, _: String): (Array<UInt8>, Option<Exception>) {
         // std.net 无 ECH 能力
         return (Array<UInt8>(), Some(Exception("ResolveECH: not supported by system resolver")))
     }
 
-    public func ExchangeContext(ctx: Context, m: dnsmsg.Msg): (Option<dnsmsg.Msg>, Option<Exception>) {
+    public func ExchangeContext(_: Context, _: dnsmsg.Msg): (Option<dnsmsg.Msg>, Option<Exception>) {
         return (None, Some(Exception("ExchangeContext: not supported by system resolver")))
     }
 

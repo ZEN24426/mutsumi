@@ -63,7 +63,7 @@ public class ChaCha20 <: Stream {
             x[i] = state[i]
         }
         // 10 个 double round
-        for (i in 0..10) {
+        for (_ in 0..10) {
             ChaCha20.qrStatic(x, 0, 4, 8, 12)
             ChaCha20.qrStatic(x, 1, 5, 9, 13)
             ChaCha20.qrStatic(x, 2, 6, 10, 14)
@@ -104,7 +104,7 @@ public class ChaCha20 <: Stream {
         for (i in 0..4) {
             state[12 + i] = nw[i]
         }
-        for (i in 0..10) {
+        for (_ in 0..10) {
             qrStatic(state, 0, 4, 8, 12)
             qrStatic(state, 1, 5, 9, 13)
             qrStatic(state, 2, 6, 10, 14)

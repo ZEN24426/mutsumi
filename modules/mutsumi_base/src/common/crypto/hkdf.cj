@@ -1,7 +1,6 @@
 package mutsumi_base.common.crypto
 
 import std.crypto.digest.Digest
-import mutsumi_base.common.md5.MD5
 import mutsumi_base.common.sha1.SHA1
 
 /// HKDF（RFC 5869）：Extract + Expand。

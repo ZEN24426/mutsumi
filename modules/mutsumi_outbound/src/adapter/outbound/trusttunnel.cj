@@ -8,7 +8,6 @@ import std.collection.ArrayList
 import mutsumi_base.common.context
 import mutsumi_schema.common.json.Tag
 import mutsumi_base.common.net
-import mutsumi_core.component.dialer
 import mutsumi_core.component.tls
 import mutsumi_contract.constant
 import mutsumi_proto.transport.trusttunnel as tt

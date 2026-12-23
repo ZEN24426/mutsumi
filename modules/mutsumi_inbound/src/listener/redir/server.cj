@@ -5,7 +5,6 @@ package mutsumi_inbound.listener.redir
 //   - tproxy：监听 socket 设 IP_TRANSPARENT 后 bind，accept 后 localAddress 即原目标。
 // UDP 版本需要 recvmsg ancillary data，std.net 未暴露 [-]。
 
-import std.collection.ArrayList
 import std.convert.*
 import std.net.{IPAddress, IPSocketAddress, TcpServerSocket, TcpSocket}
 import std.sync.Mutex
@@ -120,12 +119,8 @@ public class Listener <: constant.Listener {
                 }
                 continue
             }
-            match (accepted) {
-                case Some(sock) =>
-                    spawn { handle(sock) }
-                case None =>
-                    ()
-            }
+            let sock = accepted.getOrThrow()
+            spawn { handle(sock) }
         }
     }
 

@@ -55,8 +55,8 @@ public interface Obfs {
 }
 
 class PlainObfs <: Obfs {
-    public func Wrap(conn: net.Conn, host: String, port: Int64, param: String,
-        ivSize: Int64, key: Array<Byte>): net.Conn {
+    public func Wrap(conn: net.Conn, _: String, _: Int64, _: String,
+        _: Int64, _: Array<Byte>): net.Conn {
         return conn
     }
 }
@@ -82,7 +82,7 @@ class HttpObfs <: net.Conn & Obfs {
     }
 
     public func Wrap(conn: net.Conn, host: String, port: Int64, param: String,
-        ivSize: Int64, key: Array<Byte>): net.Conn {
+        ivSize: Int64, _: Array<Byte>): net.Conn {
         let h = HttpObfs(post, host, port, param, ivSize)
         h.connRef = Some(conn)
         return h
@@ -283,7 +283,7 @@ class TlsTicketObfs <: net.Conn & Obfs {
     }
 
     public func Wrap(conn: net.Conn, host: String, port: Int64, param: String,
-        ivSize: Int64, key: Array<Byte>): net.Conn {
+        _: Int64, key: Array<Byte>): net.Conn {
         return TlsTicketObfs(Some(conn), key, host, port, param)
     }
 
@@ -547,8 +547,8 @@ class RandomHeadObfs <: net.Conn & Obfs {
         this.rawOpt = rawOpt
     }
 
-    public func Wrap(conn: net.Conn, host: String, port: Int64, param: String,
-        ivSize: Int64, key: Array<Byte>): net.Conn {
+    public func Wrap(conn: net.Conn, _: String, _: Int64, _: String,
+        _: Int64, _: Array<Byte>): net.Conn {
         return RandomHeadObfs(Some(conn))
     }
 

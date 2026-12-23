@@ -3,21 +3,21 @@ package mutsumi_base.common.crypto
 /// AEAD 接口（对齐 Go crypto/cipher.AEAD 语义，元组异常契约）。
 /// Seal 返回 ciphertext||tag；Open 校验 tag，失败返回异常。
 public interface AEAD {
-    public func NonceSize(): Int64
+    func NonceSize(): Int64
 
-    public func Overhead(): Int64
+    func Overhead(): Int64
 
     /// 返回 ciphertext||tag。
-    public func Seal(nonce: Array<Byte>, plaintext: Array<Byte>, additional: Array<Byte>): Array<Byte>
+    func Seal(nonce: Array<Byte>, plaintext: Array<Byte>, additional: Array<Byte>): Array<Byte>
 
     /// 认证失败返回 (空数组, Some(异常))；成功返回 (明文, None)。
-    public func Open(nonce: Array<Byte>, ciphertext: Array<Byte>, additional: Array<Byte>): (Array<Byte>, Option<Exception>)
+    func Open(nonce: Array<Byte>, ciphertext: Array<Byte>, additional: Array<Byte>): (Array<Byte>, Option<Exception>)
 }
 
 /// 流密码接口（对齐 Go crypto/cipher.Stream）。
 /// dst 与 src 可为同一数组（原地加密安全）。
 public interface Stream {
-    public func XORKeyStream(dst: Array<Byte>, src: Array<Byte>): Unit
+    func XORKeyStream(dst: Array<Byte>, src: Array<Byte>): Unit
 }
 
 /// 常数时间字节比较（对齐 Go crypto/subtle.ConstantTimeCompare 语义，1 相等 0 不等）。

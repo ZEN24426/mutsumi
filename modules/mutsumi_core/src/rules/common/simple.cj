@@ -34,7 +34,7 @@ public class Port <: constant.Rule {
         return ruleTypeV
     }
 
-    public func Match(metadata: constant.Metadata, helper: constant.RuleMatchHelper): (Bool, String) {
+    public func Match(metadata: constant.Metadata, _: constant.RuleMatchHelper): (Bool, String) {
         var targetPort = metadata.DstPort
         if (ruleTypeV == constant.RuleType.InPort) {
             targetPort = metadata.InPort
@@ -82,7 +82,7 @@ public class DSCP <: constant.Rule {
         return constant.RuleType.DSCP
     }
 
-    public func Match(metadata: constant.Metadata, helper: constant.RuleMatchHelper): (Bool, String) {
+    public func Match(metadata: constant.Metadata, _: constant.RuleMatchHelper): (Bool, String) {
         return (rangesV.Check(metadata.DSCP), adapterV)
     }
 
@@ -171,7 +171,7 @@ public class NetworkType <: constant.Rule {
         return constant.RuleType.Network
     }
 
-    public func Match(metadata: constant.Metadata, helper: constant.RuleMatchHelper): (Bool, String) {
+    public func Match(metadata: constant.Metadata, _: constant.RuleMatchHelper): (Bool, String) {
         return (networkV == metadata.NetWork, adapterV)
     }
 
@@ -202,7 +202,7 @@ public class InName <: constant.Rule {
         this.payloadV = iNames
     }
 
-    public func Match(metadata: constant.Metadata, helper: constant.RuleMatchHelper): (Bool, String) {
+    public func Match(metadata: constant.Metadata, _: constant.RuleMatchHelper): (Bool, String) {
         for (name in namesV) {
             if (metadata.InName == name) {
                 return (true, adapterV)
@@ -257,7 +257,7 @@ public class InType <: constant.Rule {
         this.payloadV = ToUpper(iTypes)
     }
 
-    public func Match(metadata: constant.Metadata, helper: constant.RuleMatchHelper): (Bool, String) {
+    public func Match(metadata: constant.Metadata, _: constant.RuleMatchHelper): (Bool, String) {
         for (tp in typesV) {
             if (metadata.Type == tp) {
                 return (true, adapterV)
@@ -297,7 +297,7 @@ public class InUser <: constant.Rule {
         this.payloadV = iUsers
     }
 
-    public func Match(metadata: constant.Metadata, helper: constant.RuleMatchHelper): (Bool, String) {
+    public func Match(metadata: constant.Metadata, _: constant.RuleMatchHelper): (Bool, String) {
         for (user in usersV) {
             if (metadata.InUser == user) {
                 return (true, adapterV)
@@ -337,7 +337,7 @@ public class RematchName <: constant.Rule {
         this.payloadV = iNames
     }
 
-    public func Match(metadata: constant.Metadata, helper: constant.RuleMatchHelper): (Bool, String) {
+    public func Match(metadata: constant.Metadata, _: constant.RuleMatchHelper): (Bool, String) {
         for (name in namesV) {
             if (metadata.RematchName == name) {
                 return (true, adapterV)

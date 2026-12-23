@@ -13,7 +13,6 @@ package mutsumi_proto.transport.vless
 //     [atyp][IP][port][payload]）；
 //   - [-] FQDN（上游 serializer 未注册 Fqdn family 同语义拒绝）。
 
-import std.collection.ArrayList
 
 import mutsumi_base.common.net
 import mutsumi_base.common.netip

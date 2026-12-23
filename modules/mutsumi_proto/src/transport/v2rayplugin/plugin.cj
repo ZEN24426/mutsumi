@@ -7,7 +7,7 @@ package mutsumi_proto.transport.v2rayplugin
 // 差异：TLS 由调用方在握手前包裹（ALPN http/1.1）；v2ray-http-upgrade [-]；
 //   mux 仅单会话（ID 0,0）语义，与上游 mux 兼容。
 
-import std.collection.{ArrayList, HashMap}
+import std.collection.{HashMap}
 import std.sync.Mutex
 
 import mutsumi_base.common.base64.StdEncoding
@@ -17,7 +17,6 @@ import mutsumi_base.common.net
 import mutsumi_base.common.net.GetWebSocketSecAccept
 import mutsumi_base.common.netip
 
-let wsMagic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 func wsWriteAll(conn: net.Conn, b: Array<Byte>, offset: Int64,
     length: Int64): Option<Exception> {

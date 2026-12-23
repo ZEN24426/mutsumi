@@ -234,7 +234,7 @@ public func HandleConn(l: Listener, conn0: net.Conn, tunnel: constant.Tunnel,
     // TLS 网关（上游 tls.NewListener 包装的等价内联实现）
     match (tlsConfig) {
         case Some(cfg) =>
-            let (sOpt, serr) = tls.Server(conn, cfg)
+            let (sOpt, _) = tls.Server(conn, cfg)
             match (sOpt) {
                 case Some(s) =>
                     conn = s
@@ -546,7 +546,7 @@ class PacketAddrPacket <: constant.UDPPacket & constant.UDPPacketInAddr {
     }
 }
 
-func handlePacketAddrConn(l: Listener, conn: net.Conn, tunnel: constant.Tunnel,
+func handlePacketAddrConn(_: Listener, conn: net.Conn, tunnel: constant.Tunnel,
     additions: Array<inbound.Addition>): (Bool, Option<Exception>) {
     let writeMu = Mutex()
     let inAddr = conn.LocalAddr()
@@ -741,7 +741,7 @@ class XUDPPacket <: constant.UDPPacket & constant.UDPPacketInAddr {
     }
 }
 
-func handleXUDPConn(l: Listener, conn: net.Conn, tunnel: constant.Tunnel,
+func handleXUDPConn(_: Listener, conn: net.Conn, tunnel: constant.Tunnel,
     additions: Array<inbound.Addition>): (Bool, Option<Exception>) {
     let state = XUDPSessionState()
     let inAddr = conn.LocalAddr()
@@ -821,7 +821,7 @@ func handleXUDPConn(l: Listener, conn: net.Conn, tunnel: constant.Tunnel,
 }
 
 // handleUDPConn 对照上游 NewPacketConnection：帧循环 + SNAT CustomAddr + HandleUDPPacket。
-func handleUDPConn(l: Listener, conn: net.Conn, tunnel: constant.Tunnel,
+func handleUDPConn(_: Listener, conn: net.Conn, tunnel: constant.Tunnel,
     target: socks5.Addr, additions: Array<inbound.Addition>): (Bool, Option<Exception>) {
     let connID = utils.NewUUIDV4().toString() // 新 SNAT 键
     let remoteAddr = conn.RemoteAddr()

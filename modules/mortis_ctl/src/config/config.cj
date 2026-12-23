@@ -861,7 +861,7 @@ public func parseHosts(cfg: RawConfig): trie.DomainTrie<resolver.HostValue> {
     // add default hosts
     let loopbackBytes: Array<Byte> = [127, 0, 0, 1]
     let (hostValue, _) = resolver.NewHostValueByIPs(
-        Array<netip.Addr>(1, { i => netip.AddrFrom4(loopbackBytes) }))
+        Array<netip.Addr>(1, { _ => netip.AddrFrom4(loopbackBytes) }))
     match (tree.Insert("localhost", hostValue)) {
         case Some(e) =>
             log.Errorln("insert localhost to host error: ${e.message}")
@@ -990,7 +990,7 @@ func nsQUIC(u: url.URL): nsSchemeResult {
     return nsSchemeResult(addr, "quic", err) // DNS over QUIC
 }
 
-func nsSystem(u: url.URL): nsSchemeResult {
+func nsSystem(_: url.URL): nsSchemeResult {
     return nsSchemeResult("", "system", None) // System DNS
 }
 
@@ -1008,7 +1008,7 @@ func nsEasyTier(u: url.URL): nsSchemeResult {
     return nsSchemeResult(u.host, "easytier", None)
 }
 
-func nsDHCP(u: url.URL, server: String): nsSchemeResult {
+func nsDHCP(_: url.URL, server: String): nsSchemeResult {
     var addr = server // dhcp://some special notation cannot be parsed by url
     if (server.startsWith("dhcp://")) {
         addr = server["dhcp://".size..server.size]

@@ -44,7 +44,7 @@ class proxyDialer <: constant.Dialer {
         return conn
     }
 
-    public func ListenPacket(ctx: context.Context, network: String, address: String, rAddrPort: netip.AddrPort): net.PacketConn {
+    public func ListenPacket(ctx: context.Context, network: String, _: String, rAddrPort: netip.AddrPort): net.PacketConn {
         if (!network.startsWith("udp")) {
             throw IllegalArgumentException("proxyDialer only support udp network, but got: ${network}")
         }

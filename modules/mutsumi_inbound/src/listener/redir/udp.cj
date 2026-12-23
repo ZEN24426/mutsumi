@@ -7,7 +7,7 @@ package mutsumi_inbound.listener.redir
 //   - 回包 socket 以 IP_TRANSPARENT bind 到原目的地址，从该地址发给客户端。
 // 仅 IPv4；IPv6 透明 UDP 暂未实现。
 
-import std.collection.{ArrayList, HashMap}
+import std.collection.{HashMap}
 import std.convert.*
 import std.sync.Mutex
 
@@ -179,7 +179,7 @@ class TproxyUdpPacket <: constant.UDPPacket {
         return this.payload
     }
 
-    public func WriteBack(b: Array<Byte>, addr: net.Addr): (Int64, Option<Exception>) {
+    public func WriteBack(b: Array<Byte>, _: net.Addr): (Int64, Option<Exception>) {
         this.reply(b)
         return (b.size, None)
     }
@@ -366,7 +366,7 @@ public class UdpListener <: constant.Listener {
             let (dstIp, dstPort) = dstOpt.getOrThrow()
             let clientIp = saIp(name)
             let clientPort = saPort(name)
-            let clientKey = "${ipText(clientIp)}:${clientPort}"
+            let _ = "${ipText(clientIp)}:${clientPort}"
             let dstKey = "${ipText(dstIp)}:${dstPort}"
             let size = Int64(n)
             let payload = Array<Byte>(size, repeat: 0)

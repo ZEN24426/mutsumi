@@ -156,7 +156,7 @@ public class MatchRule <: constant.Rule {
         return constant.RuleType.MATCH
     }
 
-    public func Match(metadata: constant.Metadata, helper: constant.RuleMatchHelper): (Bool, String) {
+    public func Match(_: constant.Metadata, _: constant.RuleMatchHelper): (Bool, String) {
         return (true, adapterV)
     }
 

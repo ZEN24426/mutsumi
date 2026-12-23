@@ -3,9 +3,8 @@ package mutsumi_proto.transport.ssh
 // SSH KEX 基础：SSH wire 编码、SHA256/HKDF 派生（X25519 已提到 common/crypto/x25519.cj）。
 // 对照 golang.org/x/crypto/ssh 的 curve25519-sha256 与 RFC 4253 7.2 密钥派生。
 
-import std.collection.ArrayList
 
-import mutsumi_base.common.crypto.{SHA256, x25519Keypair, x25519Shared}
+import mutsumi_base.common.crypto.{SHA256}
 
 public func sshString(b: Array<Byte>): Array<Byte> {
     let out = Array<Byte>(4 + b.size, repeat: 0)

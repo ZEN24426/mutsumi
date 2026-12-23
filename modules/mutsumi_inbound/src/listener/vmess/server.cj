@@ -294,7 +294,7 @@ public func HandleConn(l: Listener, conn0: net.Conn, tunnel: constant.Tunnel,
     // TLS 网关（上游 tls.NewListener 包装的等价内联实现）
     match (tlsConfig) {
         case Some(cfg) =>
-            let (sOpt, serr) = tls.Server(conn, cfg)
+            let (sOpt, _) = tls.Server(conn, cfg)
             match (sOpt) {
                 case Some(s) =>
                     conn = s

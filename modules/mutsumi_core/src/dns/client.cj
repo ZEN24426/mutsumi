@@ -159,7 +159,7 @@ public class Client <: DnsClient {
 
 // exchangeTcpStreamRead TCP 侧读回半程（帧已写出后）：2 字节长度帧 + Unpack。
 // Client（tcp schema）与 dnsOverTLS（连接复用）共用（第三十四批提取）。
-func exchangeTcpStreamRead(conn: net.Conn, m: dnsmsg.Msg): (Option<dnsmsg.Msg>, Option<Exception>) {
+func exchangeTcpStreamRead(conn: net.Conn, _: dnsmsg.Msg): (Option<dnsmsg.Msg>, Option<Exception>) {
     // TCP：2 字节长度帧
     let lbuf = Array<UInt8>(2, repeat: 0)
     let (_, ferr) = io.ReadFull(conn, lbuf, 0, 2)
@@ -189,7 +189,7 @@ public func NewClient(
     addr: String,
     r: Option<resolver.Resolver>,
     netType: String,
-    params: HashMap<String, String>,
+    _: HashMap<String, String>,
     proxyAdapter: Option<constant.ProxyAdapter>,
     proxyName: String,
 ): Client {

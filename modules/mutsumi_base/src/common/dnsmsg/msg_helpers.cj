@@ -207,33 +207,7 @@ func packUint32(i: UInt32, msg: Array<UInt8>, off: Int64): Int64 {
     return off + 4
 }
 
-func packUint48(i: UInt64, msg: Array<UInt8>, off: Int64): Int64 {
-    if (off + 6 > msg.size) {
-        throw ErrBuf()
-    }
-    msg[off] = UInt8((i >> 40) & 0xFF)
-    msg[off + 1] = UInt8((i >> 32) & 0xFF)
-    msg[off + 2] = UInt8((i >> 24) & 0xFF)
-    msg[off + 3] = UInt8((i >> 16) & 0xFF)
-    msg[off + 4] = UInt8((i >> 8) & 0xFF)
-    msg[off + 5] = UInt8(i & 0xFF)
-    return off + 6
-}
 
-func packUint64(i: UInt64, msg: Array<UInt8>, off: Int64): Int64 {
-    if (off + 8 > msg.size) {
-        throw ErrBuf()
-    }
-    msg[off] = UInt8((i >> 56) & 0xFF)
-    msg[off + 1] = UInt8((i >> 48) & 0xFF)
-    msg[off + 2] = UInt8((i >> 40) & 0xFF)
-    msg[off + 3] = UInt8((i >> 32) & 0xFF)
-    msg[off + 4] = UInt8((i >> 24) & 0xFF)
-    msg[off + 5] = UInt8((i >> 16) & 0xFF)
-    msg[off + 6] = UInt8((i >> 8) & 0xFF)
-    msg[off + 7] = UInt8(i & 0xFF)
-    return off + 8
-}
 
 func unpackUint8(msg: Array<UInt8>, off: Int64): (UInt8, Int64) {
     if (off + 1 > msg.size) {
@@ -261,27 +235,7 @@ func unpackUint32(msg: Array<UInt8>, off: Int64): (UInt32, Int64) {
     return (v, off + 4)
 }
 
-func unpackUint48(msg: Array<UInt8>, off: Int64): (UInt64, Int64) {
-    if (off + 6 > msg.size) {
-        throw ErrBuf()
-    }
-    var v: UInt64 = 0
-    for (i in 0..6) {
-        v = (v << 8) | UInt64(msg[off + i])
-    }
-    return (v, off + 6)
-}
 
-func unpackUint64(msg: Array<UInt8>, off: Int64): (UInt64, Int64) {
-    if (off + 8 > msg.size) {
-        throw ErrBuf()
-    }
-    var v: UInt64 = 0
-    for (i in 0..8) {
-        v = (v << 8) | UInt64(msg[off + i])
-    }
-    return (v, off + 8)
-}
 
 // ---------------------------------------------------------------------------
 // 长度计算辅助

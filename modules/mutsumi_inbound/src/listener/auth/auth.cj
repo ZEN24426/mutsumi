@@ -48,7 +48,7 @@ class NilAuthStore <: constant.AuthStore {
         return None
     }
 
-    public func SetAuthenticator(authenticator: Option<constant.Authenticator>): Unit {
+    public func SetAuthenticator(_: Option<constant.Authenticator>): Unit {
     }
 }
 

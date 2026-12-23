@@ -26,7 +26,6 @@ import mutsumi_base.common.io
 import mutsumi_base.common.net
 import mutsumi_base.common.utils
 import mutsumi_core.component.http2
-import mutsumi_core.component.resolver
 import mutsumi_core.component.tls
 import mutsumi_contract.constant
 import mutsumi_inbound.listener.config as LC
@@ -242,7 +241,7 @@ public func HandleConn(l: Listener, conn0: net.Conn, tunnel: constant.Tunnel,
     // TLS 网关（上游 tls.NewListener 包装的等价内联实现）
     match (tlsConfig) {
         case Some(cfg) =>
-            let (sOpt, serr) = tls.Server(conn, cfg)
+            let (sOpt, _) = tls.Server(conn, cfg)
             match (sOpt) {
                 case Some(s) =>
                     conn = s
@@ -306,7 +305,7 @@ func handleAuthenticated(l: Listener, connIn: net.Conn, tunnel: constant.Tunnel,
 }
 
 // handleConn 对照 Go Listener.handleConn：命令分发（TCP/UDP；Mux [-]）。
-func handleConn(l: Listener, conn: net.Conn, tunnel: constant.Tunnel,
+func handleConn(_: Listener, conn: net.Conn, tunnel: constant.Tunnel,
     user: String, additions: Array<inbound.Addition>): Unit {
     // 命令字节
     let cmdBuf = Array<Byte>(1, repeat: 0)

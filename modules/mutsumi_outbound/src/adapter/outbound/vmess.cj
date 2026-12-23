@@ -194,7 +194,7 @@ public class Vmess <: Base {
     }
 
     // StreamConnContext implements C.ProxyAdapter
-    public func StreamConnContext(ctx: context.Context, c: net.Conn,
+    public func StreamConnContext(_: context.Context, c: net.Conn,
         metadata: constant.Metadata): (net.Conn, Option<Exception>) {
         let (conn, terr) = transportWrap(c)
         if (terr.isSome()) {

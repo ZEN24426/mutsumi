@@ -120,13 +120,13 @@ public class TuicServerConn <: cnet.Conn {
         return this.remoteV
     }
 
-    public func SetDeadline(t: Int64): Unit {
+    public func SetDeadline(_: Int64): Unit {
     }
 
-    public func SetReadDeadline(t: Int64): Unit {
+    public func SetReadDeadline(_: Int64): Unit {
     }
 
-    public func SetWriteDeadline(t: Int64): Unit {
+    public func SetWriteDeadline(_: Int64): Unit {
     }
 }
 
@@ -292,22 +292,6 @@ public class TuicServerSession {
         }
     }
 
-    private func readStreamAll(id: Int64, timeoutMs: Int64): Array<Byte> {
-        let buf = ArrayList<Byte>()
-        let deadline = DateTime.now().toUnixTimeStamp().toMilliseconds() + timeoutMs
-        while (DateTime.now().toUnixTimeStamp().toMilliseconds() < deadline && !conn.IsClosed()) {
-            if (let Some(d) <- conn.ReadStream(id)) {
-                if (d.size == 0) { break }
-                for (b in d) { buf.add(b) }
-                if (buf.size >= 50) { break }
-            } else if (conn.StreamFin(id)) {
-                break
-            } else {
-                sleep(Duration.millisecond * 2)
-            }
-        }
-        return buf.toArray()
-    }
 
     private func readUniStream(id: Int64): Array<Byte> {
         let buf = ArrayList<Byte>()

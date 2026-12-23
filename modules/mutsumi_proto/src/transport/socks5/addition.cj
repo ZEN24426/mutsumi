@@ -71,5 +71,5 @@ public func WithDSCP(dscp: UInt8): Addition {
     }
 }
 
-public func Placeholder(metadata: constant.Metadata): Unit {
+public func Placeholder(_: constant.Metadata): Unit {
 }

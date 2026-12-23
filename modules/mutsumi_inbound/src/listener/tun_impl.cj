@@ -510,7 +510,7 @@ func startEngine(io: tun.TunIO, tunnel: constant.Tunnel, policy: Option<tun.TunP
         tunnel.HandleUDPPacket(pkt, md)
     }
     let tcpP = tun.TcpRouteProxy(tcpHandler, writer)
-    let udpTimeout = if (let Some(p) <- policy) { p.UdpTimeoutMs } else { tun.DefaultUdpTimeoutSec * 1000 }
+    let _ = if (let Some(p) <- policy) { p.UdpTimeoutMs } else { tun.DefaultUdpTimeoutSec * 1000 }
     let udpP = tun.UdpRouteProxy(udpHandler, writer)
     let eng = tun.TunEngine(io, { u: tun.UdpDatagram =>
         let _ = u

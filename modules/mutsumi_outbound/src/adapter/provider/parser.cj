@@ -79,8 +79,8 @@ public func ParseProxyProvider(name: String, mapping: HashMap<String, Any>, tunn
     // 真 YAML 路径下嵌套块是 OrderedMap（UnmarshalOrderedWithPos 保序产物），硬 `is HashMap`
     // 恒 false ⇒ 拦截从不触发，override-expr 被 overrideSchema 当未知键静默忽略（#36 同根第二缺口）。
     let ovRaw = mapping.get("override")
-    if (ovRaw.isSome() && utils.IsAnyMap(ovRaw.getOrThrow())
-        && utils.AnyMapContains(ovRaw.getOrThrow(), "override-expr")) {
+    if (ovRaw.isSome() && utils.IsAnyMap(ovRaw.getOrThrow()) &&
+        utils.AnyMapContains(ovRaw.getOrThrow(), "override-expr")) {
         throw UnsupportedException("override-expr not supported (expr engine not ported [-])")
     }
 

@@ -91,13 +91,13 @@ class Hy2NetConn <: net.Conn {
         return remote
     }
 
-    public func SetDeadline(t: Int64): Unit {
+    public func SetDeadline(_: Int64): Unit {
     }
 
-    public func SetReadDeadline(t: Int64): Unit {
+    public func SetReadDeadline(_: Int64): Unit {
     }
 
-    public func SetWriteDeadline(t: Int64): Unit {
+    public func SetWriteDeadline(_: Int64): Unit {
     }
 }
 
@@ -141,13 +141,13 @@ class Hy2PacketConn <: net.PacketConn {
         return local
     }
 
-    public func SetDeadline(t: Int64): Unit {
+    public func SetDeadline(_: Int64): Unit {
     }
 
-    public func SetReadDeadline(t: Int64): Unit {
+    public func SetReadDeadline(_: Int64): Unit {
     }
 
-    public func SetWriteDeadline(t: Int64): Unit {
+    public func SetWriteDeadline(_: Int64): Unit {
     }
 
     public func Close(): Unit {
@@ -273,7 +273,7 @@ public class Hysteria2 <: Base {
         }
     }
 
-    public func DialContext(ctx: context.Context, metadata: constant.Metadata): constant.Conn {
+    public func DialContext(_: context.Context, metadata: constant.Metadata): constant.Conn {
         let c = ensureClient()
         let hp = net.SplitHostPort(metadata.RemoteAddress())
         let connOpt = c.DialTCP(hp.Host, UInt16(Int64.parse(hp.Port)))
@@ -285,7 +285,7 @@ public class Hysteria2 <: Base {
         return NewConn(wrapped, this)
     }
 
-    public func ListenPacketContext(ctx: context.Context, metadata: constant.Metadata): constant.PacketConn {
+    public func ListenPacketContext(_: context.Context, _: constant.Metadata): constant.PacketConn {
         let c = ensureClient()
         let udpOpt = c.OpenUDP()
         if (udpOpt.isNone()) {

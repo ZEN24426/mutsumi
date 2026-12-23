@@ -117,9 +117,9 @@ public class Hysteria2ServerConn <: cnet.Conn {
         return remoteV
     }
 
-    public func SetDeadline(t: Int64): Unit {}
-    public func SetReadDeadline(t: Int64): Unit {}
-    public func SetWriteDeadline(t: Int64): Unit {}
+    public func SetDeadline(_: Int64): Unit {}
+    public func SetReadDeadline(_: Int64): Unit {}
+    public func SetWriteDeadline(_: Int64): Unit {}
 }
 
 public class Hysteria2ServerSession {
@@ -356,11 +356,7 @@ public class Hysteria2ServerSession {
         return true
     }
 
-    private func respondMasquerade(id: Int64, reqHeaders: Array<quic.H3Header>): Unit {
-        var path = "/"
-        for (h in reqHeaders) {
-            if (h.name == ":path") { path = h.value }
-        }
+    private func respondMasquerade(id: Int64, _: Array<quic.H3Header>): Unit {
         var status = "200"
         var location = ""
         var body = "<html><head><title>Welcome</title></head><body><h1>It works!</h1></body></html>"

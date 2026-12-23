@@ -19,7 +19,6 @@ import mutsumi_core.component.tls
 import mutsumi_contract.constant
 import mutsumi_inbound.listener.config as LC
 import mutsumi_inbound.listener.shadowtls as stlsListener
-import mutsumi_log.log
 import mutsumi_proto.transport.anytls as anytls
 import mutsumi_proto.transport.socks5
 import mutsumi_proto.transport.uot
@@ -317,7 +316,7 @@ func HandleConn(l: Listener, conn0: net.Conn, tunnel: constant.Tunnel,
     var conn = conn0
     match (tlsConfig) {
         case Some(cfg) =>
-            let (sOpt, serr) = tls.Server(conn, cfg)
+            let (sOpt, _) = tls.Server(conn, cfg)
             match (sOpt) {
                 case Some(s) =>
                     conn = s

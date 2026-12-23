@@ -596,7 +596,7 @@ private func parseRequest(r: io.Reader, remoteAddr: String): Option<Request> {
                 body.add(b)
             }
             // 尾部 CRLF
-            let (cr, crerr) = readHeaderLine(r)
+            let (_, crerr) = readHeaderLine(r)
             if (crerr.isSome()) {
                 return None
             }

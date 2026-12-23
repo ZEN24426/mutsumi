@@ -57,7 +57,7 @@ public class Socks5 <: Base {
     }
 
     // StreamConnContext implements C.ProxyAdapter
-    public func StreamConnContext(ctx: context.Context, c: net.Conn, metadata: constant.Metadata): (net.Conn, Option<Exception>) {
+    public func StreamConnContext(_: context.Context, c: net.Conn, metadata: constant.Metadata): (net.Conn, Option<Exception>) {
         let (conn, terr) = tlsWrap(c)
         if (terr.isSome()) {
             return (c, terr)

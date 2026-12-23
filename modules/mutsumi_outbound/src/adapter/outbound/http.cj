@@ -91,7 +91,7 @@ public class Http <: Base {
     }
 
     // shakeHand：发 CONNECT + 读响应状态行（对照 Go shakeHandContext）。
-    private func shakeHand(ctx: context.Context, c: net.Conn, metadata: constant.Metadata): Option<Exception> {
+    private func shakeHand(_: context.Context, c: net.Conn, metadata: constant.Metadata): Option<Exception> {
         let addr = metadata.RemoteAddress()
         var headerString = "CONNECT ${addr} HTTP/1.1\r\n"
         // tempHeaders：ArrayList 保序（Go map 迭代序随机，此处稳定序便于测试断言）

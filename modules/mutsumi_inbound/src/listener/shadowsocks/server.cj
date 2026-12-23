@@ -27,7 +27,6 @@ import mutsumi_base.common.io
 import mutsumi_base.common.net
 import mutsumi_contract.constant
 import mutsumi_inbound.listener.config as LC
-import mutsumi_log.log
 import mutsumi_proto.transport.socks5
 import mutsumi_proto.transport.shadowsocks as ss
 import mutsumi_proto.transport.simpleobfs as obfs
