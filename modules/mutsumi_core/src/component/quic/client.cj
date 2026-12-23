@@ -284,39 +284,45 @@ public class QuicClient {
 
     @OverflowWrapping
     func sendUdp(packet: Array<Byte>): Unit {
-        var wires = ArrayList<Array<Byte>>()
-        if (options.obfsPassword.size > 0) {
-            saltCounter += 1
-            let seed = ArrayList<Byte>()
-            let now = DateTime.now().toUnixTimeStamp().toMilliseconds()
-            var x = UInt64(now) ^ (saltCounter * 6364136223846793005)
-            var i: Int64 = 0
-            while (i < 64) {
-                x = x * 2862933555777941757 + 3037000493
-                seed.add(UInt8((x >> 29) & 0xff))
-                i += 1
-            }
-            if (options.obfsType == "gecko" && packet.size > 0 && (packet[0] & 0x80) != 0) {
-                geckoMsgId += 1
-                let fragments = GeckoFragment(packet, geckoMsgId, options.geckoMinPacket,
-                    options.geckoMaxPacket, 8, seed.toArray())
-                var fi: Int64 = 0
-                for (frag in fragments) {
-                    let saltInput = ArrayList<Byte>()
-                    for (b in seed.toArray()) {
-                        saltInput.add(b)
-                    }
-                    saltInput.add(UInt8(fi & 0xff))
-                    let salt = blake2b(saltInput.toArray(), 8)
-                    wires.add(SalamanderSeal(options.obfsPassword, frag, salt))
-                    fi += 1
+        if (options.obfsPassword.size == 0) {
+            if (let Some(s) <- sock) {
+                try {
+                    s.sendTo(serverAddr, packet)
+                } catch (e: Exception) {
+                    lastError = "udp send: ${e.message}"
                 }
-            } else {
-                let salt = blake2b(seed.toArray(), 8)
-                wires.add(SalamanderSeal(options.obfsPassword, packet, salt))
+            }
+            return
+        }
+        var wires = ArrayList<Array<Byte>>()
+        saltCounter += 1
+        let seed = ArrayList<Byte>()
+        let now = DateTime.now().toUnixTimeStamp().toMilliseconds()
+        var x = UInt64(now) ^ (saltCounter * 6364136223846793005)
+        var i: Int64 = 0
+        while (i < 64) {
+            x = x * 2862933555777941757 + 3037000493
+            seed.add(UInt8((x >> 29) & 0xff))
+            i += 1
+        }
+        if (options.obfsType == "gecko" && packet.size > 0 && (packet[0] & 0x80) != 0) {
+            geckoMsgId += 1
+            let fragments = GeckoFragment(packet, geckoMsgId, options.geckoMinPacket,
+                options.geckoMaxPacket, 8, seed.toArray())
+            var fi: Int64 = 0
+            for (frag in fragments) {
+                let saltInput = ArrayList<Byte>()
+                for (b in seed.toArray()) {
+                    saltInput.add(b)
+                }
+                saltInput.add(UInt8(fi & 0xff))
+                let salt = blake2b(saltInput.toArray(), 8)
+                wires.add(SalamanderSeal(options.obfsPassword, frag, salt))
+                fi += 1
             }
         } else {
-            wires.add(packet)
+            let salt = blake2b(seed.toArray(), 8)
+            wires.add(SalamanderSeal(options.obfsPassword, packet, salt))
         }
         if (let Some(s) <- sock) {
             try {
@@ -423,11 +429,7 @@ public class QuicClient {
     // receiveFrom 会覆写前面已收的数据报。
     private func copyBytes(v: Array<Byte>): Array<Byte> {
         let out = Array<Byte>(Int64(v.size), repeat: 0)
-        var i: Int64 = 0
-        while (i < Int64(v.size)) {
-            out[i] = v[i]
-            i += 1
-        }
+        out[0..Int64(v.size)] = v[0..Int64(v.size)]
         return out
     }
 

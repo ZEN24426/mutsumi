@@ -197,9 +197,15 @@ public class QuicServerListener {
         let sOpt = sock
         lock.unlock()
         if (let Some(s) <- sOpt) {
+            if (options.obfsPassword.size == 0) {
+                try {
+                    s.sendTo(addr, data)
+                } catch (_: Exception) {
+                }
+                return
+            }
             var wires = ArrayList<Array<Byte>>()
             try {
-            if (options.obfsPassword.size > 0) {
                 lock.lock()
                 saltCounter += 1
                 let cnt = saltCounter
@@ -230,9 +236,6 @@ public class QuicServerListener {
                     let salt = blake2b(seed.toArray(), 8)
                     wires.add(SrvSalamanderSeal(options.obfsPassword, data, salt))
                 }
-            } else {
-                wires.add(data)
-            }
                 for (w in wires) {
                     s.sendTo(addr, w)
                 }
@@ -994,6 +997,7 @@ public class QuicServerConn {
         // 拆成多个包按序发出，避免拼出超长包在真实链路上吃 IP 分片。
         var taken: Int64 = 0
         var first = true
+        var inflight = inflightBytes()
         while (true) {
             let pb = PacketBuf(QuicMaxPacketBytes)
             var hasAck = false
@@ -1015,8 +1019,11 @@ public class QuicServerConn {
                 hasData = true
             }
             let refs = ArrayList<SrvSentRef>()
+            var streamAdded = false
             if (level == 2) {
-                hasData = packStreams(pb, hasData, refs)
+                let (h2, a2) = packStreams(pb, hasData, refs, congestion.cwnd - inflight)
+                hasData = h2
+                streamAdded = a2
             }
             if (pb.size() == 0) { break }
             if (level == 0) {
@@ -1043,6 +1050,7 @@ public class QuicServerConn {
             if (eliciting) {
                 space.sent.add(pn, SentPacket(pn, NowUs(), true,
                     packet.size, frames))
+                inflight += packet.size
                 if (level == 2 && refs.size > 0) {
                     sentRefs.add(pn, refs)
                 }
@@ -1054,7 +1062,7 @@ public class QuicServerConn {
                 ackElicitingCount = 0
             }
             first = false
-            if (taken >= Int64(queue.size)) { break }
+            if (taken >= Int64(queue.size) && !streamAdded) { break }
         }
         // 只摘掉已装进包的帧；本轮没装下的留在队列里等下一次 sendPending。
         dropQueued(queue, taken)
@@ -1095,9 +1103,9 @@ public class QuicServerConn {
     }
 
     private func packStreams(pb: PacketBuf, hadData: Bool,
-        refs: ArrayList<SrvSentRef>): Bool {
+        refs: ArrayList<SrvSentRef>, cwndLeft: Int64): (Bool, Bool) {
         var any = hadData
-        let cwndLeft = congestion.cwnd - inflightBytes()
+        var added = false
         let pickId = selectStream()
         for ((id, st) in streams) {
             if (st.closed || id != pickId) { continue }
@@ -1166,6 +1174,7 @@ public class QuicServerConn {
                     Array<Byte>(0, repeat: 0)
                 }
                 pb.putAll(chunk)
+                added = true
                 if (isNew) {
                     st.sendOffset += take
                     st.sent += take
@@ -1194,7 +1203,7 @@ public class QuicServerConn {
                 if (fin) { break }
             }
         }
-        return any
+        return (any, added)
     }
 
     // 把指定的在途包按 offset 重新排进各流的 sendQueue（丢包恢复与 PTO 探测共用）。
