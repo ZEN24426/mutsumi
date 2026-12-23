@@ -15,6 +15,7 @@ public class Wakeup {
     private let mon: MultiConditionMonitor = MultiConditionMonitor()
     private let cid: ConditionID
     private var seq: Int64 = 0
+    private var seen: Int64 = 0
 
     public init() {
         mon.lock()
@@ -33,6 +34,15 @@ public class Wakeup {
 
     public func wait(timeout: Duration): Unit {
         mon.lock()
+        // seq 必须被读，否则它只是自增的哑计数器：signal 落在「调用方查完队列」与「进入 wait」
+        // 之间时事件丢失，等待方一律睡满 timeout——实测 hy2 UDP 读侧 64B-w64 因此恒定多花
+        // 2~3ms（每级 WaitRecv 都吃一份）。比对世代号即可把这类丢唤醒变成不睡。
+        // 多等待者共享一个 credit，最坏退化成原行为（睡满 timeout），不会更差。
+        if (seq != seen) {
+            seen = seq
+            mon.unlock()
+            return
+        }
         mon.wait(cid, timeout: timeout)
         mon.unlock()
     }

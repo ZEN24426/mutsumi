@@ -211,6 +211,12 @@ public class Hysteria2UDPConn {
         return None
     }
 
+    // WaitRecv：等下一个 QUIC 收包事件，取代读侧的固定睡眠轮询。
+    // 只等不取——取包仍走 Receive()，故不会把别的会话的回包抽干。
+    public func WaitRecv(timeout: Duration): Unit {
+        client.WaitRecv(timeout)
+    }
+
     // Close：注销会话收件箱，之后的迟到回包直接丢弃。
     public func Close(): Unit {
         client.dropUDP(sessionId)
@@ -387,6 +393,16 @@ public class Hysteria2Client {
     public func Poll(): Unit {
         if (let Some(q) <- getQuic()) {
             q.Poll()
+        }
+    }
+
+    // WaitRecv：让读侧阻塞到下一个收包事件，最多睡 timeout。
+    // 连接已回收时没有事件可等，退化为睡满 timeout——否则会退化成不睡眠的空转。
+    public func WaitRecv(timeout: Duration): Unit {
+        if (let Some(q) <- getQuic()) {
+            q.WaitRecv(timeout)
+        } else {
+            sleep(timeout)
         }
     }
 

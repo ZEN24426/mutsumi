@@ -111,8 +111,11 @@ class Hy2PacketConn <: net.PacketConn {
     }
 
     public func ReadFrom(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, net.Addr, Option<Exception>) {
-        var tries = 0
-        while (tries < 500) {
+        // 旧写法每轮固定 sleep 10ms：一个回包就要吃掉一个 10ms 量子，实测 hy2 UDP
+        // p50 被钉在 23.8~26.2ms（同一隧道形态的 ss 只有 1.59ms），w256 突发下排空
+        // 不及时还被计入丢包。改为等 QUIC 收包事件、2ms 兜底，整体仍保持 5s 读超时。
+        let deadline = DateTime.now().toUnixTimeStamp().toMilliseconds() + 5000
+        while (DateTime.now().toUnixTimeStamp().toMilliseconds() < deadline) {
             if (let Some(packet) <- inner.Receive()) {
                 let (addr, data) = packet
                 let n = min(Int64(data.size), length)
@@ -121,8 +124,7 @@ class Hy2PacketConn <: net.PacketConn {
                 }
                 return (n, Hy2Addr(addr), None)
             }
-            tries += 1
-            sleep(Duration.millisecond * 10)
+            inner.WaitRecv(Duration.millisecond * 2)
         }
         return (0, local, Some(net.NetTimeoutException("hysteria2 udp timeout")))
     }
