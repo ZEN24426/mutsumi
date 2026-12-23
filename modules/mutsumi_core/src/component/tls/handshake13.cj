@@ -118,7 +118,12 @@ public class Tls13Conn <: net.Conn {
     private let asm = MessageAssembler()
     private let tr = Transcript()
     private let tmp = Array<Byte>(16384, repeat: 0)
-    private let pending = ArrayList<Byte>()
+    // 应用数据待交付区：不拷贝，直接指向读方向记录层 scratch.plain 的别名，
+    // 由 [appStart, appEnd) 标出尚未交付的区间。只有在上一条记录的应用数据全部
+    // 交付之后 Read 才会去读下一条记录，所以解码覆写 scratch.plain 不会踩到未消费数据。
+    private var appBuf: Array<Byte> = Array<Byte>(0, repeat: 0)
+    private var appStart: Int64 = 0
+    private var appEnd: Int64 = 0
 
     private var phase = PHASE_PLAIN
     private var layer: Option<RecordLayer> = None
@@ -183,10 +188,14 @@ public class Tls13Conn <: net.Conn {
 
     // ---- 传输：记录 -> 消息 ----
 
+    func appPending(): Int64 {
+        appEnd - appStart
+    }
+
     /// 读一条完整记录（跨 TCP 读拼接）。EOF/错误返回 None，原因见 lastError。
     func readRecord(): Option<Array<Byte>> {
         while (true) {
-            match (scanner.next()) {
+            match (scanner.nextView()) {
                 case Some(rec) => return Some(rec)
                 case None =>
                     if (closed) {
@@ -204,17 +213,25 @@ public class Tls13Conn <: net.Conn {
                         cfg.lastError = "unexpected EOF while reading records"
                         return None
                     }
-                    scanner.feed(Array<Byte>(n, { i => tmp[i] }))
+                    // tmp[0..n] 是零成本别名视图，scanner.feed 内部是区间赋值拷贝
+                    scanner.feed(tmp[0..n])
             }
         }
         None
     }
 
     func writeAll(data: Array<Byte>): Bool {
-        var off: Int64 = 0
-        while (off < data.size) {
-            let at = off
-            let (n, e) = inner.Write(data, at, data.size - at)
+        writeAllFrom(data, 0, Int64(data.size))
+    }
+
+    /// writeAll 的区间版本：记录层现在把密文写进每方向复用的 wire 缓冲，
+    /// 只需要交出有效长度即可，不必再为每次 Write 拷一份等长的 wire 数组。
+    func writeAllFrom(data: Array<Byte>, off: Int64, len: Int64): Bool {
+        var at = off
+        let end = off + len
+        while (at < end) {
+            let from = at
+            let (n, e) = inner.Write(data, from, end - at)
             match (e) {
                 case Some(ex) =>
                     cfg.lastError = "write: ${ex.message}"
@@ -225,7 +242,7 @@ public class Tls13Conn <: net.Conn {
                 cfg.lastError = "write made no progress"
                 return false
             }
-            off = off + n
+            at = at + n
         }
         true
     }
@@ -254,8 +271,7 @@ public class Tls13Conn <: net.Conn {
             if (ctype != CT_HANDSHAKE) {
                 return fail("unexpected plaintext record type ${ctype}")
             }
-            asm.feed(Array<Byte>(rec.size - RECORD_HEADER_LEN,
-                { i => rec[RECORD_HEADER_LEN + i] }))
+            asm.feed(rec[RECORD_HEADER_LEN..rec.size])
             return true
         }
         if (ctype != PROTECTED_CONTENT_TYPE && ctype != CT_HANDSHAKE) {
@@ -264,9 +280,12 @@ public class Tls13Conn <: net.Conn {
         match (layer) {
             case None => fail("no traffic keys installed")
             case Some(l) =>
-                match (l.open(rec)) {
+                // 就地解封：明文留在读方向 scratch.plain（别名，不分配），
+                // 只有 content-type 之前的有效载荷是 payload。
+                match (l.openFrom(rec, 0, Int64(rec.size))) {
                     case None => fail("AEAD open failed (bad record MAC or sequence drift)")
-                    case Some((innerType, payload)) =>
+                    case Some((innerType, pn)) =>
+                        let payload = l.readPlain()[0..pn]
                         if (innerType == CT_HANDSHAKE) {
                             asm.feed(payload)
                             true
@@ -276,8 +295,10 @@ public class Tls13Conn <: net.Conn {
                             if (phase != PHASE_APP) {
                                 return fail("application data before handshake completion")
                             }
-                            for (b in payload) {
-                                pending.add(b)
+                            if (pn > 0) {
+                                appBuf = l.readPlain()
+                                appStart = 0
+                                appEnd = pn
                             }
                             true
                         } else {
@@ -300,7 +321,7 @@ public class Tls13Conn <: net.Conn {
             // 读到应用数据就该把控制权交回 Read()：否则 Read 的循环会卡在
             // "等下一条握手消息"上，把已经到手的数据连同 20 秒超时一起吞掉
             // （REALITY 实测：服务端回显先到，客户端却只会往下读记录）。
-            if (pending.size > 0) {
+            if (appPending() > 0) {
                 return None
             }
             match (asm.next()) {
@@ -855,7 +876,7 @@ public class Tls13Conn <: net.Conn {
         if (phase != PHASE_APP) {
             return (0, Some(Exception("tls13: read before handshake completion")))
         }
-        while (pending.size == 0) {
+        while (appPending() == 0) {
             match (nextMessage()) {
                 case Some((t, body)) =>
                     if (t == HS_NEW_SESSION_TICKET) {
@@ -876,7 +897,7 @@ public class Tls13Conn <: net.Conn {
                         return (0, Some(Exception("tls13: unexpected post-handshake message ${t}")))
                     }
                 case None =>
-                    if (pending.size > 0) {
+                    if (appPending() > 0) {
                         // nextMessage 是因为收到应用数据才停的，不是错误
                         continue
                     }
@@ -888,14 +909,13 @@ public class Tls13Conn <: net.Conn {
                     return (0, Some(Exception("tls13: ${err}")))
             }
         }
-        let arr = pending.toArray()
-        let n = if (arr.size < length) { arr.size } else { length }
-        for (i in 0..n) {
-            buffer[offset + i] = arr[i]
-        }
-        pending.clear()
-        for (i in n..arr.size) {
-            pending.add(arr[i])
+        let avail = appPending()
+        let n = if (avail < length) { avail } else { length }
+        buffer[offset..(offset + n)] = appBuf[appStart..(appStart + n)]
+        appStart = appStart + n
+        if (appStart == appEnd) {
+            appStart = 0
+            appEnd = 0
         }
         (Int64(n), None)
     }
@@ -933,16 +953,14 @@ public class Tls13Conn <: net.Conn {
         match (layer) {
             case None => (0, Some(Exception("tls13: no application keys")))
             case Some(l) =>
-                let from = offset
-                let payload = Array<Byte>(length, { i => buffer[from + i] })
                 // RFC 8446 §5.1 的单条记录明文上限是 16384：即使没配 max-fragment-size
                 // 也必须按 16384 切，否则大写入会发出一条约 32KB 的非法记录，
                 // 服务端直接回 alert 并 reset（实测如此）。
                 let cap = if (cfg.maxFragment > 0) { cfg.maxFragment } else { MAX_PLAINTEXT }
-                let wire = sealFragments(l.write.aead(), l.write.iv, l.write.seq, CT_APP_DATA,
-                    payload, cap)
-                l.write.seq = l.write.seq + 1 + (payload.size - 1) / cap
-                if (writeAll(wire)) {
+                // 就地分片封装进写方向复用缓冲：旧写法先 Array<Byte>(length) 拷一份明文，
+                // 再让记录层每帧各拷一轮；现在只剩记录层组装 inner 的那一次。
+                let (wire, wn) = l.write.sealWire(CT_APP_DATA, buffer, offset, length, cap)
+                if (writeAllFrom(wire, 0, wn)) {
                     (Int64(length), None)
                 } else {
                     (0, Some(Exception("tls13: ${cfg.lastError}")))
