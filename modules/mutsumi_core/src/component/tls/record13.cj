@@ -392,6 +392,27 @@ public class RecordScanner {
         }
     }
 
+    /// next() 的零拷贝版本：返回的是内部缓冲的**别名视图**（仓颉切片语义），
+    /// 只在下一次 feed/nextView 之前有效。调用方必须在返回后立即消费完（解密/追加），
+    /// 不得跨读持有——命令层（handshake13/server13）的 feedRecord 都满足该约束。
+    public func nextView(): Option<Array<Byte>> {
+        match (peekLength()) {
+            case Some(total) =>
+                if (total > end - start) {
+                    None
+                } else {
+                    let v = buf[start..(start + total)]
+                    start = start + total
+                    if (start == end) {
+                        start = 0
+                        end = 0
+                    }
+                    Some(v)
+                }
+            case None => None
+        }
+    }
+
     /// 保留前 keep 字节、丢掉其余（REALITY 把"多出来的字节"退回给伪 HTTP 响应体时用）。
     public func truncate(keep: Int64): Unit {
         let live = end - start

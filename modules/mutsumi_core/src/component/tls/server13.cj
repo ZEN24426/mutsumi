@@ -109,7 +109,10 @@ public class Tls13ServerConn <: net.Conn {
     private let asm = MessageAssembler()
     private let tr = Transcript()
     private let tmp = Array<Byte>(16384, repeat: 0)
-    private let pending = ArrayList<Byte>()
+    // 应用数据待交付区：同 Tls13Conn，直接指向读方向记录层 scratch.plain 的别名。
+    private var appBuf: Array<Byte> = Array<Byte>(0, repeat: 0)
+    private var appStart: Int64 = 0
+    private var appEnd: Int64 = 0
     private let flight = ArrayList<Byte>()
 
     /// 握手段与主密钥段各一个 RecordLayer（同一对象两个方向，序号各自计）。
@@ -171,9 +174,13 @@ public class Tls13ServerConn <: net.Conn {
 
     // ---- 传输：记录 -> 消息 ----
 
+    func appPending(): Int64 {
+        appEnd - appStart
+    }
+
     func readRecord(): Option<Array<Byte>> {
         while (true) {
-            match (scanner.next()) {
+            match (scanner.nextView()) {
                 case Some(rec) => return Some(rec)
                 case None =>
                     if (closed) {
@@ -191,7 +198,8 @@ public class Tls13ServerConn <: net.Conn {
                         cfg.lastError = "unexpected EOF while reading records"
                         return None
                     }
-                    scanner.feed(Array<Byte>(n, { i => tmp[i] }))
+                    // tmp[0..n] 是零成本别名视图，scanner.feed 内部是区间赋值拷贝
+                    scanner.feed(tmp[0..n])
             }
         }
         None
@@ -236,8 +244,7 @@ public class Tls13ServerConn <: net.Conn {
             if (ctype != CT_HANDSHAKE) {
                 return fail("unexpected plaintext record type ${ctype}")
             }
-            asm.feed(Array<Byte>(rec.size - RECORD_HEADER_LEN,
-                { i => rec[RECORD_HEADER_LEN + i] }))
+            asm.feed(rec[RECORD_HEADER_LEN..rec.size])
             return true
         }
         if (ctype != PROTECTED_CONTENT_TYPE && ctype != CT_HANDSHAKE) {
@@ -246,9 +253,11 @@ public class Tls13ServerConn <: net.Conn {
         match (rLayer) {
             case None => fail("no read keys installed")
             case Some(l) =>
-                match (l.open(rec)) {
+                // 就地解封：明文留在读方向 scratch.plain（别名，不分配）。
+                match (l.openFrom(rec, 0, Int64(rec.size))) {
                     case None => fail("AEAD open failed (bad record MAC or sequence drift)")
-                    case Some((innerType, payload)) =>
+                    case Some((innerType, pn)) =>
+                        let payload = l.readPlain()[0..pn]
                         if (innerType == CT_HANDSHAKE) {
                             asm.feed(payload)
                             true
@@ -260,8 +269,10 @@ public class Tls13ServerConn <: net.Conn {
                             }
                             // openRecord 只把"内容类型之后的零"当 padding 丢弃，
                             // 载荷里的 0x00 原样保留（对照 Go unprotect 的 plaintext[:i-1]）。
-                            for (b in payload) {
-                                pending.add(b)
+                            if (pn > 0) {
+                                appBuf = l.readPlain()
+                                appStart = 0
+                                appEnd = pn
                             }
                             true
                         } else {
@@ -282,7 +293,7 @@ public class Tls13ServerConn <: net.Conn {
     /// 读到应用数据就把控制权交回 Read()（同 Tls13Conn 的理由）。
     public func nextMessage(): Option<(Int64, Array<Byte>)> {
         while (true) {
-            if (pending.size > 0) {
+            if (appPending() > 0) {
                 return None
             }
             match (asm.next()) {
@@ -852,7 +863,7 @@ public class Tls13ServerConn <: net.Conn {
         if (!appDone) {
             return (0, Some(Exception("tls13-server: read before handshake completion")))
         }
-        while (pending.size == 0) {
+        while (appPending() == 0) {
             match (nextMessage()) {
                 case Some((t, body)) =>
                     if (t == HS_KEY_UPDATE) {
@@ -871,7 +882,7 @@ public class Tls13ServerConn <: net.Conn {
                         return (0, Some(Exception("tls13-server: unexpected post-handshake message ${t}")))
                     }
                 case None =>
-                    if (pending.size > 0) {
+                    if (appPending() > 0) {
                         continue
                     }
                     let err = cfg.lastError
@@ -882,14 +893,13 @@ public class Tls13ServerConn <: net.Conn {
                     return (0, Some(Exception("tls13-server: ${err}")))
             }
         }
-        let arr = pending.toArray()
-        let n = if (arr.size < length) { arr.size } else { length }
-        for (i in 0..n) {
-            buffer[offset + i] = arr[i]
-        }
-        pending.clear()
-        for (i in n..arr.size) {
-            pending.add(arr[i])
+        let avail = appPending()
+        let n = if (avail < length) { avail } else { length }
+        buffer[offset..(offset + n)] = appBuf[appStart..(appStart + n)]
+        appStart = appStart + n
+        if (appStart == appEnd) {
+            appStart = 0
+            appEnd = 0
         }
         (Int64(n), None)
     }
