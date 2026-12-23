@@ -26,9 +26,81 @@ import mutsumi_base.common.crypto.hkdfSHA1
 import mutsumi_base.common.io
 import mutsumi_base.common.net
 
+@C
+foreign func EVP_sha1(): CPointer<Unit>
+
+@C
+foreign func HMAC(md: CPointer<Unit>, key: CPointer<UInt8>, keyLen: Int32,
+    data: CPointer<UInt8>, dataLen: UIntNative, out: CPointer<UInt8>,
+    outLen: CPointer<UInt32>): CPointer<UInt8>
+
+func hmacSha1Raw(key: Array<Byte>, data: Array<Byte>): Option<Array<Byte>> {
+    let md = unsafe { EVP_sha1() }
+    if (md.isNull()) {
+        return None
+    }
+    let out = Array<Byte>(20, repeat: 0)
+    let hk = unsafe { acquireArrayRawData(key) }
+    let hd = unsafe { acquireArrayRawData(data) }
+    let ho = unsafe { acquireArrayRawData(out) }
+    let r = unsafe {
+        HMAC(md, hk.pointer, Int32(key.size), hd.pointer, UIntNative(data.size),
+            ho.pointer, CPointer<UInt32>())
+    }
+    unsafe {
+        releaseArrayRawData(ho)
+        releaseArrayRawData(hd)
+        releaseArrayRawData(hk)
+    }
+    if (r.isNull()) {
+        return None
+    }
+    return Some(out)
+}
+
+// HKDF-SHA1 走 libcrypto 一次性 HMAC：UDP 每包都要派生子密钥，纯仓颉
+// SHA1/HMAC 每次分配 w[80] 与多个 64B pad 数组，是 AeadPack/Unpack 的主要固定开销。
+// 任何失败/超界都返回 None，由调用方回退到原 hkdfSHA1，语义保持一致。
+func hkdfSha1Fast(salt: Array<Byte>, ikm: Array<Byte>, info: Array<Byte>,
+    length: Int64): Option<Array<Byte>> {
+    if (length <= 0 || length > 255 * 20) {
+        return None
+    }
+    let saltUse = if (salt.size == 0) { Array<Byte>(20, repeat: 0) } else { salt }
+    let prk = match (hmacSha1Raw(saltUse, ikm)) {
+        case Some(v) => v
+        case None => return None
+    }
+    let out = Array<Byte>(length, repeat: 0)
+    var t = Array<Byte>(0, repeat: 0)
+    var written = Int64(0)
+    var counter = Int64(1)
+    let n = (length + 19) / 20
+    while (counter <= n) {
+        let msg = Array<Byte>(t.size + info.size + 1, repeat: 0)
+        msg[0..t.size] = t
+        msg[t.size..(t.size + info.size)] = info
+        msg[t.size + info.size] = UInt8(counter & 0xff)
+        t = match (hmacSha1Raw(prk, msg)) {
+            case Some(v) => v
+            case None => return None
+        }
+        let take = if (length - written < 20) { length - written } else { 20 }
+        for (j in 0..take) {
+            out[written + j] = t[j]
+        }
+        written += take
+        counter += 1
+    }
+    return Some(out)
+}
+
 // AeadPack/AeadUnpack/AeadWriter/AeadReader 共用的空 AAD（对照 Go 的 nil extra）。
 // 只读使用，且 EvpAead 在 aadLen==0 时整段跳过 Update，不会碰它的指针。
 let ssEmpty: Array<Byte> = Array<Byte>(0, repeat: 0)
+
+// UDP 每包固定的全零 nonce（AeadEvp 路径只读，共享一份，避免每包分配 12 字节小数组）。
+let ssZeroNonce: Array<Byte> = Array<Byte>(EvpAead.NonceLen, repeat: 0)
 
 // payloadSizeMask：单块明文上限（16K-1，对照 Go payloadSizeMask）。
 public let payloadSizeMask: Int64 = 0x3FFF
@@ -136,7 +208,10 @@ public class AeadMetaCipher <: AeadCipher {
 
     // 派生子密钥并挑引擎（Encrypter/Decrypter 在协议上就是同一个密钥）。
     private func build(salt: Array<Byte>): AEAD {
-        let subkey = hkdfSHA1(salt, psk, ssSubkeyInfo, psk.size)
+        let subkey = match (hkdfSha1Fast(salt, psk, ssSubkeyInfo, psk.size)) {
+            case Some(v) => v
+            case None => hkdfSHA1(salt, psk, ssSubkeyInfo, psk.size)
+        }
         match (family) {
             case Some(f) =>
                 match (EvpAead.tryNew(f, subkey)) {
@@ -554,19 +629,19 @@ public class AeadConn <: net.Conn {
 public func AeadPack(plaintext: Array<Byte>, cipher: AeadCipher): (Array<Byte>, Option<Exception>) {
     let salt = cryptoRand(cipher.SaltSize())
     let aead = cipher.Encrypter(salt)
-    let nonce = Array<Byte>(aead.NonceSize(), repeat: 0)
     let overhead = aead.Overhead()
     let out = Array<Byte>(salt.size + plaintext.size + overhead, repeat: 0)
     out[0..salt.size] = salt
     match (aead) {
         // 就地：密文||tag 直接落在 salt 之后，省掉 sealed 中间数组与一次整包拷贝
         case x: AeadEvp =>
-            let n = x.eng.SealInto(nonce, plaintext, 0, Int64(plaintext.size), ssEmpty, 0, 0, out,
-                Int64(salt.size))
+            let n = x.eng.SealInto(ssZeroNonce, plaintext, 0, Int64(plaintext.size), ssEmpty, 0, 0,
+                out, Int64(salt.size))
             if (n != Int64(out.size) - Int64(salt.size)) {
                 return (Array<Byte>(0, repeat: 0), Some(Exception("ss: pack frame drift ${n}")))
             }
         case _ =>
+            let nonce = Array<Byte>(aead.NonceSize(), repeat: 0)
             let sealed = aead.Seal(nonce, plaintext, ssEmpty)
             out[salt.size..(salt.size + sealed.size)] = sealed
     }
@@ -589,17 +664,17 @@ public func AeadUnpack(pkt: Array<Byte>, cipher: AeadCipher): (Array<Byte>, Opti
     if (pkt.size < saltSize + overhead) {
         return (Array<Byte>(0, repeat: 0), Some(Exception("short packet")))
     }
-    let nonce = Array<Byte>(aead.NonceSize(), repeat: 0)
     let ctOff = Int64(saltSize)
     let ctLen = Int64(pkt.size) - ctOff
     match (aead) {
         case x: AeadEvp =>
             let out = Array<Byte>(ctLen - overhead, repeat: 0)
-            match (x.eng.OpenInto(nonce, pkt, ctOff, ctLen, ssEmpty, 0, 0, out, 0)) {
+            match (x.eng.OpenInto(ssZeroNonce, pkt, ctOff, ctLen, ssEmpty, 0, 0, out, 0)) {
                 case Some(_) => (out, None)
                 case None => (Array<Byte>(0, repeat: 0), Some(Exception(x.failMsg)))
             }
         case _ =>
+            let nonce = Array<Byte>(aead.NonceSize(), repeat: 0)
             return aead.Open(nonce, pkt[ctOff..pkt.size], ssEmpty)
     }
 }
