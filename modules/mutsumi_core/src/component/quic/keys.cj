@@ -7,6 +7,12 @@ import std.collection.ArrayList
 
 import mutsumi_base.common.crypto.{AES, EvpAead, EvpAeadFamily, hkdfExpand, hkdfExtract, SHA256}
 
+@C
+foreign func AES_set_encrypt_key(key: CPointer<UInt8>, bits: Int32, schedule: CPointer<UInt8>): Int32
+
+@C
+foreign func AES_encrypt(input: CPointer<UInt8>, output: CPointer<UInt8>, schedule: CPointer<UInt8>): Unit
+
 // RFC 9001 §5.2 初始盐（QUIC v1）。
 public let InitialSaltV1: Array<Byte> = [
     0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17,
@@ -20,6 +26,8 @@ public class PacketKeys {
     // 每密钥只构造一次：EVP 引擎与头保护 AES 块不再按包重建（热路径降分配）。
     let evpOpt: Option<EvpAead>
     let hpBlock: AES
+    let hpSchedule: Array<UInt8>
+    let hpNativeReady: Bool
     // 复用 scratch：调用方须按连接锁串行使用同一 PacketKeys（QUIC 客户端/服务端均如此）。
     let nonceScratch: Array<Byte>
     let sampleScratch: Array<Byte>
@@ -32,6 +40,18 @@ public class PacketKeys {
         this.hp = hp
         this.evpOpt = EvpAead.tryNew(EvpAeadFamily.AesGcm, key)
         this.hpBlock = AES(hp)
+        let sched = Array<UInt8>(256, repeat: 0)
+        var ready = false
+        if (hp.size == 16) {
+            let hk = unsafe { acquireArrayRawData(hp) }
+            let hs = unsafe { acquireArrayRawData(sched) }
+            let rc = unsafe { AES_set_encrypt_key(hk.pointer, 128, hs.pointer) }
+            unsafe { releaseArrayRawData(hs) }
+            unsafe { releaseArrayRawData(hk) }
+            ready = rc == 0
+        }
+        this.hpSchedule = sched
+        this.hpNativeReady = ready
         this.nonceScratch = Array<Byte>(12, repeat: 0)
         this.sampleScratch = Array<Byte>(16, repeat: 0)
         this.maskScratch = Array<Byte>(16, repeat: 0)
@@ -60,7 +80,17 @@ func hpMaskInto(keys: PacketKeys, src: Array<Byte>, off: Int64): Unit {
         keys.sampleScratch[i] = src[off + i]
         i += 1
     }
-    keys.hpBlock.encryptBlock(keys.sampleScratch, keys.maskScratch)
+    if (keys.hpNativeReady) {
+        let hin = unsafe { acquireArrayRawData(keys.sampleScratch) }
+        let hout = unsafe { acquireArrayRawData(keys.maskScratch) }
+        let hsc = unsafe { acquireArrayRawData(keys.hpSchedule) }
+        unsafe { AES_encrypt(hin.pointer, hout.pointer, hsc.pointer) }
+        unsafe { releaseArrayRawData(hsc) }
+        unsafe { releaseArrayRawData(hout) }
+        unsafe { releaseArrayRawData(hin) }
+    } else {
+        keys.hpBlock.encryptBlock(keys.sampleScratch, keys.maskScratch)
+    }
 }
 
 // HKDF-Expand-Label（RFC 8446 §7.1；label 自动加 "tls13 " 前缀）。

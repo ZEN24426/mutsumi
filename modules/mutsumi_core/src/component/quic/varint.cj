@@ -58,6 +58,27 @@ public func ReadVarint(buf: Array<Byte>, pos: Int64): Option<(UInt64, Int64)> {
     return Some((value, pos + len))
 }
 
+// ReadVarintInto：写入调用方复用的 out=[value,nextPos]，热路径不分配 Option/元组。
+public func ReadVarintInto(buf: Array<Byte>, pos: Int64, out: Array<Int64>): Bool {
+    if (pos < 0 || pos >= buf.size) {
+        return false
+    }
+    let first = buf[pos]
+    let len = Int64(1) << Int64(first >> 6)
+    if (pos + len > buf.size) {
+        return false
+    }
+    var value = UInt64(first & 0x3f)
+    var i: Int64 = 1
+    while (i < len) {
+        value = (value << 8) | UInt64(buf[pos + i])
+        i += 1
+    }
+    out[0] = Int64(value)
+    out[1] = pos + len
+    return true
+}
+
 public func EncodeVarint(value: UInt64): Array<Byte> {
     let out = ArrayList<Byte>()
     AppendVarint(value, out)

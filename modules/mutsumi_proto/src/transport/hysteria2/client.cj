@@ -37,6 +37,7 @@ public class Hysteria2TCPConn {
     private let client: Hysteria2Client
     private let streamId: Int64
     private var buffer: ByteQueue = ByteQueue()
+    private let readBuf: Array<Byte> = Array<Byte>(65536, repeat: 0)
     private var responseParsed: Bool = false
     private var fin: Bool = false
     private var closed: Bool = false
@@ -48,8 +49,6 @@ public class Hysteria2TCPConn {
 
     private func fill(): Unit {
         client.Poll()
-        // 一次把已就绪的流数据全取走：ReadStream 每次返回当前累积的全部字节，
-        // 循环到 None 让 net.Copy 的 8KB 读能凑满，省掉逐次 Poll/加锁往返。
         var guard: Int64 = 0
         while (guard < 64) {
             guard += 1
@@ -70,33 +69,46 @@ public class Hysteria2TCPConn {
         if (closed) {
             return Some(Array<Byte>(0, repeat: 0))
         }
-        var attempts = 0
-        while (attempts < 3000) {
-            fill()
-            attempts += 1
-            if (!responseParsed && buffer.Size() > 0) {
-                let flat = buffer.ReadAll()
-                if (let Some(parsed) <- parseResponsePrefix(flat)) {
-                    let (ok, msg, payload) = parsed
-                    if (!ok) {
-                        client.setError("tcp request rejected: ${msg}")
-                        closed = true
-                        return Some(Array<Byte>(0, repeat: 0))
+        while (!closed) {
+            if (responseParsed && buffer.Size() == 0) {
+                // 响应头已解析后的热路径：直接读进复用缓冲，零分配返回临时视图。
+                if (let Some(n) <- client.Quic().ReadStreamInto(streamId, readBuf)) {
+                    if (n > 0) {
+                        return Some(readBuf[0..n])
                     }
-                    // payload 已是头之后的独立数组，直接回队，省掉旧代码逐字节的 remain 重建。
-                    buffer.Add(payload)
-                    responseParsed = true
-                    if (payload.size > 0) {
-                        break
-                    }
-                } else {
-                    // 头还没收全：字节原样放回，不能丢。
-                    buffer.Add(flat)
+                    fin = true
+                    return Some(Array<Byte>(0, repeat: 0))
                 }
-            } else if (buffer.Size() > 0) {
-                break
+            } else {
+                fill()
+                if (!responseParsed && buffer.Size() > 0) {
+                    let flat = buffer.ReadAll()
+                    if (let Some(parsed) <- parseResponsePrefix(flat)) {
+                        let (ok, msg, payload) = parsed
+                        if (!ok) {
+                            client.setError("tcp request rejected: ${msg}")
+                            closed = true
+                            return Some(Array<Byte>(0, repeat: 0))
+                        }
+                        // payload 已是头之后的独立数组，直接回队，省掉旧代码逐字节的 remain 重建。
+                        buffer.Add(payload)
+                        responseParsed = true
+                        if (payload.size > 0) {
+                            break
+                        }
+                    } else {
+                        // 头还没收全：字节原样放回，不能丢。
+                        buffer.Add(flat)
+                    }
+                } else if (buffer.Size() > 0) {
+                    break
+                }
             }
             if (fin) {
+                break
+            }
+            if (client.Quic().IsClosed()) {
+                fin = true
                 break
             }
             client.Quic().WaitRecv(Duration.millisecond * 2)

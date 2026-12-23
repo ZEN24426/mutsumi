@@ -29,8 +29,8 @@ public class QuicServerOptions {
     public var requireClientCert: Bool = false
     public var maxIdleTimeoutMs: Int64 = 30000
     public var maxDatagramSize: Int64 = 1280
-    public var maxStreamWindow: Int64 = 16777216
-    public var maxConnWindow: Int64 = 67108864
+    public var maxStreamWindow: Int64 = 4 * 1024 * 1024
+    public var maxConnWindow: Int64 = 8 * 1024 * 1024
     public var maxStreams: Int64 = 1000
     public var obfsType: String = ""
     public var obfsPassword: Array<Byte> = Array<Byte>(0, repeat: 0)
@@ -184,14 +184,19 @@ public class QuicServerListener {
 
     @OverflowWrapping
     func SendTo(data: Array<Byte>, addr: IPSocketAddress): Unit {
+        SendToRange(data, Int64(data.size), addr)
+    }
+
+    func SendToRange(data: Array<Byte>, len: Int64, addr: IPSocketAddress): Unit {
         lock.lock()
         let sOpt = sock
         lock.unlock()
         if (let Some(s) <- sOpt) {
             if (options.obfsPassword.size == 0) {
-                let _ = s.SendTo(addr, data)
+                let _ = s.SendToRange(addr, data, len)
                 return
             }
+            let payload = data[0..len]
             var wires = ArrayList<Array<Byte>>()
             try {
                 lock.lock()
@@ -207,12 +212,12 @@ public class QuicServerListener {
                     seed.add(UInt8((x >> 29) & 0xff))
                     i += 1
                 }
-                if (options.obfsType == "gecko" && data.size > 0 && (data[0] & 0x80) != 0) {
+                if (options.obfsType == "gecko" && payload.size > 0 && (payload[0] & 0x80) != 0) {
                     lock.lock()
                     geckoMsgId += 1
                     let mid = geckoMsgId
                     lock.unlock()
-                    for (frag in GeckoFragment(data, mid, options.geckoMinPacket,
+                    for (frag in GeckoFragment(payload, mid, options.geckoMinPacket,
                         options.geckoMaxPacket, 8, seed.toArray())) {
                         let saltInput = ArrayList<Byte>()
                         for (b in seed.toArray()) { saltInput.add(b) }
@@ -222,7 +227,7 @@ public class QuicServerListener {
                     }
                 } else {
                     let salt = blake2b(seed.toArray(), 8)
-                    wires.add(SrvSalamanderSeal(options.obfsPassword, data, salt))
+                    wires.add(SrvSalamanderSeal(options.obfsPassword, payload, salt))
                 }
                 for (w in wires) {
                     let _ = s.SendTo(addr, w)
@@ -430,6 +435,11 @@ public class QuicServerConn {
     private var connConsumed: Int64 = 0
     private var connMaxSent: Int64 = 0
     private let lock: Mutex = Mutex()
+    private let decPlain: Array<Byte> = Array<Byte>(65535, repeat: 0)
+    private let framePool: ArrayList<QuicFrame> = ArrayList<QuicFrame>()
+    private let framesOut: ArrayList<QuicFrame> = ArrayList<QuicFrame>()
+    private let sendBuf: Array<Byte> = Array<Byte>(4096, repeat: 0)
+    private let sendScratch: PacketBuf = PacketBuf(2400)
     // 应用层发送限速（Hysteria2 服务端 up/协商带宽）；0 表示不限速。
     private var sendRateBps: Int64 = 0
     private var rateTokens: Float64 = 0.0
@@ -526,7 +536,8 @@ public class QuicServerConn {
                     let pnOff = pos + 1 + localCid.size
                     if (pnOff + 20 > data.size) { return }
                     if (let Some(k) <- appRead) {
-                        let (pp, ee) = OpenShortPacketAt(data, pos, Int64(data.size), localCid.size, k, spaces[2].largestReceived)
+                        let (pp, ee) = OpenShortPacketAtInto(data, pos, Int64(data.size), localCid.size, k,
+                            spaces[2].largestReceived, decPlain)
                         if (ee.isNone()) {
                             let rpn = pp.packetNumber
                             if (rpn > spaces[2].largestReceived) { spaces[2].largestReceived = rpn }
@@ -537,8 +548,8 @@ public class QuicServerConn {
                         if (appReadSecretOk()) {
                             let nextSecret = ExpandLabel(currentReadSecret(), "quic ku", 32)
                             let nextKeys = phaseKeys(nextSecret, appReadHp)
-                            let (p2, e2) = OpenShortPacketAt(data, pos, Int64(data.size), localCid.size, nextKeys,
-                                spaces[2].largestReceived)
+                            let (p2, e2) = OpenShortPacketAtInto(data, pos, Int64(data.size), localCid.size, nextKeys,
+                                spaces[2].largestReceived, decPlain)
                             if (e2.isNone()) {
                                 installReadKeys(nextSecret, nextKeys)
                                 // 对端发起 key update：本端必须同步更新发送密钥并翻转写相位，
@@ -631,7 +642,8 @@ public class QuicServerConn {
         if (spaces[level].Contains(pn)) {
             return
         }
-        let (frames, err) = DecodeFrames(payload)
+        let frames = framesOut
+        let err = DecodeFramesPool(payload, framePool, frames)
         if (err.isSome() && frames.size == 0) {
             return
         }
@@ -667,14 +679,14 @@ public class QuicServerConn {
             }
             ackEliciting = true
             if (f.kind == FrameCrypto) {
-                feedCrypto(level, f.offset, f.data)
+                feedCrypto(level, f.offset, CopyBytes(f.data))
             } else if (f.kind == FrameConnectionClose || f.kind == FrameConnectionCloseApp) {
                 closed = true
                 return
             } else if (f.kind >= FrameStream && f.kind <= 0x0f) {
                 onStreamFrame(f)
             } else if (f.kind == FrameDatagram || f.kind == FrameDatagramLen) {
-                datagrams.add(f.data)
+                datagrams.add(CopyBytes(f.data))
                 recvWake.signal()
             } else if (f.kind == FrameMaxData) {
                 if (Int64(f.maxValue) > peerMaxData) {
@@ -743,9 +755,9 @@ public class QuicServerConn {
             let chunk = f.data[start..f.data.size]
             if (abs > st.recvOffset) {
                 if (let Some(exist) <- st.pending.get(abs)) {
-                    if (chunk.size > exist.size) { st.pending.add(abs, chunk) }
+                    if (chunk.size > exist.size) { st.pending.add(abs, CopyBytes(chunk)) }
                 } else {
-                    st.pending.add(abs, chunk)
+                    st.pending.add(abs, CopyBytes(chunk))
                 }
             } else {
                 st.recvData.Add(chunk)
@@ -975,7 +987,7 @@ public class QuicServerConn {
             }
         }
         var ackFrame: Option<Array<Byte>> = None
-        if (space.ackRanges.size > 0) {
+        if ((level < 2 || ackPending2) && space.ackRanges.size > 0) {
             if (let Some(ack) <- space.BuildAckFrame(UInt64(0), false)) {
                 ackFrame = Some(ack)
             }
@@ -986,7 +998,12 @@ public class QuicServerConn {
         var first = true
         var inflight = inflightBytes()
         while (true) {
-            let pb = PacketBuf(QuicMaxPacketBytes)
+            let pb = if (level == 2) {
+                sendScratch.reset()
+                sendScratch
+            } else {
+                PacketBuf(QuicMaxPacketBytes)
+            }
             var hasAck = false
             if (first) {
                 if (let Some(ack) <- ackFrame) {
@@ -1018,31 +1035,43 @@ public class QuicServerConn {
             }
             let pn = space.NextPacketNumber()
             let frames = pb.view()
-            var packet = Array<Byte>(0, repeat: 0)
+            var longPacket = NoPayloadBytes
+            var plen: Int64 = 0
             if (level == 0) {
-                packet = SealLongPacket(0xc0, UInt32(1), peerCid, localCid, Array<Byte>(0, repeat: 0), pn,
+                longPacket = SealLongPacket(0xc0, UInt32(1), peerCid, localCid, Array<Byte>(0, repeat: 0), pn,
                     frames, initialWrite)
+                plen = Int64(longPacket.size)
             } else if (level == 1) {
                 if (let Some(k) <- hsWrite) {
-                    packet = SealLongPacket(0xe0, UInt32(1), peerCid, localCid, Array<Byte>(0, repeat: 0), pn,
+                    longPacket = SealLongPacket(0xe0, UInt32(1), peerCid, localCid, Array<Byte>(0, repeat: 0), pn,
                         frames, k)
+                    plen = Int64(longPacket.size)
                 }
             } else {
                 if (let Some(k) <- appWrite) {
-                    packet = SealShortPacket(peerCid, pn, frames, k, writeKeyPhase)
+                    plen = SealShortPacketFromInto(peerCid, pn, frames, 0, Int64(frames.size), k,
+                        writeKeyPhase, sendBuf)
                 }
             }
-            if (packet.size == 0) { break }
+            if (plen <= 0) { break }
             let eliciting = hasData || (level < 2 && !hasAck) || (level == 2 && hasData)
             if (eliciting) {
-                space.sent.add(pn, SentPacket(pn, NowUs(), true,
-                    packet.size, frames))
-                inflight += packet.size
+                if (level == 2) {
+                    // 1-RTT 重传走 sentRefs/流级队列，不保留包载荷；frames 指向复用缓冲。
+                    space.sent.add(pn, SentPacket(pn, NowUs(), true, plen, true))
+                } else {
+                    space.sent.add(pn, SentPacket(pn, NowUs(), true, plen, frames))
+                }
+                inflight += plen
                 if (level == 2 && refs.size > 0) {
                     sentRefs.add(pn, refs)
                 }
             }
-            listener.SendTo(packet, remote)
+            if (level == 2) {
+                listener.SendToRange(sendBuf, plen, remote)
+            } else {
+                listener.SendTo(longPacket, remote)
+            }
             if (level == 2 && hasAck) {
                 lastAckMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
                 ackPending2 = false
@@ -1134,7 +1163,7 @@ public class QuicServerConn {
                 if (offset > 0) {
                     fsize += VarintLen(UInt64(offset))
                 }
-                if (fsize + pb.size() > 1150 && any) { break }
+                if (pb.size() > 0 && pb.size() + fsize + take > 2300) { break }
                 // 拥塞窗口：本包累计字节不得超过剩余 cwnd（预留 ~64B 包头/AEAD）。
                 if (pb.size() + fsize + 64 > cwndLeft) {
                     // PTO 探测分片必须能顶破窗口发出去：cwnd 占满正是它要救的场景。

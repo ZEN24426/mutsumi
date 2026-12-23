@@ -17,6 +17,12 @@ public func CopyBytes(a: Array<Byte>): Array<Byte> {
     return out
 }
 
+public func CopyBytesRange(a: Array<Byte>, off: Int64, len: Int64): Array<Byte> {
+    let out = Array<Byte>(len, repeat: 0)
+    copyRangeBytes(out, 0, a, off, len)
+    return out
+}
+
 
 // 以缓存 EVP 引擎做原地加解密；EVP 不可用时回退旧 GCM 路径（逐字节等价）。
 func sealAead(keys: PacketKeys, src: Array<Byte>, srcOff: Int64, srcLen: Int64,
@@ -79,14 +85,16 @@ func openAead(keys: PacketKeys, src: Array<Byte>, srcOff: Int64, srcLen: Int64,
     }
 }
 
+let EmptyPacketBytes: Array<Byte> = Array<Byte>(0, repeat: 0)
+
 public class LongPacket {
     public var first: Byte = 0
     public var version: UInt32 = 0
-    public var dcid: Array<Byte> = Array<Byte>(0, repeat: 0)
-    public var scid: Array<Byte> = Array<Byte>(0, repeat: 0)
-    public var token: Array<Byte> = Array<Byte>(0, repeat: 0)
+    public var dcid: Array<Byte> = EmptyPacketBytes
+    public var scid: Array<Byte> = EmptyPacketBytes
+    public var token: Array<Byte> = EmptyPacketBytes
     public var packetNumber: Int64 = 0
-    public var frames: Array<Byte> = Array<Byte>(0, repeat: 0)
+    public var frames: Array<Byte> = EmptyPacketBytes
 }
 
 public func HeaderProtectionMask(hpKey: Array<Byte>, sample: Array<Byte>): Array<Byte> {
@@ -263,7 +271,8 @@ public class QUICException <: Exception {
 public class ShortPacket {
     public var first: Byte = 0
     public var packetNumber: Int64 = 0
-    public var frames: Array<Byte> = Array<Byte>(0, repeat: 0)
+    public var plainLen: Int64 = 0
+    public var frames: Array<Byte> = EmptyPacketBytes
 }
 
 // SealShortPacket：1-RTT 短头包（PN 固定 4 字节；DCID 长度由连接保存）。
@@ -277,6 +286,22 @@ public func SealShortPacketFrom(dcid: Array<Byte>, packetNumber: Int64,
     src: Array<Byte>, srcOff: Int64, srcSize: Int64,
     keys: PacketKeys, keyPhase: Bool): Array<Byte> {
     let pnLen: Int64 = 4
+    let dlen = Int64(dcid.size)
+    let hlen = 1 + dlen + pnLen
+    let packet = Array<Byte>(hlen + srcSize + 16, repeat: 0)
+    let len = SealShortPacketFromInto(dcid, packetNumber, src, srcOff, srcSize, keys, keyPhase, packet)
+    if (len <= 0) {
+        return Array<Byte>(0, repeat: 0)
+    }
+    return packet[0..len]
+}
+
+// 封装进调用方复用的发送缓冲（dst 至少 hlen+srcSize+16，hlen = 1+dcid.size+4）。
+// sendto 同步复制后调用方可立即复用该缓冲。
+public func SealShortPacketFromInto(dcid: Array<Byte>, packetNumber: Int64,
+    src: Array<Byte>, srcOff: Int64, srcSize: Int64,
+    keys: PacketKeys, keyPhase: Bool, dst: Array<Byte>): Int64 {
+    let pnLen: Int64 = 4
     var first: Byte = 0x40
     if (keyPhase) {
         first |= 0x04
@@ -284,6 +309,10 @@ public func SealShortPacketFrom(dcid: Array<Byte>, packetNumber: Int64,
     first |= UInt8(pnLen - 1)
     let dlen = Int64(dcid.size)
     let hlen = 1 + dlen + pnLen
+    let total = hlen + srcSize + 16
+    if (Int64(dst.size) < total) {
+        return 0
+    }
     let pnOff = 1 + dlen
     let aad = keys.aadScratch
     aad[0] = first
@@ -297,23 +326,22 @@ public func SealShortPacketFrom(dcid: Array<Byte>, packetNumber: Int64,
         aad[pnOff + pnLen - 1 - i] = UInt8((packetNumber >> (8 * i)) & 0xff)
         i += 1
     }
-    let packet = Array<Byte>(hlen + srcSize + 16, repeat: 0)
     i = 0
     while (i < hlen) {
-        packet[i] = aad[i]
+        dst[i] = aad[i]
         i += 1
     }
     writeNonceInto(keys, packetNumber)
-    sealAead(keys, src, srcOff, srcSize, aad, 0, hlen, packet, hlen)
-    hpMaskInto(keys, packet, pnOff + 4)
+    sealAead(keys, src, srcOff, srcSize, aad, 0, hlen, dst, hlen)
+    hpMaskInto(keys, dst, pnOff + 4)
     let mask = keys.maskScratch
-    packet[0] = packet[0] ^ (mask[0] & 0x1f)
+    dst[0] = dst[0] ^ (mask[0] & 0x1f)
     i = 0
     while (i < pnLen) {
-        packet[pnOff + i] = packet[pnOff + i] ^ mask[1 + i]
+        dst[pnOff + i] = dst[pnOff + i] ^ (mask[1 + i])
         i += 1
     }
-    return packet
+    return total
 }
 
 public func OpenShortPacket(packet: Array<Byte>, dcidLen: Int64, keys: PacketKeys,
@@ -324,6 +352,72 @@ public func OpenShortPacket(packet: Array<Byte>, dcidLen: Int64, keys: PacketKey
 // 从 packet[off..end] 解一个短头包，省掉外层切片；认证失败返回异常。
 public func OpenShortPacketAt(packet: Array<Byte>, off: Int64, end: Int64, dcidLen: Int64,
     keys: PacketKeys, largestPN: Int64): (ShortPacket, Option<Exception>) {
+    return openShortPacketInner(packet, off, end, dcidLen, keys, largestPN, None)
+}
+
+// 解密到调用方复用的明文缓冲（scratch）；调用方保证在 handlePacket 内消费完切片，
+// 不把 frames 的视图存进任何长期队列。
+// 成功时把字段写进调用方复用的 ShortPacket，返回 true；不分配 ShortPacket/Option/异常对象。
+public func OpenShortPacketAtIntoOut(packet: Array<Byte>, off: Int64, end: Int64, dcidLen: Int64,
+    keys: PacketKeys, largestPN: Int64, plain: Array<Byte>, out: ShortPacket): Bool {
+    let size = end - off
+    if (off < 0 || end > Int64(packet.size) || size < 1 + dcidLen + 20 || dcidLen < 0 || dcidLen > 20) {
+        return false
+    }
+    let first = packet[off]
+    if ((first & 0x80) != 0) {
+        return false
+    }
+    let pnOff = 1 + dcidLen
+    hpMaskInto(keys, packet, off + pnOff + 4)
+    let mask = keys.maskScratch
+    let realFirst = first ^ (mask[0] & 0x1f)
+    let pnLen = Int64(realFirst & 0x03) + 1
+    if (pnOff + pnLen > size) {
+        return false
+    }
+    let aad = keys.aadScratch
+    var i: Int64 = 0
+    while (i < pnOff) {
+        aad[i] = packet[off + i]
+        i += 1
+    }
+    aad[0] = realFirst
+    var truncated: Int64 = 0
+    i = 0
+    while (i < pnLen) {
+        let b = packet[off + pnOff + i] ^ mask[1 + i]
+        aad[pnOff + i] = b
+        truncated = (truncated << 8) | Int64(b)
+        i += 1
+    }
+    let pn = DecodePacketNumber(pnLen, largestPN, truncated)
+    let ctOff = off + pnOff + pnLen
+    let ctLen = end - ctOff
+    if (ctLen < 16) {
+        return false
+    }
+    let need = ctLen - 16
+    if (Int64(plain.size) < need) {
+        return false
+    }
+    writeNonceInto(keys, pn)
+    if (openAead(keys, packet, ctOff, ctLen, aad, 0, pnOff + pnLen, plain, 0).isNone()) {
+        return false
+    }
+    out.first = realFirst
+    out.packetNumber = pn
+    out.plainLen = need
+    return true
+}
+
+public func OpenShortPacketAtInto(packet: Array<Byte>, off: Int64, end: Int64, dcidLen: Int64,
+    keys: PacketKeys, largestPN: Int64, plain: Array<Byte>): (ShortPacket, Option<Exception>) {
+    return openShortPacketInner(packet, off, end, dcidLen, keys, largestPN, Some(plain))
+}
+
+private func openShortPacketInner(packet: Array<Byte>, off: Int64, end: Int64, dcidLen: Int64,
+    keys: PacketKeys, largestPN: Int64, scratch: Option<Array<Byte>>): (ShortPacket, Option<Exception>) {
     let result = ShortPacket()
     let size = end - off
     if (off < 0 || end > Int64(packet.size) || size < 1 + dcidLen + 20 || dcidLen < 0 || dcidLen > 20) {
@@ -364,12 +458,24 @@ public func OpenShortPacketAt(packet: Array<Byte>, off: Int64, end: Int64, dcidL
     if (ctLen < 16) {
         return (result, Some(QUICException("short dec failed first=${realFirst} pn=${pn} pnLen=${pnLen}")))
     }
-    let plain = Array<Byte>(ctLen - 16, repeat: 0)
+    let need = ctLen - 16
     writeNonceInto(keys, pn)
-    if (openAead(keys, packet, ctOff, ctLen, aad, 0, pnOff + pnLen, plain, 0).isNone()) {
-        return (result, Some(QUICException("short dec failed first=${realFirst} pn=${pn} pnLen=${pnLen}")))
+    match (scratch) {
+        case Some(buf) =>
+            if (buf.size < need) {
+                return (result, Some(QUICException("short dec scratch too small")))
+            }
+            if (openAead(keys, packet, ctOff, ctLen, aad, 0, pnOff + pnLen, buf, 0).isNone()) {
+                return (result, Some(QUICException("short dec failed first=${realFirst} pn=${pn} pnLen=${pnLen}")))
+            }
+            result.frames = buf[0..need]
+        case None =>
+            let plain = Array<Byte>(need, repeat: 0)
+            if (openAead(keys, packet, ctOff, ctLen, aad, 0, pnOff + pnLen, plain, 0).isNone()) {
+                return (result, Some(QUICException("short dec failed first=${realFirst} pn=${pn} pnLen=${pnLen}")))
+            }
+            result.frames = plain
     }
-    result.frames = plain
     return (result, None)
 }
 
@@ -387,6 +493,10 @@ public class PacketBuf {
 
     public func size(): Int64 {
         return len
+    }
+
+    public func reset(): Unit {
+        len = 0
     }
 
     public func ensure(need: Int64): Unit {

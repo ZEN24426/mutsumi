@@ -7,6 +7,8 @@ package mutsumi_core.component.quic
 import std.collection.{ArrayList, HashMap}
 import std.time.DateTime
 
+let NoPayloadBytes: Array<Byte> = Array<Byte>(0, repeat: 0)
+
 // µs 时间基准：RTT 样本与 LossDelay 需要亚毫秒精度，DateTime 只暴露 ms 与 ns 两档。
 func NowUs(): Int64 {
     return DateTime.now().toUnixTimeStamp().toNanoseconds() / 1000
@@ -18,7 +20,17 @@ public class SentPacket {
     public let ackEliciting: Bool
     public let size: Int64
     public var declaredLost: Bool = false
-    public var payload: Array<Byte> = Array<Byte>(0, repeat: 0)
+    public var payload: Array<Byte> = NoPayloadBytes
+    public var hasPayload: Bool = false
+
+    public init(packetNumber: Int64, sentAtUs: Int64, ackEliciting: Bool, size: Int64,
+        tracked: Bool) {
+        this.packetNumber = packetNumber
+        this.sentAtUs = sentAtUs
+        this.ackEliciting = ackEliciting
+        this.size = size
+        this.hasPayload = tracked
+    }
 
     public init(packetNumber: Int64, sentAtUs: Int64, ackEliciting: Bool, size: Int64) {
         this.packetNumber = packetNumber
@@ -34,6 +46,7 @@ public class SentPacket {
         this.ackEliciting = ackEliciting
         this.size = size
         this.payload = payload
+        this.hasPayload = payload.size > 0
     }
 }
 
@@ -81,14 +94,12 @@ public class PacketNumberSpace {
         if (joinHigh && joinLow) {
             let h = ackRanges[i - 1]
             let l = ackRanges[i]
-            ackRanges[i - 1] = AckRange(l.start, h.end)
+            h.start = l.start
             ackRanges.remove(at: i)
         } else if (joinHigh) {
-            let h = ackRanges[i - 1]
-            ackRanges[i - 1] = AckRange(pn, h.end)
+            ackRanges[i - 1].start = pn
         } else if (joinLow) {
-            let l = ackRanges[i]
-            ackRanges[i] = AckRange(l.start, pn)
+            ackRanges[i].end = pn
         } else {
             ackRanges.add(AckRange(pn, pn), at: i)
         }
@@ -160,7 +171,7 @@ public class PacketNumberSpace {
     public func OldestAckEliciting(n: Int64): ArrayList<Int64> {
         let picked = ArrayList<Int64>()
         for ((pn, sp) in sent) {
-            if (!sp.ackEliciting || sp.declaredLost || sp.payload.size == 0) {
+            if (!sp.ackEliciting || sp.declaredLost || !sp.hasPayload) {
                 continue
             }
             var i = 0
@@ -180,7 +191,7 @@ public class PacketNumberSpace {
     public func OldestUnackedSentAtUs(): Int64 {
         var oldest: Int64 = -1
         for ((_, sp) in sent) {
-            if (!sp.ackEliciting || sp.declaredLost || sp.payload.size == 0) {
+            if (!sp.ackEliciting || sp.declaredLost || !sp.hasPayload) {
                 continue
             }
             if (oldest < 0 || sp.sentAtUs < oldest) {
@@ -211,7 +222,7 @@ public class PacketNumberSpace {
         let out = ArrayList<Array<Byte>>()
         let expired = ArrayList<Int64>()
         for ((pn, sp) in sent) {
-            if (sp.declaredLost || sp.payload.size == 0) {
+            if (sp.declaredLost || !sp.hasPayload) {
                 continue
             }
             // 同 RFC 9002 §6.1.2：时间阈值仅在存在更大的已确认包号后才生效，

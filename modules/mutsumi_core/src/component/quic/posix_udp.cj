@@ -252,6 +252,11 @@ public class PosixUdp {
     }
 
     public func SendTo(addr: IPSocketAddress, data: Array<Byte>): Bool {
+        return SendToRange(addr, data, Int64(data.size))
+    }
+
+    // 只发送 data 的前 len 字节，避免调用方为复用缓冲做切片。
+    public func SendToRange(addr: IPSocketAddress, data: Array<Byte>, len: Int64): Bool {
         let host = addr.address.toString()
         let port = Int64(addr.port)
         stateLock.lock()
@@ -269,7 +274,7 @@ public class PosixUdp {
             let hb = unsafe { acquireArrayRawData(data) }
             let ha = unsafe { acquireArrayRawData(lastTargetRaw) }
             let n = unsafe {
-                sendto(fd, hb.pointer, UIntNative(data.size), 0, ha.pointer, lastTargetAlen)
+                sendto(fd, hb.pointer, UIntNative(len), 0, ha.pointer, lastTargetAlen)
             }
             unsafe { releaseArrayRawData(ha) }
             unsafe { releaseArrayRawData(hb) }
