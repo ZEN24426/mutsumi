@@ -13,3 +13,6 @@ mutsumi_core = { path = "../mutsumi_core" }
 mutsumi_log = { path = "../mutsumi_log" }
 mutsumi_proto = { path = "../mutsumi_proto" }
 mutsumi_schema = { path = "../mutsumi_schema" }
+
+[target.x86_64-unknown-linux-gnu]
+link-option = "-l:libssl.so.4 -l:libcrypto.so.4 -L/home/zen/MiaoMeng/third_party/quictls -l:libquictlsbridge.so -rpath=/home/zen/MiaoMeng/third_party/quictls"

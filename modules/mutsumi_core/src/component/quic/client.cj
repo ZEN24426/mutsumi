@@ -300,7 +300,7 @@ public class QuicClient {
     }
 
     // 调用方须持有 lock（sendPending 路径）。与服务端 QuicServerConn.rateAllow 同口径。
-    private func rateAllow(n: Int64): Bool {
+    func rateAllow(n: Int64): Bool {
         if (sendRateBps <= 0) {
             return true
         }

@@ -1653,7 +1653,7 @@ public class QuicServerConn {
     }
 
     // 调用方须持有 lock（packStreams/Tick 路径）。
-    private func rateAllow(n: Int64): Bool {
+    func rateAllow(n: Int64): Bool {
         if (sendRateBps <= 0) {
             return true
         }
