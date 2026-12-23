@@ -43,11 +43,52 @@ var tunTeardownCmds: ArrayList<String> = ArrayList<String>()
 var tunDnsBlacklist: Array<String> = []
 var tunPolicy: Option<tun.TunPolicy> = None
 
-func runCmd(cmd: String): Int32 {
+// tunInjectedFd：StartTunWithFd 运行期注入的外部 fd（0 = 无）。
+// G-2：注入值优先于配置里的 tun.file-descriptor，reload 不会把 VPN 扩展
+// 重连锁定的 fd 覆盖掉；stopTunLocked 统一清零。
+var tunInjectedFd: Int32 = 0
+
+// ===== 平台隔离点（P1，gaps §3.1：沙箱内 shell 语义/iproute2 不可用）=====
+
+// tunCmdRunner：auto-route/teardown/看门狗所用 shell 命令的执行缝。默认走
+// libc system()（独立 Linux 行为不变）；宿主可注入"记录/拒绝"实现，注入后
+// 本文件不再产生任何真实 shell 执行。
+var tunCmdRunner: (String) -> Int32 = defaultTunCmdRunner
+
+func defaultTunCmdRunner(cmd: String): Int32 {
     let c = unsafe { LibC.mallocCString(cmd) }
     let rc = unsafe { system(c) }
     unsafe { free(c) }
     return rc
+}
+
+// SetTunCmdRunner 注入 shell 命令执行实现（P1 平台隔离点）。
+public func SetTunCmdRunner(runner: (String) -> Int32): Unit {
+    tunCmdRunner = runner
+}
+
+// ResetTunCmdRunner 恢复默认 libc system() 执行。
+public func ResetTunCmdRunner(): Unit {
+    tunCmdRunner = defaultTunCmdRunner
+}
+
+// tunAutoSetupAllowed：auto-route（iprule/iproute 改动 + kill -0 看门狗）总闸。
+// 默认 true 保持现行为；OHOS 由 VpnExtension 装路由 ⇒ 宿主装配前置 false，
+// applyAutoRoute 直接跳过并说明原因，不再产生任何外部命令。
+var tunAutoSetupAllowed = true
+
+// SetTunAutoSetup 开/关 auto-route 外部改动面（false=安全降级，不崩不卡）。
+public func SetTunAutoSetup(allowed: Bool): Unit {
+    tunAutoSetupAllowed = allowed
+}
+
+// IsTunAutoSetupAllowed 当前 auto-route 总闸状态。
+public func IsTunAutoSetupAllowed(): Bool {
+    return tunAutoSetupAllowed
+}
+
+func runCmd(cmd: String): Int32 {
+    return tunCmdRunner(cmd)
 }
 
 func safeToken(s: String, allowSlash: Bool): Bool {
@@ -206,6 +247,11 @@ func buildTunPolicy(tunConf: LC.Tun): (Option<tun.TunPolicy>, Option<String>) {
 }
 
 func applyAutoRoute(tunConf: LC.Tun, dev: String, policy: Option<tun.TunPolicy>): Unit {
+    // P1 总闸：受限宿主（OHOS/无 CAP_NET_ADMIN）直接跳过，路由由 VpnExtension 装。
+    if (!tunAutoSetupAllowed) {
+        log.Warnln("[TUN] auto-route skipped: iproute2 mutations are disabled by the host (P1 platform isolation)")
+        return
+    }
     var tableIdx = tunConf.IPRoute2TableIndex
     if (tableIdx <= 0) { tableIdx = autoRouteTableDefault }
     var pref = tunConf.IPRoute2RuleIndex
@@ -484,6 +530,7 @@ func startEngine(io: tun.TunIO, tunnel: constant.Tunnel, policy: Option<tun.TunP
 // StartTunWithFd：复用外部 TUN fd（鸿蒙 VPN 扩展 / 外部测试）。
 // 批 149：fd 路径同样吃配置里的 tun 语义（dns-hijack、端口/UID 过滤、udp-timeout），
 // 并保留 legacy DNS 兜底，避免设备侧因配置缺项而无应答。
+// G-2：注入后记入 tunInjectedFd，后续 reload（ReCreateTun）以注入值优先。
 public func StartTunWithFd(fd: Int32, tunnel: constant.Tunnel): Option<Exception> {
     stopTunLocked()
     let (policy, perr) = buildTunPolicy(GetTunConf())
@@ -496,6 +543,7 @@ public func StartTunWithFd(fd: Int32, tunnel: constant.Tunnel): Option<Exception
         io.Close()
         return err
     }
+    tunInjectedFd = fd
     if (let Some(p) <- policy) {
         let conf = GetTunConf()
         log.Infoln("[TUN] " + tun.TunAddrStr("fd${fd}", p.Inet4, p.Inet6, tunMtuOf(conf),
@@ -506,7 +554,10 @@ public func StartTunWithFd(fd: Int32, tunnel: constant.Tunnel): Option<Exception
 }
 
 // recreateTunImpl：ReCreateTun 实现（Linux /dev/net/tun）。
+// G-2：两条 fd 路径统一在此裁决——运行期注入的 fd（StartTunWithFd）优先于
+// 配置里的 tun.file-descriptor，reload 不再悄悄覆盖 VPN 扩展正在用的 fd。
 func recreateTunImpl(tunConf: LC.Tun, tunnel: constant.Tunnel): Unit {
+    let injected = tunInjectedFd
     stopTun()
     if (!tunConf.Enable) {
         return
@@ -517,22 +568,31 @@ func recreateTunImpl(tunConf: LC.Tun, tunnel: constant.Tunnel): Unit {
         return
     }
     var device = tunConf.Device
-    if (tunConf.FileDescriptor > 0) {
-        // file-descriptor：复用外部已建立的 TUN（上游 getTunnelName 语义由调用方给名）。
+    let fdPath = if (injected > 0) { injected } else { Int32(tunConf.FileDescriptor) }
+    if (injected > 0 && tunConf.FileDescriptor > 0 && injected != Int32(tunConf.FileDescriptor)) {
+        log.Warnln("[TUN] tun.file-descriptor=${tunConf.FileDescriptor} ignored: " +
+            "runtime-injected fd ${injected} takes precedence (G-2)")
+    }
+    if (fdPath > 0) {
+        // 外部已建立的 TUN（上游 getTunnelName 语义由调用方给名）。
         if (device.size == 0) {
-            device = "fd${tunConf.FileDescriptor}"
+            device = "fd${fdPath}"
         }
-        let ioFd = tun.FdTun(Int32(tunConf.FileDescriptor), owns: false)
+        let ioFd = tun.FdTun(fdPath, owns: false)
         let ferr = startEngine(ioFd, tunnel, policy, policy.isNone())
         if (ferr.isSome()) {
-            log.Errorln("[TUN] start by fd ${tunConf.FileDescriptor} failed: ${ferr.getOrThrow().message}")
+            log.Errorln("[TUN] start by fd ${fdPath} failed: ${ferr.getOrThrow().message}")
             ioFd.Close()
             return
         }
-        if (let Some(pp) <- policy) {
-            log.Infoln("[TUN] ${tun.TunAddrStr("${device}(fd=${tunConf.FileDescriptor})", pp.Inet4, pp.Inet6, tunMtuOf(tunConf), tunConf.AutoRoute, tunConf.AutoRedirect, tunConf.Stack.toString(), tunConf.DNSMode)}")
+        if (injected > 0) {
+            // stopTun 已清零注入记账；本轮回建仍用同一注入 fd，恢复记录。
+            tunInjectedFd = injected
         }
-        log.Infoln("[TUN] listener started on fd ${tunConf.FileDescriptor}")
+        if (let Some(pp) <- policy) {
+            log.Infoln("[TUN] ${tun.TunAddrStr("${device}(fd=${fdPath})", pp.Inet4, pp.Inet6, tunMtuOf(tunConf), tunConf.AutoRoute, tunConf.AutoRedirect, tunConf.Stack.toString(), tunConf.DNSMode)}")
+        }
+        log.Infoln("[TUN] listener started on fd ${fdPath}")
         return
     }
     device = resolveTunDevice(tunConf)
@@ -569,6 +629,7 @@ func stopTunLocked(): Unit {
         resolver.RemoveSystemDnsBlacklist(tunDnsBlacklist)
         tunDnsBlacklist = []
     }
+    tunInjectedFd = 0
     tunMux.lock()
     let eng = tunEngine
     let tcpP = tunTcp
@@ -596,6 +657,48 @@ func stopTunLocked(): Unit {
 
 func stopTun(): Unit {
     stopTunLocked()
+}
+
+// StopTun：StartTunWithFd 的配对停止（gaps G-1）。停引擎、清注入记账，
+// 不动路由/DNS 之外的监听器（区别于 cleanupTunImpl 经由 listener.Cleanup 的路径）；
+// 外部 fd 本身绝不关闭（owns=false + FdTun 唤醒管道，见 component/tun/io.cj）。
+public func StopTun(): Unit {
+    stopTunLocked()
+}
+
+// StopTunAndWait：停止并**证明**读纤程已退出（TunEngine.Exited），返回是否在
+// 超时内干净退出。adapter 的 stop() 据此可摘掉 Unverified 标签；返回 false 时
+// 外部 fd 依然未被触碰，宿主可自行决定是否继续等待。
+public func StopTunAndWait(timeoutMs: Int64): Bool {
+    tunMux.lock()
+    let eng = tunEngine
+    tunMux.unlock()
+    StopTun()
+    if (let Some(e) <- eng) {
+        var waited: Int64 = 0
+        while (waited < timeoutMs) {
+            if (e.Exited()) {
+                return true
+            }
+            sleep(Duration.millisecond * 5)
+            waited = waited + 5
+        }
+        return e.Exited()
+    }
+    return true
+}
+
+// TunActive：当前是否有 TUN 引擎在跑（宿主生命周期收敛检查用）。
+public func TunActive(): Bool {
+    tunMux.lock()
+    let a = tunEngine.isSome()
+    tunMux.unlock()
+    return a
+}
+
+// InjectedTunFd：当前运行期注入的外部 fd（0 = 无）。宿主核对换代是否生效。
+public func InjectedTunFd(): Int32 {
+    return tunInjectedFd
 }
 
 func cleanupTunImpl(): Unit {

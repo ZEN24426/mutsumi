@@ -18,6 +18,46 @@ let PROXY_ROUTE_TABLE: String = "0x2d0"
 // 上游 dialer.DefaultRoutingMark.CompareAndSwap(0, 2158)：2158 == 0x86e
 let ROUTING_MARK: Int32 = 2158
 
+// ===== 平台隔离点（P1，gaps §3.1：无 root / 无 iproute2 / OHOS 沙箱）=====
+
+// netfilterAllowed：iptables/ip/sysctl 全部对外命令的总闸。默认 true =
+// 独立 Linux CLI 行为逐口不变；受限宿主在装配前置 false ⇒
+// setTProxyIPTables 直接报"不支持"、cleanupTProxyIPTables 只复位进程内上下文。
+var netfilterAllowed = true
+
+// netCmdRunner：命令执行缝。默认逐 argv 交给 execvp（不经 shell，见文件头口径 1）；
+// 宿主/测试可注入记录器或空实现——注入生效后本文件不再触碰任何真实进程执行。
+var netCmdRunner: (Array<String>) -> (Bool, String) = defaultNetCmdRunner
+
+func defaultNetCmdRunner(args: Array<String>): (Bool, String) {
+    try {
+        let (code, _, errOut) = executeWithOutput(args[0], args[1..args.size])
+        (code == 0, "exit=${code} ${String.fromUtf8(errOut).trimAscii()}")
+    } catch (e: Exception) {
+        (false, e.message)
+    }
+}
+
+// SetNetCmdRunner 注入命令执行实现（P1 平台隔离点）。
+public func SetNetCmdRunner(runner: (Array<String>) -> (Bool, String)): Unit {
+    netCmdRunner = runner
+}
+
+// ResetNetCmdRunner 恢复默认执行实现。
+public func ResetNetCmdRunner(): Unit {
+    netCmdRunner = defaultNetCmdRunner
+}
+
+// SetNetfilterAllowed 开/关 netfilter 面（false=安全降级：不执行、不崩溃、明确报错）。
+public func SetNetfilterAllowed(allowed: Bool): Unit {
+    netfilterAllowed = allowed
+}
+
+// IsNetfilterAllowed 当前 netfilter 总闸状态。
+public func IsNetfilterAllowed(): Bool {
+    return netfilterAllowed
+}
+
 // 清理所需的上下文（上游是同包文件级变量，同形保留）。
 var iptInterfaceName: String = ""
 var iptTProxyPort: Int64 = 0
@@ -26,24 +66,19 @@ var iptDnsPort: Int64 = 0
 
 // iptablesAvailable 探测本机有无 iptables（上游 `iptables -V`）。
 func iptablesAvailable(): Bool {
-    try {
-        let (code, _, _) = executeWithOutput("iptables", ["-V"])
-        return code == 0
-    } catch (e: Exception) {
+    if (!netfilterAllowed) {
         return false
     }
+    let (ok, _) = netCmdRunner(["iptables", "-V"])
+    return ok
 }
 
 // execCmd 执行并吞掉失败——上游 execCmd 同口径：非零只记 Warnln，不改控制流。
 func execCmd(args: Array<String>): Unit {
     log.Debugln("[IPTABLES] ${describe(args)}")
-    try {
-        let (code, _, errOut) = executeWithOutput(args[0], args[1..args.size])
-        if (code != 0) {
-            log.Warnln("[IPTABLES] exec cmd: exit=${code} ${String.fromUtf8(errOut).trimAscii()}")
-        }
-    } catch (e: Exception) {
-        log.Warnln("[IPTABLES] exec cmd: ${e.message}")
+    let (ok, msg) = netCmdRunner(args)
+    if (!ok) {
+        log.Warnln("[IPTABLES] exec cmd: ${msg}")
     }
 }
 
@@ -59,12 +94,11 @@ func describe(args: Array<String>): String {
 }
 
 func chainProbe(args: Array<String>): Bool {
-    try {
-        let (code, _, _) = executeWithOutput(args[0], args[1..args.size])
-        return code == 0
-    } catch (e: Exception) {
+    if (!netfilterAllowed) {
         return false
     }
+    let (ok, _) = netCmdRunner(args)
+    return ok
 }
 
 // 上游 addLocalnetworkToChain 的 15 条私有/保留网段。
@@ -101,7 +135,12 @@ func addLocalnetworkToChain(chain: String, bypass: Array<String>): Unit {
 }
 
 // setTProxyIPTables 装 tproxy 所需的 rule/route/iptables 面。返回 None 表示成功。
+// P1：netfilter 总闸关闭时零外部命令、明确报因；调用方（updateIPTables）配合
+// SetIptablesFatal(false) 实现"受限宿主安全降级不崩"。
 public func setTProxyIPTables(ifname: String, bypass: Array<String>, tport: Int64, dnsredir: Bool, dport: Int64): Option<Exception> {
+    if (!netfilterAllowed) {
+        return Some(Exception("netfilter modifications are disabled by the host (P1 platform isolation)"))
+    }
     if (!iptablesAvailable()) {
         return Some(Exception("current operations system are not support iptables or command iptables does not exist"))
     }
@@ -192,6 +231,18 @@ public func setTProxyIPTables(ifname: String, bypass: Array<String>, tport: Int6
 // cleanupTProxyIPTables 摘掉 setTProxyIPTables 装的东西（幂等：链不在就直接返回）。
 public func cleanupTProxyIPTables(): Unit {
     if (iptInterfaceName == "" || iptTProxyPort == 0) {
+        return
+    }
+    if (!netfilterAllowed) {
+        // P1：闸后关不得再对外发命令；只复位进程内上下文（规则清理是宿主/root 侧的事）。
+        log.Warnln("Cleanup tproxy linux iptables skipped: netfilter disabled by host (P1)")
+        if (dialer.DefaultRoutingMark.load() == ROUTING_MARK) {
+            dialer.DefaultRoutingMark.store(0)
+        }
+        iptInterfaceName = ""
+        iptTProxyPort = 0
+        iptDnsRedirect = false
+        iptDnsPort = 0
         return
     }
     let ifname = iptInterfaceName
