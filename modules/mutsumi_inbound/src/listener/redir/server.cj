@@ -3,10 +3,12 @@ package mutsumi_inbound.listener.redir
 // Linux REDIRECT / TPROXY TCP 入站（对齐 mihomo listener/redir）：
 //   - redir：getsockopt(SOL_IP, SO_ORIGINAL_DST=80) 取 NAT 前目标；
 //   - tproxy：监听 socket 设 IP_TRANSPARENT 后 bind，accept 后 localAddress 即原目标。
+// 数据面走原生非阻塞 POSIX TCP（mutsumi_base.common.net.NativeTcp*），
+// 不经 std.net TcpSocket，避免 MCC_AcquireRawData 崩溃。
 // UDP 版本需要 recvmsg ancillary data，std.net 未暴露 [-]。
-
+//
 import std.convert.*
-import std.net.{IPAddress, IPSocketAddress, TcpServerSocket, TcpSocket}
+import std.net.{IPAddress, IPSocketAddress}
 import std.sync.Mutex
 
 import mutsumi_inbound.adapter.inbound
@@ -15,65 +17,19 @@ import mutsumi_base.common.netip
 import mutsumi_contract.constant
 import mutsumi_log.log
 
-func parseSockaddr(buf: Array<Byte>): Option<String> {
-    if (buf.size < 8) {
-        return None
-    }
-    let fam = Int64(buf[0]) | (Int64(buf[1]) << 8)
-    if (fam == 2) {
-        let port = Int64(buf[2]) * 256 + Int64(buf[3])
-        let ip = "${Int64(buf[4])}.${Int64(buf[5])}.${Int64(buf[6])}.${Int64(buf[7])}"
-        return Some(net.JoinHostPort(ip, "${port}"))
-    }
-    if (fam == 10) {
-        if (buf.size < 24) {
-            return None
-        }
-        match (netip.AddrFromSlice(buf[8..24])) {
-            case Some(addr) =>
-                let port = Int64(buf[2]) * 256 + Int64(buf[3])
-                return Some(net.JoinHostPort(addr.toString(), "${port}"))
-            case None =>
-                return None
-        }
-    }
-    return None
-}
-
-func originalDst(sock: TcpSocket): Option<String> {
-    let buf = Array<Byte>(128, repeat: 0)
-    let len = Array<UIntNative>(1, { _ => UIntNative(128) })
-    let hb = unsafe { acquireArrayRawData(buf) }
-    let hl = unsafe { acquireArrayRawData(len) }
-    var ok = false
-    try {
-        sock.getSocketOption(0, 80, unsafe { CPointer<Unit>(hb.pointer) }, hl.pointer)
-        ok = true
-    } catch (_: Exception) {
-        ok = false
-    }
-    unsafe {
-        releaseArrayRawData(hb)
-        releaseArrayRawData(hl)
-    }
-    if (!ok) {
-        return None
-    }
-    return parseSockaddr(buf)
-}
-
 public class Listener <: constant.Listener {
-    private let srv: TcpServerSocket
+    private let bindAddr: IPSocketAddress
     private let bindText: String
     private let tunnel: constant.Tunnel
     private let additions: Array<inbound.Addition>
     private let tproxy: Bool
     private let lock: Mutex = Mutex()
     private var running: Bool = true
+    private var srv: Option<net.NativeTcpListener> = None
 
     init(bind: IPSocketAddress, text: String, tunnel: constant.Tunnel,
         additions: Array<inbound.Addition>, tproxy: Bool) {
-        this.srv = TcpServerSocket(bindAt: bind)
+        this.bindAddr = bind
         this.bindText = text
         this.tunnel = tunnel
         this.additions = additions
@@ -81,23 +37,31 @@ public class Listener <: constant.Listener {
     }
 
     func Start(): Option<Exception> {
-        try {
-            this.srv.reuseAddress = true
-        } catch (_: Exception) {}
-        if (this.tproxy) {
-            try {
-                // IP_TRANSPARENT=19（SOL_IP=0）；IPv6 的 IPV6_TRANSPARENT=75（SOL_IPV6=41）
-                this.srv.setSocketOptionIntNative(0, 19, IntNative(1))
-            } catch (_: Exception) {}
-            try {
-                this.srv.setSocketOptionIntNative(41, 75, IntNative(1))
-            } catch (_: Exception) {}
+        let ip = netip.MustParseAddr(this.bindAddr.address.toString())
+        let port = this.bindAddr.port
+        let (fdRes, serr) = net.NtcCreateSocket(ip)
+        if (serr.isSome()) {
+            return serr
         }
-        try {
-            this.srv.bind()
-        } catch (e: Exception) {
+        let fd = fdRes
+        let _ = net.NtcSetInt(fd, 1, 2, 1) // SO_REUSEADDR
+        if (this.tproxy) {
+            net.NtcEnableTransparent(fd)
+        }
+        if (let Some(e) <- net.NtcBind(fd, ip, port)) {
+            net.NtcCloseRaw(fd)
             return Some(e)
         }
+        if (let Some(e) <- net.NtcListen(fd, 1024)) {
+            net.NtcCloseRaw(fd)
+            return Some(e)
+        }
+        let (slotOpt, rerr) = net.EpollReactor.shared.Register(fd)
+        if (rerr.isSome()) {
+            net.NtcCloseRaw(fd)
+            return rerr
+        }
+        this.srv = Some(net.NativeTcpListener(fd, slotOpt.getOrThrow()))
         spawn { acceptLoop() }
         return None
     }
@@ -110,11 +74,18 @@ public class Listener <: constant.Listener {
             if (!alive) {
                 break
             }
-            var accepted: Option<TcpSocket> = None
+            let ln = match (this.srv) {
+                case Some(s) => s
+                case None => break
+            }
+            var accepted: Option<net.Conn> = None
             try {
-                accepted = Some(this.srv.accept())
+                accepted = Some(ln.Accept())
             } catch (_: Exception) {
-                if (!running) {
+                lock.lock()
+                let stillAlive = running
+                lock.unlock()
+                if (!stillAlive) {
                     break
                 }
                 continue
@@ -124,23 +95,25 @@ public class Listener <: constant.Listener {
         }
     }
 
-    private func handle(sock: TcpSocket): Unit {
+    private func handle(sock: net.Conn): Unit {
         var dst: Option<String> = None
         if (this.tproxy) {
-            match (sock.localAddress as IPSocketAddress) {
-                case Some(a) => dst = Some(a.toString())
-                case None => dst = None
-            }
+            dst = Some(sock.LocalAddr().toString())
         } else {
-            dst = originalDst(sock)
+            match (sock as net.NativeTcpConn) {
+                case Some(nc) =>
+                    dst = net.NtcGetOriginalDst(nc.Fd())
+                case None =>
+                    dst = None
+            }
         }
         if (dst.isNone()) {
-            try { sock.close() } catch (_: Exception) {}
+            try { sock.Close() } catch (_: Exception) {}
             return
         }
         let target = dst.getOrThrow()
         if (this.tproxy && target == this.Address()) {
-            try { sock.close() } catch (_: Exception) {}
+            try { sock.Close() } catch (_: Exception) {}
             return
         }
         let md = constant.Metadata()
@@ -148,9 +121,8 @@ public class Listener <: constant.Listener {
         md.Type = if (this.tproxy) { constant.Type.TPROXY } else { constant.Type.REDIR }
         md.SetRemoteAddress(target)
         inbound.ApplyAdditions(md, this.additions)
-        let wrapped = net.SysTCPConn(sock)
-        inbound.ApplyAdditions(md, [inbound.WithSrcAddr(wrapped.RemoteAddr())])
-        this.tunnel.HandleTCPConn(wrapped, md)
+        inbound.ApplyAdditions(md, [inbound.WithSrcAddr(sock.RemoteAddr())])
+        this.tunnel.HandleTCPConn(sock, md)
     }
 
     public func RawAddress(): String {
@@ -158,8 +130,8 @@ public class Listener <: constant.Listener {
     }
 
     public func Address(): String {
-        match (this.srv.localAddress as IPSocketAddress) {
-            case Some(a) => return a.toString()
+        match (this.srv) {
+            case Some(s) => return s.Addr().toString()
             case None => return this.bindText
         }
     }
@@ -168,7 +140,12 @@ public class Listener <: constant.Listener {
         lock.lock()
         try {
             running = false
-            try { this.srv.close() } catch (_: Exception) {}
+            match (this.srv) {
+                case Some(s) =>
+                    try { s.Close() } catch (_: Exception) {}
+                case None =>
+                    ()
+            }
         } finally {
             lock.unlock()
         }

@@ -396,11 +396,10 @@ public func New(): Buffer {
 }
 
 // TCP 中继专用：32KB 单块，摊薄每轮 read/write 的 syscall 次数。
+// 注：不从中继分片池复用（Cangjie 1.2.1 GC 在跨连接复用 32KB 大数组时
+// 会报 Invalid object/Check failed），每次新建数组由 GC 回收。
 public func NewRelay(): Buffer {
-    let si = nextShardIdx()
-    let b = Buffer(getPooled(si, relayBufferSize), 0, 0, relayBufferSize)
-    b.poolShard = si
-    return b
+    return Buffer(Array<Byte>(relayBufferSize, repeat: 0), 0, 0, relayBufferSize)
 }
 
 public func NewPacket(): Buffer {
