@@ -2,8 +2,8 @@ package mutsumi_base.common.net
 
 // 原生非阻塞 POSIX TCP（Linux 数据面热路径）：
 //   - socket/accept4 带 SOCK_NONBLOCK|SOCK_CLOEXEC，recv/send 永不阻塞 OS 工作线程；
-//   - EAGAIN/EINPROGRESS 时交给自研 epoll Reactor（epoll_reactor.cj）：
-//     单个 epoll fd + 后台纤程，槽位 Mutex + 读/写 Condition + gen 协议挂起；
+//   - EAGAIN/EINPROGRESS 时交给自研分片 epoll Reactor（epoll_reactor.cj）：
+//     每分片独立 epoll fd + eventfd + 后台纤程，槽位 Mutex + 读/写 Condition + gen 协议挂起；
 //     不调用任何运行时 fd 等待原语，也不 sleep 轮询；
 //   - fd 注册/关闭各一次 epoll_ctl（edge-triggered），关闭先 EPOLL_CTL_DEL、
 //     置 closed、递增 gen 并 notifyAll，再 close(fd)；

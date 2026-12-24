@@ -12,7 +12,7 @@ package mutsumi_base.common.net
 // 平台隔离：仅本文件使用 Linux epoll/eventfd FFI；非 Linux 目标可回退 sysnet.cj。
 
 import std.collection.ArrayList
-import std.sync.{Condition, Mutex}
+import std.sync.{AtomicInt64, Condition, Mutex}
 import mutsumi_base.common.pool.DefaultRawSlabPool
 
 @C
@@ -69,8 +69,8 @@ public class EpollSlot {
     let writeMu: Mutex
     let readCond: Condition
     let writeCond: Condition
-    var readGen: Int64 = 0
-    var writeGen: Int64 = 0
+    let readGen: AtomicInt64 = AtomicInt64(0)
+    let writeGen: AtomicInt64 = AtomicInt64(0)
     var readClosed: Bool = false
     var writeClosed: Bool = false
 
@@ -88,29 +88,23 @@ public class EpollSlot {
     }
 
     public func ReadGen(): Int64 {
-        readMu.lock()
-        let v = readGen
-        readMu.unlock()
-        return v
+        return readGen.load()
     }
 
     public func WriteGen(): Int64 {
-        writeMu.lock()
-        let v = writeGen
-        writeMu.unlock()
-        return v
+        return writeGen.load()
     }
 
     public func WakeAll(): Unit {
         readMu.lock()
         if (!readClosed) {
-            readGen += 1
+            readGen.fetchAdd(1)
             readCond.notifyAll()
         }
         readMu.unlock()
         writeMu.lock()
         if (!writeClosed) {
-            writeGen += 1
+            writeGen.fetchAdd(1)
             writeCond.notifyAll()
         }
         writeMu.unlock()
@@ -122,7 +116,7 @@ public class EpollSlot {
         if ((ev & readMask) != 0) {
             readMu.lock()
             if (!readClosed) {
-                readGen += 1
+                readGen.fetchAdd(1)
                 readCond.notifyAll()
             }
             readMu.unlock()
@@ -130,7 +124,7 @@ public class EpollSlot {
         if ((ev & writeMask) != 0) {
             writeMu.lock()
             if (!writeClosed) {
-                writeGen += 1
+                writeGen.fetchAdd(1)
                 writeCond.notifyAll()
             }
             writeMu.unlock()
@@ -140,12 +134,12 @@ public class EpollSlot {
     func markClosed(): Unit {
         readMu.lock()
         readClosed = true
-        readGen += 1
+        readGen.fetchAdd(1)
         readCond.notifyAll()
         readMu.unlock()
         writeMu.lock()
         writeClosed = true
-        writeGen += 1
+        writeGen.fetchAdd(1)
         writeCond.notifyAll()
         writeMu.unlock()
     }
@@ -158,7 +152,7 @@ func epollWaitRead(slot: EpollSlot, gen: Int64, deadlineMs: Int64): Option<Excep
             slot.readMu.unlock()
             return Some(ErrClosedException())
         }
-        if (slot.readGen != gen) {
+        if (slot.readGen.load() != gen) {
             slot.readMu.unlock()
             return None
         }
@@ -187,7 +181,7 @@ func epollWaitWrite(slot: EpollSlot, gen: Int64, deadlineMs: Int64): Option<Exce
             slot.writeMu.unlock()
             return Some(ErrClosedException())
         }
-        if (slot.writeGen != gen) {
+        if (slot.writeGen.load() != gen) {
             slot.writeMu.unlock()
             return None
         }
@@ -218,9 +212,16 @@ public func EpollWaitChange(slot: EpollSlot, gen: Int64, isWrite: Bool,
     return epollWaitRead(slot, gen, deadlineMs)
 }
 
-public class EpollReactor {
-    public static let shared: EpollReactor = EpollReactor()
+// 分片数量固定为 2 的幂次：fd & (shardCount - 1) O(1) 定位分片，
+// 每分片独立 epoll_fd/eventfd/槽位表/事件缓冲区/后台纤程。
+// 实测 4 分片把同一连接两向拆到不同 Reactor 纤程后 tail 反而变差
+// （direct-256 p95 2.75ms / p99 4.56ms，2 分片 p95 1.7ms / p99 ~3.1ms），
+// 故固定 2 分片：既保留多核并发，又不放大跨分片调度尾延迟。
+let ntcReactorShards: Int64 = 2
+let ntcReactorShardMask: Int64 = 1
 
+public class EpollShard {
+    let index: Int64
     private let startMu: Mutex = Mutex()
     private let tableMu: Mutex = Mutex()
     private var started: Bool = false
@@ -230,7 +231,9 @@ public class EpollReactor {
     private var seqCounter: Int64 = 0
     private var slots: ArrayList<Option<EpollSlot>> = ArrayList<Option<EpollSlot>>()
 
-    private init() {}
+    init(index: Int64) {
+        this.index = index
+    }
 
     private func ensureStarted(): Option<Exception> {
         startMu.lock()
@@ -441,6 +444,44 @@ public class EpollReactor {
             }
         } finally {
             DefaultRawSlabPool.Release(slab)
+        }
+    }
+}
+
+public class EpollReactor {
+    public static let shared: EpollReactor = EpollReactor()
+
+    private let shards: Array<EpollShard>
+
+    private init() {
+        this.shards = Array<EpollShard>(ntcReactorShards, { i => EpollShard(i) })
+    }
+
+    private func shardOf(fd: Int32): EpollShard {
+        let i = Int64(fd) & ntcReactorShardMask
+        return shards[i]
+    }
+
+    public func Register(fd: Int32): (Option<EpollSlot>, Option<Exception>) {
+        if (fd < 0) {
+            return (None, Some(Exception("epoll reactor: invalid fd ${fd}")))
+        }
+        return shardOf(fd).Register(fd)
+    }
+
+    public func Unregister(fd: Int32, slot: EpollSlot): Unit {
+        if (fd < 0) {
+            slot.markClosed()
+            return
+        }
+        shardOf(fd).Unregister(fd, slot)
+    }
+
+    public func Shutdown(): Unit {
+        var i: Int64 = 0
+        while (i < shards.size) {
+            shards[i].Shutdown()
+            i += 1
         }
     }
 }

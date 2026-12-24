@@ -240,6 +240,64 @@ public class EvpAead {
         }
     }
 
+    // 裸指针版：调用方直接给出堆外明文/密文地址，避免任何托管数组与 slab 中转。
+    // 仅用于无 AAD 的分块协议（Shadowsocks AEAD）；tag 布局与 SealInto/OpenInto 一致。
+    public func SealRaw(nonce: Array<Byte>, src: CPointer<UInt8>, srcLen: Int64,
+        dst: CPointer<UInt8>): Int64 {
+        if (nonce.size != EvpAead.NonceLen) {
+            throw IllegalArgumentException("evp_aead: nonce must be 12 bytes")
+        }
+        if (srcLen < 0 || srcLen > Int64(Int32.Max) - EvpAead.TagLen) {
+            throw IllegalArgumentException("evp_aead: raw src length out of range")
+        }
+        let slotOpt = borrowEvpCtx()
+        if (slotOpt.isNone()) {
+            throw Exception("openssl: EVP_CIPHER_CTX_new failed")
+        }
+        let slot = slotOpt.getOrThrow()
+        let meta = TinySlabPool.Borrow()
+        try {
+            CopyArrayToRaw(key, 0, meta.ptr, Int64(key.size))
+            let noncePtr = unsafe { meta.ptr + 32 }
+            CopyArrayToRaw(nonce, 0, noncePtr, Int64(nonce.size))
+            let lp = unsafe { CPointer<Int32>(meta.ptr + 48) }
+            return sealRaw(slot.ctx, meta.ptr, noncePtr, src, srcLen, meta.ptr, 0, dst, lp)
+        } finally {
+            TinySlabPool.Release(meta)
+            releaseEvpCtx(slot)
+        }
+    }
+
+    public func OpenRaw(nonce: Array<Byte>, src: CPointer<UInt8>, srcLen: Int64,
+        dst: CPointer<UInt8>): Option<Int64> {
+        if (nonce.size != EvpAead.NonceLen) {
+            throw IllegalArgumentException("evp_aead: nonce must be 12 bytes")
+        }
+        if (srcLen < EvpAead.TagLen || srcLen > Int64(Int32.Max)) {
+            return None
+        }
+        let slotOpt = borrowEvpCtx()
+        if (slotOpt.isNone()) {
+            return None
+        }
+        let slot = slotOpt.getOrThrow()
+        let meta = TinySlabPool.Borrow()
+        try {
+            CopyArrayToRaw(key, 0, meta.ptr, Int64(key.size))
+            let noncePtr = unsafe { meta.ptr + 32 }
+            CopyArrayToRaw(nonce, 0, noncePtr, Int64(nonce.size))
+            let lp = unsafe { CPointer<Int32>(meta.ptr + 48) }
+            let n = openRaw(slot.ctx, meta.ptr, noncePtr, src, srcLen, meta.ptr, 0, dst, lp)
+            if (n < 0) {
+                return None
+            }
+            return Some(n)
+        } finally {
+            TinySlabPool.Release(meta)
+            releaseEvpCtx(slot)
+        }
+    }
+
     // 公共区间校验 + 目标容量校验（Seal 需要 srcLen+16，Open 只需要 srcLen-16）。
     private func checkRanges(nonce: Array<Byte>, src: Array<Byte>, srcOff: Int64, srcLen: Int64,
         aad: Array<Byte>, aadOff: Int64, aadLen: Int64, dst: Array<Byte>, dstOff: Int64,

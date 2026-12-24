@@ -2,6 +2,8 @@ package mutsumi_base.common.net
 
 import mutsumi_base.common.pool.{RawSlabSize, RelaySlabPool}
 
+let SlabSplicePromoteBytes: Int64 = 8 * 1024
+
 // 堆外中继快路径：整条方向只 Borrow 一块，循环里只有
 //   recv(fd -> slab.ptr)  →  send(fd <- slab.ptr)
 // 两个 syscall，零托管数组、零用户态拷贝、零 GC 对象、零锁争用（分片池）。
@@ -15,39 +17,66 @@ public func CopySlab(dst: SlabConn, src: SlabConn): (Int64, Option<Exception>) {
     if (RawSlabSize <= 0) {
         return (0, Some(Exception("net: bad relay slab size")))
     }
-    // 零拷贝优先：两端都落到原生非阻塞 fd 时才试 splice，任一前提不成立
-    // （池满 / 内核不支持 / 被 MM_NO_SPLICE 关掉 / 一字节未动）就回退下面的 slab 循环。
+    // 两端都落到原生非阻塞 fd 时按单次读取块大小自适应：
+    //   - 小包（回显/交互）走 slab 直读直写，省掉管道与两次 splice 的额外唤醒；
+    //   - 任一次读到 >= SlabSplicePromoteBytes 的大块后切到 splice 零拷贝，
+    //     已搬运字节照常记账，切换前先把壳层预读倒空保证字节序不丢。
     if (SpliceOn()) {
         match (dst.NativePeer()) {
             case Some(dn) =>
                 match (src.NativePeer()) {
                     case Some(sn) =>
-                        // 前提：裸 fd 只看得到未进壳层的字节。先把 src 各层已预读的字节按原序
-                        // 写给 dst，再启用 splice，否则首批数据（握手后紧跟的请求）会被跳过。
-                        var pre: Int64 = 0
-                        let ps = RelaySlabPool.Borrow()
+                        let slab = RelaySlabPool.Borrow()
+                        var total: Int64 = 0
+                        var allowSplice = true
                         try {
                             while (true) {
-                                let (pn, _) = src.PendingSlab(ps)
-                                if (pn <= 0) {
-                                    break
+                                let (n, err) = src.ReadSlab(slab)
+                                if (n > 0) {
+                                    let werr = dst.WriteSlab(slab, n)
+                                    if (werr.isSome()) {
+                                        return (total, werr)
+                                    }
+                                    total += n
                                 }
-                                let werr = dst.WriteSlab(ps, pn)
-                                if (werr.isSome()) {
-                                    return (pre, werr)
+                                if (err.isSome()) {
+                                    if (err.getOrThrow() is EOFException) {
+                                        return (total, None)
+                                    }
+                                    return (total, err)
                                 }
-                                pre += pn
+                                if (n <= 0) {
+                                    return (total, None)
+                                }
+                                if (allowSplice && n >= SlabSplicePromoteBytes) {
+                                    while (true) {
+                                        let (pn, perr) = src.PendingSlab(slab)
+                                        if (pn > 0) {
+                                            let pwerr = dst.WriteSlab(slab, pn)
+                                            if (pwerr.isSome()) {
+                                                return (total, pwerr)
+                                            }
+                                            total += pn
+                                            continue
+                                        }
+                                        if (perr.isSome()) {
+                                            return (total, perr)
+                                        }
+                                        break
+                                    }
+                                    let (snBytes, serr, handled) = sn.SpliceInto(dn)
+                                    if (handled) {
+                                        if (snBytes > 0) {
+                                            src.OnSpliced(snBytes, true)
+                                            dst.OnSpliced(snBytes, false)
+                                        }
+                                        return (total + snBytes, serr)
+                                    }
+                                    allowSplice = false
+                                }
                             }
                         } finally {
-                            RelaySlabPool.Release(ps)
-                        }
-                        let (n, err, handled) = sn.SpliceInto(dn)
-                        if (handled) {
-                            if (n > 0) {
-                                src.OnSpliced(n, true)
-                                dst.OnSpliced(n, false)
-                            }
-                            return (pre + n, err)
+                            RelaySlabPool.Release(slab)
                         }
                     case None =>
                         let _ = 1

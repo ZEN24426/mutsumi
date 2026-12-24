@@ -32,6 +32,16 @@ public class RawSlab {
         this.ptr = ptr
         this.size = size
     }
+
+    // 只读切片视图：共享底层地址，不能独立 Release。用于精确长度读取
+    // （SlabConn.ReadSlab 按 slab.size 截断，视图让调用方只消费所需字节）。
+    public func Slice(offset: Int64, length: Int64): RawSlab {
+        if (offset < 0 || length < 0 || offset + length > size) {
+            throw IllegalArgumentException("raw slab: slice out of range")
+        }
+        let p = unsafe { ptr + offset }
+        return RawSlab(p, length)
+    }
 }
 
 public class RawSlabPool {

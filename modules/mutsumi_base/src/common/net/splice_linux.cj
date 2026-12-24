@@ -48,7 +48,7 @@ let spFlagMove: UInt32 = 0x01
 let spFlagNonblock: UInt32 = 0x02
 
 // 单次 splice 的搬运量：64KiB = 16 页，等于管道默认容量，是堆外块（32KiB）的两倍。
-let spChunk: Int64 = 65536
+let spChunk: Int64 = 512 * 1024
 
 // 池上限（根数）。128 根 = 256 个 fd，叠加 256 并发 x 2 socket 仍在 nofile=1024 内。
 let spPipeCap: Int64 = 128
