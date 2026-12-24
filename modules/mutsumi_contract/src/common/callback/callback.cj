@@ -2,17 +2,20 @@ package mutsumi_contract.common.callback
 
 import mutsumi_base.common.buf
 import mutsumi_base.common.net
+import mutsumi_base.common.pool.RawSlab
 import mutsumi_base.common.context
 import mutsumi_contract.constant
 
-class firstWriteCallBackConn <: constant.Conn {
+class firstWriteCallBackConn <: constant.Conn & net.SlabConn {
     let conn: constant.Conn
     let callback: (Option<Exception>) -> Unit
+    let slabInner: Option<net.SlabConn>
     var written: Bool = false
 
     init(conn: constant.Conn, callback: (Option<Exception>) -> Unit) {
         this.conn = conn
         this.callback = callback
+        this.slabInner = net.SlabChain(conn)
     }
 
     public func Write(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
@@ -31,6 +34,46 @@ class firstWriteCallBackConn <: constant.Conn {
             callback(err)
         }
         return err
+    }
+
+    public func ReadSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        match (slabInner) {
+            case Some(s) => return s.ReadSlab(slab)
+            case None => return (0, Some(Exception("callback conn: not slab capable")))
+        }
+    }
+
+    public func WriteSlab(slab: RawSlab, length: Int64): Option<Exception> {
+        let err = match (slabInner) {
+            case Some(s) => s.WriteSlab(slab, length)
+            case None => Some(Exception("callback conn: not slab capable"))
+        }
+        if (!written) {
+            written = true
+            callback(err)
+        }
+        return err
+    }
+
+    public func PendingSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        match (slabInner) {
+            case Some(s) => return s.PendingSlab(slab)
+            case None => return (0, None)
+        }
+    }
+
+    public func OnSpliced(n: Int64, asRead: Bool): Unit {
+        match (slabInner) {
+            case Some(s) => s.OnSpliced(n, asRead)
+            case None => let _ = n
+        }
+    }
+
+    public func NativePeer(): Option<net.NativeTcpConn> {
+        match (slabInner) {
+            case Some(s) => return s.NativePeer()
+            case None => return None
+        }
     }
 
     public func Upstream(): Any {
@@ -100,14 +143,16 @@ public func NewFirstWriteCallBackConn(c: constant.Conn, callback: (Option<Except
 
 // closeCallbackConn：Close 时触发一次回调（对齐 common/callback/close_callback.go）。
 // closeOnce 语义用 closed 标志实现（Cangjie 无 sync.Once，此处回调幂等）。
-class closeCallbackConn <: constant.Conn {
+class closeCallbackConn <: constant.Conn & net.SlabConn {
     let conn: constant.Conn
     let closeFunc: () -> Unit
+    let slabInner: Option<net.SlabConn>
     var closed: Bool = false
 
     init(conn: constant.Conn, closeFunc: () -> Unit) {
         this.conn = conn
         this.closeFunc = closeFunc
+        this.slabInner = net.SlabChain(conn)
     }
 
     public func Close(): Unit {
@@ -124,6 +169,41 @@ class closeCallbackConn <: constant.Conn {
 
     public func WriterReplaceable(): Bool {
         return true
+    }
+
+    public func ReadSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        match (slabInner) {
+            case Some(s) => return s.ReadSlab(slab)
+            case None => return (0, Some(Exception("callback conn: not slab capable")))
+        }
+    }
+
+    public func WriteSlab(slab: RawSlab, length: Int64): Option<Exception> {
+        match (slabInner) {
+            case Some(s) => return s.WriteSlab(slab, length)
+            case None => return Some(Exception("callback conn: not slab capable"))
+        }
+    }
+
+    public func PendingSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        match (slabInner) {
+            case Some(s) => return s.PendingSlab(slab)
+            case None => return (0, None)
+        }
+    }
+
+    public func OnSpliced(n: Int64, asRead: Bool): Unit {
+        match (slabInner) {
+            case Some(s) => s.OnSpliced(n, asRead)
+            case None => let _ = n
+        }
+    }
+
+    public func NativePeer(): Option<net.NativeTcpConn> {
+        match (slabInner) {
+            case Some(s) => return s.NativePeer()
+            case None => return None
+        }
     }
 
     public func Upstream(): Any {

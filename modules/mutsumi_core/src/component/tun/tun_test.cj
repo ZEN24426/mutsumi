@@ -3,16 +3,21 @@ package mutsumi_core.component.tun
 import std.unittest.*
 import std.unittest.testmacro.*
 import std.time.DateTime
+import mutsumi_base.common.pool.{TinySlabPool, CopyArrayToRaw, CopyRawToArray}
 
 func tunTestPipe(): (Int32, Int32) {
     let buf = Array<Byte>(pollFdSize, repeat: 0)
-    let h = unsafe { acquireArrayRawData(buf) }
-    let rc = unsafe { pipe(h.pointer) }
-    unsafe { releaseArrayRawData(h) }
-    if (rc != 0) {
-        throw Exception("pipe failed: ${rc}")
+    let slab = TinySlabPool.Borrow()
+    try {
+        let rc = unsafe { pipe(slab.ptr) }
+        if (rc != 0) {
+            throw Exception("pipe failed: ${rc}")
+        }
+        CopyRawToArray(slab.ptr, buf, 0, pollFdSize)
+        return (readI32Le(buf, 0), readI32Le(buf, 4))
+    } finally {
+        TinySlabPool.Release(slab)
     }
-    return (readI32Le(buf, 0), readI32Le(buf, 4))
 }
 
 @Test
@@ -22,9 +27,13 @@ class FdTunTests {
         let (rfd, wfd) = tunTestPipe()
         let tun = FdTun(rfd, owns: false)
         let payload = Array<Byte>(3, repeat: 0xAB)
-        let hp = unsafe { acquireArrayRawData(payload) }
-        let wrote = unsafe { write(wfd, hp.pointer, 3) }
-        unsafe { releaseArrayRawData(hp) }
+        let ps = TinySlabPool.Borrow()
+        let wrote = try {
+            CopyArrayToRaw(payload, 0, ps.ptr, 3)
+            unsafe { write(wfd, ps.ptr, 3) }
+        } finally {
+            TinySlabPool.Release(ps)
+        }
         @Assert(wrote == 3)
         let out = Array<Byte>(3, repeat: 0)
         let (n, rerr) = tun.Read(out, 0, 3)
@@ -45,14 +54,23 @@ class FdTunTests {
         tun.Close()
 
         let one = Array<Byte>(1, repeat: 0x5A)
-        let h1 = unsafe { acquireArrayRawData(one) }
-        let w2 = unsafe { write(wfd, h1.pointer, 1) }
+        let os = TinySlabPool.Borrow()
+        let w2 = try {
+            CopyArrayToRaw(one, 0, os.ptr, 1)
+            unsafe { write(wfd, os.ptr, 1) }
+        } finally {
+            TinySlabPool.Release(os)
+        }
         let got = Array<Byte>(1, repeat: 0)
-        let hg = unsafe { acquireArrayRawData(got) }
-        let r2 = unsafe { read(rfd, hg.pointer, 1) }
-        unsafe {
-            releaseArrayRawData(hg)
-            releaseArrayRawData(h1)
+        let gs = TinySlabPool.Borrow()
+        let r2 = try {
+            let n = unsafe { read(rfd, gs.ptr, 1) }
+            if (n > 0) {
+                CopyRawToArray(gs.ptr, got, 0, Int64(n))
+            }
+            n
+        } finally {
+            TinySlabPool.Release(gs)
         }
         @Assert(w2 == 1 && r2 == 1 && got[0] == 0x5A)
         let _ = unsafe { close(rfd) }

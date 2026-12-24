@@ -6,12 +6,13 @@ package mutsumi_inbound.listener.trusttunnel
 
 import std.collection.{ArrayList, HashMap}
 import std.convert.*
-import std.net.{IPAddress, IPSocketAddress, TcpServerSocket, TcpSocket}
+import std.net.{IPAddress, IPSocketAddress}
 import std.sync.Mutex
 
 import mutsumi_inbound.adapter.inbound
 import mutsumi_base.common.base64
 import mutsumi_base.common.net
+import mutsumi_base.common.netip
 import mutsumi_core.component.http2
 import mutsumi_core.component.tls
 import mutsumi_contract.constant
@@ -36,7 +37,7 @@ func parseBasicAuth(auth: String): Option<(String, String)> {
 }
 
 public class Listener <: constant.Listener {
-    private let srv: TcpServerSocket
+    private let bindAddr: IPSocketAddress
     private let text: String
     private let tunnel: constant.Tunnel
     private let additions: Array<inbound.Addition>
@@ -44,11 +45,12 @@ public class Listener <: constant.Listener {
     private let tlsCfg: tls.TLSConfig
     private let lock: Mutex = Mutex()
     private var running: Bool = true
+    private var srv: Option<net.NativeTcpListener> = None
 
     init(bind: IPSocketAddress, text: String, tunnel: constant.Tunnel,
         additions: Array<inbound.Addition>, users: HashMap<String, String>,
         tlsCfg: tls.TLSConfig) {
-        this.srv = TcpServerSocket(bindAt: bind)
+        this.bindAddr = bind
         this.text = text
         this.tunnel = tunnel
         this.additions = additions
@@ -57,11 +59,13 @@ public class Listener <: constant.Listener {
     }
 
     func Start(): Option<Exception> {
-        try {
-            this.srv.reuseAddress = true
-            this.srv.bind()
-        } catch (e: Exception) {
-            return Some(e)
+        let ip = netip.MustParseAddr(this.bindAddr.address.toString())
+        let (lnOpt, lerr) = net.NativeTcp.Listen(ip, this.bindAddr.port, true, "", 0, 1024)
+        match (lnOpt) {
+            case Some(ln) =>
+                this.srv = Some(ln)
+            case None =>
+                return lerr
         }
         spawn { acceptLoop() }
         return None
@@ -75,11 +79,18 @@ public class Listener <: constant.Listener {
             if (!alive) {
                 break
             }
-            var sockOpt: Option<TcpSocket> = None
+            let ln = match (this.srv) {
+                case Some(s) => s
+                case None => break
+            }
+            var sockOpt: Option<net.Conn> = None
             try {
-                sockOpt = Some(this.srv.accept())
+                sockOpt = Some(ln.Accept())
             } catch (_: Exception) {
-                if (!running) { break }
+                lock.lock()
+                let stillAlive = running
+                lock.unlock()
+                if (!stillAlive) { break }
                 continue
             }
             let sock = sockOpt.getOrThrow()
@@ -87,8 +98,7 @@ public class Listener <: constant.Listener {
         }
     }
 
-    private func handleConn(sock: TcpSocket): Unit {
-        let wrapped = net.SysTCPConn(sock)
+    private func handleConn(wrapped: net.Conn): Unit {
         let (tlsOpt, terr) = tls.Server(wrapped, this.tlsCfg)
         if (terr.isSome()) {
             try { wrapped.Close() } catch (_: Exception) {}
@@ -144,8 +154,8 @@ public class Listener <: constant.Listener {
     }
 
     public func Address(): String {
-        match (this.srv.localAddress as IPSocketAddress) {
-            case Some(a) => return a.toString()
+        match (this.srv) {
+            case Some(s) => return s.Addr().toString()
             case None => return this.text
         }
     }
@@ -154,7 +164,12 @@ public class Listener <: constant.Listener {
         lock.lock()
         try {
             running = false
-            try { this.srv.close() } catch (_: Exception) {}
+            match (this.srv) {
+                case Some(s) =>
+                    try { s.Close() } catch (_: Exception) {}
+                case None =>
+                    ()
+            }
         } finally {
             lock.unlock()
         }

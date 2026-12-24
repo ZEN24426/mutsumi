@@ -1,11 +1,11 @@
 package mutsumi_base.common.observable
 
 import std.collection.ArrayList
-import std.sync.{AtomicInt64, MultiConditionMonitor, ConditionID}
+import std.sync.{AtomicInt64, Mutex, Condition}
 
 public class Iterable<T> {
-    private let mon: MultiConditionMonitor = MultiConditionMonitor()
-    private let cid: ConditionID
+    private let mon: Mutex = Mutex()
+    private let cid: Condition
     private let items: ArrayList<T> = ArrayList<T>()
     private var closed: Bool = false
     // 订阅者计数：Add 只在确实有人听的时候才进 monitor。无订阅者的日志热路径由
@@ -24,7 +24,7 @@ public class Iterable<T> {
 
     public init() {
         mon.lock()
-        cid = mon.newCondition()
+        cid = mon.condition()
         mon.unlock()
     }
 
@@ -39,7 +39,7 @@ public class Iterable<T> {
             return
         }
         items.add(item)
-        mon.notify(cid)
+        cid.notify()
         mon.unlock()
     }
 
@@ -52,14 +52,14 @@ public class Iterable<T> {
     public func Close(): Unit {
         mon.lock()
         closed = true
-        mon.notifyAll(cid)
+        cid.notifyAll()
         mon.unlock()
     }
 
     public func Take(): Option<T> {
         mon.lock()
         while (items.size == 0 && !closed) {
-            mon.wait(cid)
+            cid.wait()
         }
         if (items.size == 0) {
             mon.unlock()
@@ -83,15 +83,15 @@ public class Iterable<T> {
 }
 
 public class Subscriber<T> {
-    private let mon: MultiConditionMonitor = MultiConditionMonitor()
-    private let cid: ConditionID
+    private let mon: Mutex = Mutex()
+    private let cid: Condition
     private let buffer: ArrayList<T> = ArrayList<T>()
     private var closed: Bool = false
     var retired: Bool = false
 
     init() {
         mon.lock()
-        cid = mon.newCondition()
+        cid = mon.condition()
         mon.unlock()
     }
 
@@ -102,14 +102,14 @@ public class Subscriber<T> {
             return
         }
         buffer.add(item)
-        mon.notify(cid)
+        cid.notify()
         mon.unlock()
     }
 
     func Take(): Option<T> {
         mon.lock()
         while (buffer.size == 0 && !closed) {
-            mon.wait(cid)
+            cid.wait()
         }
         if (buffer.size == 0) {
             mon.unlock()
@@ -134,7 +134,7 @@ public class Subscriber<T> {
     func Close(): Unit {
         mon.lock()
         closed = true
-        mon.notifyAll(cid)
+        cid.notifyAll()
         mon.unlock()
     }
 }
@@ -164,7 +164,7 @@ public class Subscription<T> {
 public class Observable<T> {
     private let iterable: Iterable<T>
     private let listeners: ArrayList<Subscriber<T>>
-    private let mutex: MultiConditionMonitor = MultiConditionMonitor()
+    private let mutex: Mutex = Mutex()
     private var done: Bool
 
     public init(iterable: Iterable<T>) {

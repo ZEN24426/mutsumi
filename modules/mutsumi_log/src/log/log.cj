@@ -1,10 +1,9 @@
 package mutsumi_log.log
 
-import std.console.Console
 import std.sync.{AtomicBool, AtomicUInt32}
 import mutsumi_base.common.observable
 import std.time.{DateTime}
-import std.env.getVariable
+import std.env.{getVariable, getStdOut}
 import mutsumi_base.common.utils.GoQuote
 
 type LogLevelT = LogLevel
@@ -82,7 +81,7 @@ public func Debugln(msg: String): Unit {
 
 public func Fatalln(msg: String): Unit {
     println(msg)
-    Console.stdOut.flush()
+    getStdOut().flush()
     throw Exception(msg)
 }
 
@@ -94,16 +93,16 @@ public func FatalLine(msg: String): Unit {
         let sb = StringBuilder()
         sb.append("\u{1b}[31mFATA\u{1b}[0m[${FormatLogTimestamp(DateTime.now())}]")
         appendColoredMessage(sb, msg)
-        Console.stdOut.writeln(sb.toString())
+        getStdOut().writeln(sb.toString())
     } else {
         let sb = StringBuilder()
         sb.append("time=\"")
         sb.append(FormatLogTimestamp(DateTime.now()))
         sb.append("\" level=fatal msg=")
         appendValue(sb, msg)
-        Console.stdOut.writeln(sb.toString())
+        getStdOut().writeln(sb.toString())
     }
-    Console.stdOut.flush()
+    getStdOut().flush()
 }
 
 // SubscriberCount：当前控制器日志订阅者数量（与 #80 零锁短路判的 subs 同一个数）。
@@ -192,7 +191,7 @@ public func FormatLogTimestamp(dt: DateTime): String {
     let sb = StringBuilder()
     padTo(sb, dt.year, 4)
     sb.append("-")
-    padTo(sb, dt.monthValue, 2)
+    padTo(sb, dt.month.toInteger(), 2)
     sb.append("-")
     padTo(sb, dt.dayOfMonth, 2)
     sb.append("T")
@@ -309,7 +308,7 @@ private func printLog(data: Event): Unit {
         return
     }
     // println 走缓冲写：重定向到文件时 tail 有延迟、进程被 kill 还会丢日志。
-    // 上游 logrus 逐条直写 os.Stderr，这里用 Console.stdOut + 显式 flush 对齐。
-    Console.stdOut.writeln(FormatEventLine(data))
-    Console.stdOut.flush()
+    // 上游 logrus 逐条直写 os.Stderr，这里用 getStdOut() + 显式 flush 对齐。
+    getStdOut().writeln(FormatEventLine(data))
+    getStdOut().flush()
 }

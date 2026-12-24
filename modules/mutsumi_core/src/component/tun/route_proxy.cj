@@ -7,7 +7,7 @@ package mutsumi_core.component.tun
 
 import std.collection.{ArrayList, HashMap}
 import std.random.Random
-import std.sync.{ConditionID, MultiConditionMonitor, Mutex}
+import std.sync.{Mutex, Condition}
 
 import mutsumi_base.common.io
 import mutsumi_base.common.net
@@ -27,8 +27,8 @@ class RouteTcpFlow {
     let srcPort: Int64
     let dstPort: Int64
     let mux = Mutex()
-    let mon = MultiConditionMonitor()
-    let cid: ConditionID
+    let mon = Mutex()
+    let cid: Condition
     var closed = false
     var eof = false
     var clientNext: Int64
@@ -50,7 +50,7 @@ class RouteTcpFlow {
         this.clientNext = seg.Seq + 1
         this.serverNext = isn + 1
         this.mon.lock()
-        this.cid = this.mon.newCondition()
+        this.cid = this.mon.condition()
         this.mon.unlock()
     }
 
@@ -92,7 +92,7 @@ class RouteTcpFlow {
                 this.clientNext += seg.Payload.size
                 this.recv.add(seg.Payload)
                 this.mon.lock()
-                this.mon.notifyAll(this.cid)
+                this.cid.notifyAll()
                 this.mon.unlock()
             }
             this.send(this.serverNext, this.clientNext, TcpFlagACK,
@@ -104,7 +104,7 @@ class RouteTcpFlow {
             this.send(this.serverNext, this.clientNext, TcpFlagACK,
                 Array<Byte>(0, repeat: 0), false)
             this.mon.lock()
-            this.mon.notifyAll(this.cid)
+            this.cid.notifyAll()
             this.mon.unlock()
         }
     }
@@ -134,7 +134,7 @@ class RouteTcpFlow {
                 if (this.readDeadline > 0 && nowMs() >= this.readDeadline) {
                     return (0, Some(Exception("tun: tcp read timeout")))
                 }
-                this.mon.wait(this.cid, timeout: Duration.millisecond * 100)
+                this.cid.wait(timeout: Duration.millisecond * 100)
             }
         } finally {
             this.mon.unlock()
@@ -172,7 +172,7 @@ class RouteTcpFlow {
         this.eof = true
         this.mux.unlock()
         this.mon.lock()
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
         this.proxy.remove(this.key)
     }
@@ -225,7 +225,7 @@ class RouteTcpFlow {
         }
         this.mux.unlock()
         this.mon.lock()
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
         this.proxy.remove(this.key)
     }

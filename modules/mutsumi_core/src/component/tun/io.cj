@@ -9,6 +9,7 @@ package mutsumi_core.component.tun
 import std.sync.Mutex
 
 import mutsumi_base.common.io
+import mutsumi_base.common.pool.{TinySlabPool, SmallSlabPool, LargeSlabPool, SmallSlabSize, LargeSlabSize, CopyArrayToRaw, CopyRawToArray}
 
 public interface TunIO {
     func Read(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>)
@@ -73,21 +74,28 @@ func readU16Le(b: Array<Byte>, at: Int64): Int64 {
 // openWakePipe 建立自唤醒匿名管道；失败返回 (-1, -1)，此时 Read 退回
 // 纯阻塞语义（与旧版一致，只是失去无破坏唤醒能力，不改变正确性）。
 func openWakePipe(): (Int32, Int32) {
-    let buf = Array<Byte>(pollFdSize, repeat: 0)
-    let h = unsafe { acquireArrayRawData(buf) }
-    let rc = unsafe { pipe(h.pointer) }
-    unsafe { releaseArrayRawData(h) }
-    if (rc != 0) {
-        return (-1, -1)
+    let slab = TinySlabPool.Borrow()
+    try {
+        let rc = unsafe { pipe(slab.ptr) }
+        if (rc != 0) {
+            return (-1, -1)
+        }
+        let buf = Array<Byte>(pollFdSize, repeat: 0)
+        CopyRawToArray(slab.ptr, buf, 0, pollFdSize)
+        return (readI32Le(buf, 0), readI32Le(buf, 4))
+    } finally {
+        TinySlabPool.Release(slab)
     }
-    (readI32Le(buf, 0), readI32Le(buf, 4))
 }
 
 func writeWakeByte(w: Int32): Unit {
-    let b = Array<Byte>(1, repeat: 1)
-    let h = unsafe { acquireArrayRawData(b) }
-    let _ = unsafe { write(w, h.pointer, 1) }
-    unsafe { releaseArrayRawData(h) }
+    let slab = TinySlabPool.Borrow()
+    try {
+        unsafe { slab.ptr.write(UInt8(1)) }
+        let _ = unsafe { write(w, slab.ptr, 1) }
+    } finally {
+        TinySlabPool.Release(slab)
+    }
 }
 
 // pollReady 同时等 tunFd 可读与唤醒字节到达；返回 true 表示 tunFd 可读。
@@ -99,11 +107,16 @@ func pollReady(fd: Int32, wakeR: Int32): (Bool, Option<Exception>) {
     putI32Le(fds, 4, Int32(pollIn))
     putI32Le(fds, pollFdSize, wakeR)
     putI32Le(fds, pollFdSize + 4, Int32(pollIn))
-    let h = unsafe { acquireArrayRawData(fds) }
-    let rc = unsafe { poll(h.pointer, 2, -1) }
-    unsafe { releaseArrayRawData(h) }
-    if (rc < 0) {
-        return (false, Some(Exception("tun: poll failed: ${rc}")))
+    let slab = TinySlabPool.Borrow()
+    try {
+        CopyArrayToRaw(fds, 0, slab.ptr, pollFdSize * 2)
+        let rc = unsafe { poll(slab.ptr, 2, -1) }
+        if (rc < 0) {
+            return (false, Some(Exception("tun: poll failed: ${rc}")))
+        }
+        CopyRawToArray(slab.ptr, fds, 0, pollFdSize * 2)
+    } finally {
+        TinySlabPool.Release(slab)
     }
     let reventsTun = readU16Le(fds, 6)
     let reventsWake = readU16Le(fds, pollFdSize + 6)
@@ -156,9 +169,13 @@ public class FdTun <: TunIO {
         let flags = tunIffTun | tunIffNoPi
         req[16] = UInt8(flags & 0xff)
         req[17] = UInt8((flags >> 8) & 0xff)
-        let h = unsafe { acquireArrayRawData(req) }
-        let rc = unsafe { ioctl(f, tunSetIff, h.pointer) }
-        unsafe { releaseArrayRawData(h) }
+        let slab = TinySlabPool.Borrow()
+        let rc = try {
+            CopyArrayToRaw(req, 0, slab.ptr, tunIfReqSize)
+            unsafe { ioctl(f, tunSetIff, slab.ptr) }
+        } finally {
+            TinySlabPool.Release(slab)
+        }
         if (rc < 0) {
             let _ = unsafe { close(f) }
             throw Exception("tun: TUNSETIFF failed: ${rc}")
@@ -234,42 +251,50 @@ public class FdTun <: TunIO {
     }
 
     func rawRead(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
-        let tmp = Array<Byte>(length, repeat: 0)
-        let h = unsafe { acquireArrayRawData(tmp) }
-        let n = unsafe { read(this.fd, h.pointer, IntNative(length)) }
-        unsafe { releaseArrayRawData(h) }
-        if (n < 0) {
-            return (0, Some(Exception("tun: read failed")))
+        if (length > LargeSlabSize) {
+            return (0, Some(Exception("tun: read too large")))
         }
-        if (n == 0) {
-            return (0, Some(io.EOFException()))
+        let small = length <= SmallSlabSize
+        let slab = if (small) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
+        try {
+            let n = unsafe { read(this.fd, slab.ptr, IntNative(length)) }
+            if (n < 0) {
+                return (0, Some(Exception("tun: read failed")))
+            }
+            if (n == 0) {
+                return (0, Some(io.EOFException()))
+            }
+            let rn = Int64(n)
+            CopyRawToArray(slab.ptr, b, offset, rn)
+            return (rn, None)
+        } finally {
+            if (small) { SmallSlabPool.Release(slab) } else { LargeSlabPool.Release(slab) }
         }
-        let rn = Int64(n)
-        for (i in 0..rn) {
-            b[offset + i] = tmp[i]
-        }
-        return (rn, None)
     }
 
     public func Write(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
         if (length <= 0 || this.closed) {
             return (0, Some(Exception("tun: write on closed")))
         }
-        let tmp = Array<Byte>(length, repeat: 0)
-        for (i in 0..length) {
-            tmp[i] = b[offset + i]
+        if (length > LargeSlabSize) {
+            return (0, Some(Exception("tun: write too large")))
         }
-        this.wmux.lock()
+        let small = length <= SmallSlabSize
+        let slab = if (small) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
         try {
-            let h = unsafe { acquireArrayRawData(tmp) }
-            let n = unsafe { write(this.fd, h.pointer, IntNative(length)) }
-            unsafe { releaseArrayRawData(h) }
-            if (n < 0) {
-                return (0, Some(Exception("tun: write failed")))
+            CopyArrayToRaw(b, offset, slab.ptr, length)
+            this.wmux.lock()
+            try {
+                let n = unsafe { write(this.fd, slab.ptr, IntNative(length)) }
+                if (n < 0) {
+                    return (0, Some(Exception("tun: write failed")))
+                }
+                return (Int64(n), None)
+            } finally {
+                this.wmux.unlock()
             }
-            return (Int64(n), None)
         } finally {
-            this.wmux.unlock()
+            if (small) { SmallSlabPool.Release(slab) } else { LargeSlabPool.Release(slab) }
         }
     }
 

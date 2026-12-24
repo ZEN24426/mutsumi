@@ -8,7 +8,7 @@ package mutsumi_core.component.http2
 
 import std.collection.{ArrayList, HashMap}
 import std.convert.*
-import std.sync.{ConditionID, MultiConditionMonitor, Mutex}
+import std.sync.{Mutex, Condition}
 import std.time.DateTime
 
 import mutsumi_base.common.hpack
@@ -147,19 +147,19 @@ class H2Stream {
     var body: ArrayList<Byte> = ArrayList<Byte>()
     var done: Bool = false
     var err: Option<Exception> = None
-    let mon: MultiConditionMonitor = MultiConditionMonitor()
-    let cid: ConditionID
+    let mon: Mutex = Mutex()
+    let cid: Condition
 
     init() {
         mon.lock()
-        cid = mon.newCondition()
+        cid = mon.condition()
         mon.unlock()
     }
 
     func finish(): Unit {
         mon.lock()
         done = true
-        mon.notifyAll(cid)
+        cid.notifyAll()
         mon.unlock()
     }
 
@@ -169,7 +169,7 @@ class H2Stream {
             err = Some(e)
         }
         done = true
-        mon.notifyAll(cid)
+        cid.notifyAll()
         mon.unlock()
     }
 
@@ -184,7 +184,7 @@ class H2Stream {
                         Some(Exception("h2: stream timeout")))
                 }
                 let waitMs = if (left < 100) { left } else { 100 }
-                mon.wait(cid, timeout: Duration.millisecond * waitMs)
+                cid.wait(timeout: Duration.millisecond * waitMs)
             }
             if (err.isSome()) {
                 return (None, Array<Byte>(0, repeat: 0), err)

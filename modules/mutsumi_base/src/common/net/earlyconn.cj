@@ -77,10 +77,6 @@ class earlyConn <: ExtendedConn {
         return Success()
     }
 
-    public func ReaderPossiblyReplaceable(): Bool {
-        return !Success()
-    }
-
     public func WriterReplaceable(): Bool {
         return true
     }

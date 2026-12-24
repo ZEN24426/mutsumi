@@ -12,7 +12,7 @@ package mutsumi_outbound.adapter.provider
 
 import std.collection.{ArrayList, HashMap, HashSet}
 import std.regex.Regex
-import std.sync.{AtomicInt64, ConditionID, MultiConditionMonitor, Mutex}
+import std.sync.{AtomicInt64, Mutex, Condition}
 import std.time.DateTime
 
 import mutsumi_base.common.context
@@ -46,8 +46,8 @@ class extraOption {
 
 // errGroup：并发受限任务组（对照 Go errgroup.Group + SetLimit(10)）。
 class errGroup {
-    private let mon = MultiConditionMonitor()
-    private let cid: ConditionID
+    private let mon = Mutex()
+    private let cid: Condition
     private let limit: Int64
     private var running: Int64 = 0
     private var active: Int64 = 0 // running + 等待 acquire 的
@@ -55,7 +55,7 @@ class errGroup {
     init(limit: Int64) {
         this.limit = limit
         this.mon.lock()
-        this.cid = this.mon.newCondition()
+        this.cid = this.mon.condition()
         this.mon.unlock()
     }
 
@@ -67,7 +67,7 @@ class errGroup {
         spawn {
             mon.lock()
             while (running >= limit) {
-                mon.wait(cid, timeout: Duration.millisecond * 200)
+                cid.wait(timeout: Duration.millisecond * 200)
             }
             running += 1
             mon.unlock()
@@ -79,7 +79,7 @@ class errGroup {
             mon.lock()
             running -= 1
             active -= 1
-            mon.notifyAll(cid)
+            cid.notifyAll()
             mon.unlock()
         }
     }
@@ -88,7 +88,7 @@ class errGroup {
     func wait(): Unit {
         this.mon.lock()
         while (this.active > 0) {
-            this.mon.wait(this.cid, timeout: Duration.millisecond * 200)
+            this.cid.wait(timeout: Duration.millisecond * 200)
         }
         this.mon.unlock()
     }

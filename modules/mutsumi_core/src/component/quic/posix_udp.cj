@@ -1,12 +1,20 @@
 package mutsumi_core.component.quic
 
-// POSIX UDP 收发（Linux 与 OHOS musl 共用原语）：poll + 自唤醒管道取代
-// std.net 短 receiveTimeout 轮询；所有收发均走标准 libc 符号。
-// 收侧用 MSG_DONTWAIT 先取包，仅无可读时进入 poll（同时等 UDP fd 与唤醒管道），
-// Close 写唤醒字节即可让阻塞中的 poll 毫秒级返回，fd 延迟到最后一个读者退出再关。
+// POSIX 非阻塞 UDP（Linux 与 OHOS musl 共用原语）：
+//   - socket 直接带 SOCK_NONBLOCK|SOCK_CLOEXEC，recvfrom/sendto 永不阻塞 OS 线程；
+//   - 复用 epoll_reactor.cj（EPOLLET + gen + Condition），无 poll/pipe/sleep 轮询；
+//   - 关闭顺序：EPOLL_CTL_DEL → closed → 两方向 gen 递增 + notifyAll → close(fd)；
+//   - 地址结构、长度槽与收发缓冲全部走堆外 Slab（Tiny/Small/Large 分片池），
+//     托管数组接口只做 CopyArrayToRaw/CopyRawToArray 宽拷贝，零 acquireArrayRawData；
+//   - PATH 另提供 CPointer<UInt8> 直通接口，供 QUIC 层堆外缓冲直接收发。
 
 import std.net.{IPAddress, IPSocketAddress}
 import std.sync.Mutex
+import std.time.DateTime
+
+import mutsumi_base.common.net.{EpollReactor, EpollSlot, EpollWaitChange}
+import mutsumi_base.common.pool.{RawSlab, TinySlabPool, SmallSlabPool, LargeSlabPool,
+    SmallSlabSize, LargeSlabSize, CopyArrayToRaw, CopyRawToArray}
 
 @C
 foreign func socket(domain: Int32, kind: Int32, protocol: Int32): Int32
@@ -33,135 +41,107 @@ foreign func getsockname(fd: Int32, addr: CPointer<UInt8>, len: CPointer<UInt32>
 foreign func close(fd: Int32): Int32
 
 @C
-foreign func pipe(fds: CPointer<UInt8>): Int32
-
-@C
-foreign func read(fd: Int32, buf: CPointer<UInt8>, count: IntNative): IntNative
-
-@C
-foreign func write(fd: Int32, buf: CPointer<UInt8>, count: IntNative): IntNative
-
-@C
-foreign func poll(fds: CPointer<UInt8>, nfds: Int32, timeout: Int32): Int32
-
-@C
 foreign func inet_pton(af: Int32, src: CString, dst: CPointer<UInt8>): Int32
 
 @C
 foreign func inet_ntop(af: Int32, src: CPointer<UInt8>, dst: CPointer<UInt8>,
     size: UInt32): CPointer<UInt8>
 
+@C
+foreign func __errno_location(): CPointer<Int32>
+
 let afInet: Int32 = 2
 let afInet6: Int32 = 10
 let sockDgram: Int32 = 2
+let sockNonBlock: Int32 = 0x800
+let sockCloexec: Int32 = 0x80000
 let solSocket: Int32 = 1
 let soRcvbuf: Int32 = 8
 let soSndbuf: Int32 = 7
 let msgDontWait: Int32 = 0x40
-let pollFdSize: Int64 = 8
-let pollIn: Int64 = 0x0001
-let pollErr: Int64 = 0x0008
-let pollHup: Int64 = 0x0010
-let pollNval: Int64 = 0x0020
+let udpEINTR: Int32 = 4
+let udpEAGAIN: Int32 = 11
 
-func putI32Le(b: Array<Byte>, at: Int64, v: Int32): Unit {
+// rxScratch 布局（1024B）
+let rxAddrOff: Int64 = 0
+let rxLenOff: Int64 = 32
+let rxTextOff: Int64 = 64
+let rxLastFromOff: Int64 = 160
+// txScratch 布局（1024B）
+let txAddrOff: Int64 = 128
+let txOptOff: Int64 = 192
+
+func udpNowMs(): Int64 {
+    return DateTime.now().toUnixTimeStamp().toMilliseconds()
+}
+
+func udpErrno(): Int32 {
+    return unsafe { __errno_location().read() }
+}
+
+func zeroRaw(p: CPointer<UInt8>, n: Int64): Unit {
+    var i: Int64 = 0
+    while (i < n) {
+        unsafe { (p + i).write(UInt8(0)) }
+        i += 1
+    }
+}
+
+func writeI32Raw(p: CPointer<UInt8>, v: Int32): Unit {
     let u = Int64(v)
-    b[at] = UInt8(u & 0xff)
-    b[at + 1] = UInt8((u >> 8) & 0xff)
-    b[at + 2] = UInt8((u >> 16) & 0xff)
-    b[at + 3] = UInt8((u >> 24) & 0xff)
-}
-
-func readI32Le(b: Array<Byte>, at: Int64): Int32 {
-    var v: Int64 = 0
-    for (i in 0..4) {
-        v = v | (Int64(b[at + i]) << (8 * i))
+    unsafe {
+        (p + 0).write(UInt8(u & 0xff))
+        (p + 1).write(UInt8((u >> 8) & 0xff))
+        (p + 2).write(UInt8((u >> 16) & 0xff))
+        (p + 3).write(UInt8((u >> 24) & 0xff))
     }
-    return Int32(v)
 }
 
-func readU16Le(b: Array<Byte>, at: Int64): Int64 {
-    return Int64(b[at]) | (Int64(b[at + 1]) << 8)
-}
-
-func writeWakeByte(w: Int32): Unit {
-    let b = Array<Byte>(1, repeat: 1)
-    let h = unsafe { acquireArrayRawData(b) }
-    let _ = unsafe { write(w, h.pointer, 1) }
-    unsafe { releaseArrayRawData(h) }
-}
-
-func openWakePipe(): (Int32, Int32) {
-    let buf = Array<Byte>(pollFdSize, repeat: 0)
-    let h = unsafe { acquireArrayRawData(buf) }
-    let rc = unsafe { pipe(h.pointer) }
-    unsafe { releaseArrayRawData(h) }
-    if (rc != 0) {
-        return (-1, -1)
+func encodeSockaddrRaw(host: String, port: Int64, out: CPointer<UInt8>): UInt32 {
+    let isV6 = host.contains(":")
+    let af = if (isV6) { afInet6 } else { afInet }
+    zeroRaw(out, 28)
+    unsafe {
+        (out + 0).write(UInt8(af & 0xff))
+        (out + 1).write(UInt8((af >> 8) & 0xff))
+        (out + 2).write(UInt8((port >> 8) & 0xff))
+        (out + 3).write(UInt8(port & 0xff))
     }
-    (readI32Le(buf, 0), readI32Le(buf, 4))
-}
-
-func encodeV4(host: String, port: Int64): Array<Byte> {
-    let sa = Array<Byte>(16, repeat: 0)
-    sa[0] = UInt8(afInet & 0xff)
-    sa[1] = UInt8((afInet >> 8) & 0xff)
-    sa[2] = UInt8((port >> 8) & 0xff)
-    sa[3] = UInt8(port & 0xff)
+    let off: Int64 = if (isV6) { 8 } else { 4 }
     let cs = unsafe { LibC.mallocCString(host) }
-    let h = unsafe { acquireArrayRawData(sa) }
-    let rc = unsafe { inet_pton(afInet, cs, h.pointer + 4) }
-    unsafe { releaseArrayRawData(h) }
+    let rc = unsafe { inet_pton(af, cs, out + off) }
     unsafe { free(cs) }
     if (rc != 1) {
-        return Array<Byte>(0, repeat: 0)
+        return 0
     }
-    return sa
-}
-
-func encodeV6(host: String, port: Int64): Array<Byte> {
-    let sa = Array<Byte>(28, repeat: 0)
-    sa[0] = UInt8(afInet6 & 0xff)
-    sa[1] = UInt8((afInet6 >> 8) & 0xff)
-    sa[2] = UInt8((port >> 8) & 0xff)
-    sa[3] = UInt8(port & 0xff)
-    let cs = unsafe { LibC.mallocCString(host) }
-    let h = unsafe { acquireArrayRawData(sa) }
-    let rc = unsafe { inet_pton(afInet6, cs, h.pointer + 8) }
-    unsafe { releaseArrayRawData(h) }
-    unsafe { free(cs) }
-    if (rc != 1) {
-        return Array<Byte>(0, repeat: 0)
-    }
-    return sa
+    return if (isV6) { UInt32(28) } else { UInt32(16) }
 }
 
 public class PosixUdp {
     private var fd: Int32 = -1
-    private var wakeR: Int32 = -1
-    private var wakeW: Int32 = -1
     private var closed: Bool = false
     private var activeReaders: Int64 = 0
     private var boundPort: UInt16 = 0
+    private let slot: EpollSlot
     private let stateLock: Mutex = Mutex()
     private let rxLock: Mutex = Mutex()
-    // 仅 rxLock 下复用：收包地址、pollfd 与地址文本临时区。
-    private let srcAddrBuf = Array<Byte>(28, repeat: 0)
-    private let srcLenBuf = Array<UInt32>(1, repeat: 0)
-    private let pollBuf = Array<Byte>(pollFdSize * 2, repeat: 0)
-    private let textBuf = Array<Byte>(64, repeat: 0)
-    private var lastFromRaw = Array<Byte>(0, repeat: 0)
-    private var lastFromAddr: Option<IPSocketAddress> = None
-    // stateLock 下复用：最近一次发送目标，避免每包重复字符串解析。
+    private let txScratch: RawSlab
+    private let rxScratch: RawSlab
+    private var released: Bool = false
+    // stateLock 下复用：最近一次发送目标
     private var lastTargetHost: String = ""
     private var lastTargetPort: Int64 = -1
-    private var lastTargetRaw = Array<Byte>(0, repeat: 0)
     private var lastTargetAlen: UInt32 = 0
+    private var lastTargetReady: Bool = false
+    // rxLock 下复用：最近一次来源地址缓存
+    private var lastFromAddr: Option<IPSocketAddress> = None
+    private var lastFromLen: UInt32 = 0
 
-    private init(fd: Int32, wakeR: Int32, wakeW: Int32) {
+    private init(fd: Int32, slot: EpollSlot) {
         this.fd = fd
-        this.wakeR = wakeR
-        this.wakeW = wakeW
+        this.slot = slot
+        this.txScratch = TinySlabPool.Borrow()
+        this.rxScratch = TinySlabPool.Borrow()
     }
 
     public static func Bind(bindAddr: IPSocketAddress): (Option<PosixUdp>, Option<Exception>) {
@@ -169,48 +149,46 @@ public class PosixUdp {
         let port = Int64(bindAddr.port)
         let isV6 = host.contains(":")
         let domain = if (isV6) { afInet6 } else { afInet }
-        let fd = unsafe { socket(domain, sockDgram, 0) }
+        let fd = unsafe { socket(domain, sockDgram | sockNonBlock | sockCloexec, 0) }
         if (fd < 0) {
-            return (None, Some(Exception("posix udp: socket failed")))
+            return (None, Some(Exception("posix udp: socket failed errno=${udpErrno()}")))
         }
-        let bufSize = Array<Byte>(4, repeat: 0)
-        putI32Le(bufSize, 0, Int32(4 * 1024 * 1024))
-        let hb = unsafe { acquireArrayRawData(bufSize) }
-        let _ = unsafe { setsockopt(fd, solSocket, soRcvbuf, hb.pointer, 4) }
-        let _ = unsafe { setsockopt(fd, solSocket, soSndbuf, hb.pointer, 4) }
-        unsafe { releaseArrayRawData(hb) }
-        let sa = if (isV6) { encodeV6(host, port) } else { encodeV4(host, port) }
-        if (sa.size == 0) {
-            let _ = unsafe { close(fd) }
-            return (None, Some(Exception("posix udp: bad bind address ${host}")))
-        }
-        let hsa = unsafe { acquireArrayRawData(sa) }
-        let brc = unsafe { bind(fd, hsa.pointer, UInt32(sa.size)) }
-        unsafe { releaseArrayRawData(hsa) }
-        if (brc != 0) {
-            let _ = unsafe { close(fd) }
-            return (None, Some(Exception("posix udp: bind ${host}:${port} failed")))
-        }
+        let tmp = TinySlabPool.Borrow()
         var localPort: UInt16 = UInt16(port & 0xffff)
-        if (port == 0) {
-            let gsa = Array<Byte>(28, repeat: 0)
-            let glen = Array<UInt32>(1, repeat: 0)
-            glen[0] = 28
-            let hg = unsafe { acquireArrayRawData(gsa) }
-            let hl = unsafe { acquireArrayRawData(glen) }
-            let grc = unsafe { getsockname(fd, hg.pointer, hl.pointer) }
-            unsafe { releaseArrayRawData(hl) }
-            unsafe { releaseArrayRawData(hg) }
-            if (grc == 0) {
-                localPort = UInt16((Int64(gsa[2]) << 8) | Int64(gsa[3]))
+        var failMsg = ""
+        try {
+            let opt = unsafe { tmp.ptr + txOptOff }
+            writeI32Raw(opt, Int32(4 * 1024 * 1024))
+            let _ = unsafe { setsockopt(fd, solSocket, soRcvbuf, opt, 4) }
+            let _ = unsafe { setsockopt(fd, solSocket, soSndbuf, opt, 4) }
+            let alen = encodeSockaddrRaw(host, port, tmp.ptr)
+            if (alen == 0) {
+                failMsg = "posix udp: bad bind address ${host}"
+            } else if (unsafe { bind(fd, tmp.ptr, alen) } != 0) {
+                failMsg = "posix udp: bind ${host}:${port} failed errno=${udpErrno()}"
+            } else if (port == 0) {
+                zeroRaw(tmp.ptr, 28)
+                let plen = unsafe { CPointer<UInt32>(tmp.ptr + rxLenOff) }
+                unsafe { plen.write(UInt32(28)) }
+                if (unsafe { getsockname(fd, tmp.ptr, plen) } == 0) {
+                    let hi = Int64(unsafe { (tmp.ptr + 2).read() })
+                    let lo = Int64(unsafe { (tmp.ptr + 3).read() })
+                    localPort = UInt16((hi << 8) | lo)
+                }
             }
+        } finally {
+            TinySlabPool.Release(tmp)
         }
-        let (wr, ww) = openWakePipe()
-        if (wr < 0) {
+        if (failMsg != "") {
             let _ = unsafe { close(fd) }
-            return (None, Some(Exception("posix udp: wake pipe failed")))
+            return (None, Some(Exception(failMsg)))
         }
-        let p = PosixUdp(fd, wr, ww)
+        let (slotOpt, rerr) = EpollReactor.shared.Register(fd)
+        if (slotOpt.isNone()) {
+            let _ = unsafe { close(fd) }
+            return (None, rerr)
+        }
+        let p = PosixUdp(fd, slotOpt.getOrThrow())
         p.boundPort = localPort
         return (Some(p), None)
     }
@@ -219,91 +197,148 @@ public class PosixUdp {
         return boundPort
     }
 
-    private func closeFdsLocked(): Unit {
-        if (this.fd >= 0) {
-            let _ = unsafe { close(this.fd) }
-            this.fd = -1
+    private func finishCloseLocked(): Unit {
+        if (fd >= 0) {
+            let _ = unsafe { close(fd) }
+            fd = -1
         }
-        if (this.wakeR >= 0) {
-            let _ = unsafe { close(this.wakeR) }
-            this.wakeR = -1
-        }
-        if (this.wakeW >= 0) {
-            let _ = unsafe { close(this.wakeW) }
-            this.wakeW = -1
+        if (!released) {
+            released = true
+            TinySlabPool.Release(txScratch)
+            TinySlabPool.Release(rxScratch)
         }
     }
 
     public func Close(): Unit {
         stateLock.lock()
         try {
-            if (closed) { return }
-            closed = true
-            if (wakeW >= 0) {
-                writeWakeByte(wakeW)
+            if (closed) {
+                return
             }
+            let curFd = fd
+            // EPOLL_CTL_DEL → markClosed（置 closed、两方向 gen++、notifyAll）
+            EpollReactor.shared.Unregister(curFd, slot)
+            closed = true
             if (activeReaders == 0) {
-                closeFdsLocked()
+                finishCloseLocked()
             }
         } finally {
             stateLock.unlock()
         }
+    }
+
+    // 堆外直通发送：data 指向调用方堆外缓冲，sendto 同步复制后即可复用。
+    public func SendToRaw(addr: IPSocketAddress, data: CPointer<UInt8>, len: Int64): Bool {
+        if (len < 0 || len > LargeSlabSize) {
+            return false
+        }
+        let host = addr.address.toString()
+        let port = Int64(addr.port)
+        var deadline: Int64 = 0
+        while (true) {
+            var needWait = false
+            var waitGen: Int64 = 0
+            var retry = false
+            stateLock.lock()
+            try {
+                if (closed || fd < 0) {
+                    return false
+                }
+                if (!lastTargetReady || lastTargetHost != host || lastTargetPort != port) {
+                    let alen = encodeSockaddrRaw(host, port, unsafe { txScratch.ptr + txAddrOff })
+                    if (alen == 0) {
+                        return false
+                    }
+                    lastTargetAlen = alen
+                    lastTargetHost = host
+                    lastTargetPort = port
+                    lastTargetReady = true
+                }
+                let gen = slot.WriteGen()
+                let n = unsafe {
+                    sendto(fd, data, UIntNative(len), 0, txScratch.ptr + txAddrOff, lastTargetAlen)
+                }
+                if (n >= 0) {
+                    return true
+                }
+                let eno = udpErrno()
+                if (eno == udpEINTR) {
+                    retry = true
+                } else if (eno == udpEAGAIN) {
+                    needWait = true
+                    waitGen = gen
+                } else {
+                    return false
+                }
+            } finally {
+                stateLock.unlock()
+            }
+            if (retry) {
+                continue
+            }
+            if (!needWait) {
+                return false
+            }
+            if (deadline == 0) {
+                deadline = udpNowMs() + 2000
+            }
+            if (udpNowMs() >= deadline) {
+                return false
+            }
+            let werr = EpollWaitChange(slot, waitGen, true, deadline)
+            if (werr.isSome()) {
+                return false
+            }
+        }
+        return false
     }
 
     public func SendTo(addr: IPSocketAddress, data: Array<Byte>): Bool {
         return SendToRange(addr, data, Int64(data.size))
     }
 
-    // 只发送 data 的前 len 字节，避免调用方为复用缓冲做切片。
+    // 只发送 data 的前 len 字节；托管数组版本经堆外 Slab 拷贝后走 SendToRaw。
     public func SendToRange(addr: IPSocketAddress, data: Array<Byte>, len: Int64): Bool {
-        let host = addr.address.toString()
-        let port = Int64(addr.port)
-        stateLock.lock()
+        if (len < 0 || len > Int64(data.size) || len > LargeSlabSize) {
+            return false
+        }
+        let small = len <= SmallSlabSize
+        let slab = if (small) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
         try {
-            if (closed || fd < 0) { return false }
-            if (lastTargetHost != host || lastTargetPort != port || lastTargetRaw.size == 0) {
-                let isV6 = host.contains(":")
-                let raw = if (isV6) { encodeV6(host, port) } else { encodeV4(host, port) }
-                if (raw.size == 0) { return false }
-                lastTargetRaw = raw
-                lastTargetAlen = UInt32(raw.size)
-                lastTargetHost = host
-                lastTargetPort = port
+            if (len > 0) {
+                CopyArrayToRaw(data, 0, slab.ptr, len)
             }
-            let hb = unsafe { acquireArrayRawData(data) }
-            let ha = unsafe { acquireArrayRawData(lastTargetRaw) }
-            let n = unsafe {
-                sendto(fd, hb.pointer, UIntNative(len), 0, ha.pointer, lastTargetAlen)
-            }
-            unsafe { releaseArrayRawData(ha) }
-            unsafe { releaseArrayRawData(hb) }
-            return n >= 0
+            return SendToRaw(addr, slab.ptr, len)
         } finally {
-            stateLock.unlock()
+            if (small) { SmallSlabPool.Release(slab) } else { LargeSlabPool.Release(slab) }
         }
     }
 
-    private func rawToAddr(raw: Array<Byte>, alen: UInt32): Option<IPSocketAddress> {
-        if (alen < 8) { return None }
-        let fam = UInt16(raw[0]) | (UInt16(raw[1]) << 8)
-        let port = UInt16((Int64(raw[2]) << 8) | Int64(raw[3]))
+    private func rawToAddr(alen: UInt32): Option<IPSocketAddress> {
+        if (alen < 8 || alen > 28) {
+            return None
+        }
+        let raw = unsafe { rxScratch.ptr + rxAddrOff }
+        let fam = Int64(unsafe { (raw + 0).read() }) | (Int64(unsafe { (raw + 1).read() }) << 8)
+        let port = (Int64(unsafe { (raw + 2).read() }) << 8) | Int64(unsafe { (raw + 3).read() })
         var af: Int32 = 0
         var srcOff: Int64 = 0
-        if (fam == UInt16(afInet) && alen >= 16) {
+        if (fam == Int64(afInet) && alen >= 16) {
             af = afInet
             srcOff = 4
-        } else if (fam == UInt16(afInet6) && alen >= 28) {
+        } else if (fam == Int64(afInet6) && alen >= 28) {
             af = afInet6
             srcOff = 8
         } else {
             return None
         }
-        let rawLen = Int64(alen)
-        if (lastFromRaw.size == rawLen && lastFromAddr.isSome()) {
+        if (lastFromLen == alen && lastFromAddr.isSome()) {
             var same = true
             var i: Int64 = 0
-            while (i < rawLen) {
-                if (lastFromRaw[i] != raw[i]) {
+            while (i < Int64(alen)) {
+                let a = unsafe { (raw + i).read() }
+                let b = unsafe { (rxScratch.ptr + rxLastFromOff + i).read() }
+                if (a != b) {
                     same = false
                     break
                 }
@@ -313,172 +348,208 @@ public class PosixUdp {
                 return lastFromAddr
             }
         }
-        textBuf[0] = 0
-        let hr = unsafe { acquireArrayRawData(raw) }
-        let ht = unsafe { acquireArrayRawData(textBuf) }
-        let _ = unsafe { inet_ntop(af, hr.pointer + srcOff, ht.pointer, 64) }
-        unsafe { releaseArrayRawData(ht) }
-        unsafe { releaseArrayRawData(hr) }
+        let text = unsafe { rxScratch.ptr + rxTextOff }
+        zeroRaw(text, 64)
+        let _ = unsafe { inet_ntop(af, raw + srcOff, text, 64) }
         var n: Int64 = 0
-        while (n < 64 && textBuf[n] != 0) {
+        while (n < 64 && unsafe { (text + n).read() } != 0) {
             n += 1
         }
-        if (n == 0) { return None }
-        let host = String.fromUtf8(textBuf[0..n])
-        let ip = IPAddress.parse(host)
-        let out = IPSocketAddress(ip, port)
-        lastFromRaw = Array<Byte>(rawLen, repeat: 0)
-        lastFromRaw[0..rawLen] = raw[0..rawLen]
-        lastFromAddr = Some(out)
-        return Some(out)
+        if (n == 0) {
+            return None
+        }
+        let hostBytes = Array<Byte>(n, repeat: 0)
+        var i: Int64 = 0
+        while (i < n) {
+            hostBytes[i] = unsafe { (text + i).read() }
+            i += 1
+        }
+        let host = String.fromUtf8(hostBytes)
+        var out: Option<IPSocketAddress> = None
+        try {
+            let ip = IPAddress.parse(host)
+            out = Some(IPSocketAddress(ip, UInt16(port)))
+        } catch (_: Exception) {
+            return None
+        }
+        var k: Int64 = 0
+        while (k < Int64(alen)) {
+            let b = unsafe { (raw + k).read() }
+            unsafe { (rxScratch.ptr + rxLastFromOff + k).write(b) }
+            k += 1
+        }
+        lastFromLen = alen
+        lastFromAddr = out
+        return out
     }
 
-    // 返回 (来源地址, 字节数)；None 表示超时/关闭/无包。
-    public func ReceiveFrom(buf: Array<Byte>, timeoutMs: Int64): Option<(IPSocketAddress, Int64)> {
+    private func beginRead(): (Int32, Bool) {
+        stateLock.lock()
+        try {
+            if (closed || fd < 0) {
+                return (-1, false)
+            }
+            activeReaders += 1
+            return (fd, true)
+        } finally {
+            stateLock.unlock()
+        }
+    }
+
+    private func endRead(): Unit {
+        stateLock.lock()
+        try {
+            activeReaders -= 1
+            if (closed && activeReaders == 0) {
+                finishCloseLocked()
+            }
+        } finally {
+            stateLock.unlock()
+        }
+    }
+
+    // 堆外直通接收：成功返回字节数；None 表示超时/关闭/无包。
+    public func ReceiveRaw(buf: CPointer<UInt8>, cap: Int64, timeoutMs: Int64): Option<Int64> {
+        if (cap <= 0 || cap > LargeSlabSize) {
+            return None
+        }
         rxLock.lock()
         try {
-            if (buf.size == 0) { return None }
-            stateLock.lock()
-            let fdNow = fd
-            let wrNow = wakeR
-            let isClosed = closed
-            if (!isClosed && fdNow >= 0) {
-                activeReaders += 1
-            }
-            stateLock.unlock()
-            if (isClosed || fdNow < 0) {
+            let (fdNow, ok) = beginRead()
+            if (!ok) {
                 return None
             }
             try {
-                let n0 = recvOnce(fdNow, buf)
-                if (n0 >= 0) {
-                    let alen = srcLenBuf[0]
-                    if (let Some(a) <- rawToAddr(srcAddrBuf, alen)) {
-                        return Some((a, n0))
+                let noWait = timeoutMs == 0
+                let deadline = if (timeoutMs > 0) { udpNowMs() + timeoutMs } else { Int64(0) }
+                let alenPtr = unsafe { CPointer<UInt32>(rxScratch.ptr + rxLenOff) }
+                while (true) {
+                    let gen = slot.ReadGen()
+                    unsafe { alenPtr.write(UInt32(28)) }
+                    let n = unsafe {
+                        recvfrom(fdNow, buf, UIntNative(cap), msgDontWait,
+                            rxScratch.ptr + rxAddrOff, alenPtr)
                     }
-                    return None
+                    if (n >= 0) {
+                        return Some(Int64(n))
+                    }
+                    let eno = udpErrno()
+                    if (eno == udpEINTR) {
+                        continue
+                    }
+                    if (eno != udpEAGAIN || noWait) {
+                        return None
+                    }
+                    if (deadline > 0 && udpNowMs() >= deadline) {
+                        return None
+                    }
+                    let werr = EpollWaitChange(slot, gen, false, deadline)
+                    if (werr.isSome()) {
+                        return None
+                    }
                 }
-                if (timeoutMs == 0) {
-                    return None
-                }
-                putI32Le(pollBuf, 0, fdNow)
-                putI32Le(pollBuf, 4, Int32(pollIn))
-                putI32Le(pollBuf, pollFdSize, wrNow)
-                putI32Le(pollBuf, pollFdSize + 4, Int32(pollIn))
-                let timeout: Int32 = if (timeoutMs < 0) { -1 } else { Int32(timeoutMs) }
-                let hp = unsafe { acquireArrayRawData(pollBuf) }
-                let rc = unsafe { poll(hp.pointer, 2, timeout) }
-                unsafe { releaseArrayRawData(hp) }
-                if (rc <= 0) {
-                    return None
-                }
-                let revWake = readU16Le(pollBuf, pollFdSize + 6)
-                if ((revWake & pollIn) != 0) {
-                    return None
-                }
-                let revFd = readU16Le(pollBuf, 6)
-                if ((revFd & (pollErr | pollHup | pollNval)) != 0) {
-                    return None
-                }
-                if ((revFd & pollIn) == 0) {
-                    return None
-                }
-                let n = recvOnce(fdNow, buf)
-                if (n < 0) {
-                    return None
-                }
-                let alen = srcLenBuf[0]
-                if (let Some(a) <- rawToAddr(srcAddrBuf, alen)) {
-                    return Some((a, n))
-                }
-                return None
             } finally {
-                stateLock.lock()
-                activeReaders -= 1
-                if (closed && activeReaders == 0) {
-                    closeFdsLocked()
-                }
-                stateLock.unlock()
+                endRead()
             }
         } finally {
             rxLock.unlock()
+        }
+        return None
+    }
+
+    public func ReceiveFromRaw(buf: CPointer<UInt8>, cap: Int64,
+        timeoutMs: Int64): Option<(IPSocketAddress, Int64)> {
+        if (cap <= 0 || cap > LargeSlabSize) {
+            return None
+        }
+        rxLock.lock()
+        try {
+            let (fdNow, ok) = beginRead()
+            if (!ok) {
+                return None
+            }
+            try {
+                let noWait = timeoutMs == 0
+                let deadline = if (timeoutMs > 0) { udpNowMs() + timeoutMs } else { Int64(0) }
+                let alenPtr = unsafe { CPointer<UInt32>(rxScratch.ptr + rxLenOff) }
+                while (true) {
+                    let gen = slot.ReadGen()
+                    unsafe { alenPtr.write(UInt32(28)) }
+                    let n = unsafe {
+                        recvfrom(fdNow, buf, UIntNative(cap), msgDontWait,
+                            rxScratch.ptr + rxAddrOff, alenPtr)
+                    }
+                    if (n >= 0) {
+                        let alen = unsafe { alenPtr.read() }
+                        if (let Some(a) <- rawToAddr(alen)) {
+                            return Some((a, Int64(n)))
+                        }
+                        return None
+                    }
+                    let eno = udpErrno()
+                    if (eno == udpEINTR) {
+                        continue
+                    }
+                    if (eno != udpEAGAIN || noWait) {
+                        return None
+                    }
+                    if (deadline > 0 && udpNowMs() >= deadline) {
+                        return None
+                    }
+                    let werr = EpollWaitChange(slot, gen, false, deadline)
+                    if (werr.isSome()) {
+                        return None
+                    }
+                }
+            } finally {
+                endRead()
+            }
+        } finally {
+            rxLock.unlock()
+        }
+        return None
+    }
+
+    public func ReceiveFrom(buf: Array<Byte>, timeoutMs: Int64): Option<(IPSocketAddress, Int64)> {
+        if (buf.size == 0 || Int64(buf.size) > LargeSlabSize) {
+            return None
+        }
+        let cap = Int64(buf.size)
+        let small = cap <= SmallSlabSize
+        let slab = if (small) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
+        try {
+            match (ReceiveFromRaw(slab.ptr, cap, timeoutMs)) {
+                case Some(rec) =>
+                    let (addr, n) = rec
+                    if (n > 0) {
+                        CopyRawToArray(slab.ptr, buf, 0, n)
+                    }
+                    return Some((addr, n))
+                case None => return None
+            }
+        } finally {
+            if (small) { SmallSlabPool.Release(slab) } else { LargeSlabPool.Release(slab) }
         }
     }
 
     public func Receive(buf: Array<Byte>, timeoutMs: Int64): Option<Int64> {
-        rxLock.lock()
+        if (buf.size == 0 || Int64(buf.size) > LargeSlabSize) {
+            return None
+        }
+        let cap = Int64(buf.size)
+        let small = cap <= SmallSlabSize
+        let slab = if (small) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
         try {
-            if (buf.size == 0) { return None }
-            stateLock.lock()
-            let fdNow = fd
-            let wrNow = wakeR
-            let isClosed = closed
-            if (!isClosed && fdNow >= 0) {
-                activeReaders += 1
-            }
-            stateLock.unlock()
-            if (isClosed || fdNow < 0) {
-                return None
-            }
-            try {
-                let n0 = recvOnce(fdNow, buf)
-                if (n0 >= 0) {
-                    return Some(n0)
-                }
-                if (timeoutMs == 0) {
-                    return None
-                }
-                putI32Le(pollBuf, 0, fdNow)
-                putI32Le(pollBuf, 4, Int32(pollIn))
-                putI32Le(pollBuf, pollFdSize, wrNow)
-                putI32Le(pollBuf, pollFdSize + 4, Int32(pollIn))
-                let timeout: Int32 = if (timeoutMs < 0) { -1 } else { Int32(timeoutMs) }
-                let hp = unsafe { acquireArrayRawData(pollBuf) }
-                let rc = unsafe { poll(hp.pointer, 2, timeout) }
-                unsafe { releaseArrayRawData(hp) }
-                if (rc <= 0) {
-                    return None
-                }
-                let revWake = readU16Le(pollBuf, pollFdSize + 6)
-                if ((revWake & pollIn) != 0) {
-                    return None
-                }
-                let revFd = readU16Le(pollBuf, 6)
-                if ((revFd & (pollErr | pollHup | pollNval)) != 0) {
-                    return None
-                }
-                if ((revFd & pollIn) == 0) {
-                    return None
-                }
-                let n = recvOnce(fdNow, buf)
-                if (n < 0) {
-                    return None
-                }
-                return Some(n)
-            } finally {
-                stateLock.lock()
-                activeReaders -= 1
-                if (closed && activeReaders == 0) {
-                    closeFdsLocked()
-                }
-                stateLock.unlock()
+            match (ReceiveRaw(slab.ptr, cap, timeoutMs)) {
+                case Some(n) =>
+                    if (n > 0) {
+                        CopyRawToArray(slab.ptr, buf, 0, n)
+                    }
+                    return Some(n)
+                case None => return None
             }
         } finally {
-            rxLock.unlock()
+            if (small) { SmallSlabPool.Release(slab) } else { LargeSlabPool.Release(slab) }
         }
-    }
-
-    private func recvOnce(fdNow: Int32, buf: Array<Byte>): Int64 {
-        srcLenBuf[0] = 28
-        let hb = unsafe { acquireArrayRawData(buf) }
-        let ha = unsafe { acquireArrayRawData(srcAddrBuf) }
-        let hl = unsafe { acquireArrayRawData(srcLenBuf) }
-        let n = unsafe {
-            recvfrom(fdNow, hb.pointer, UIntNative(buf.size), msgDontWait, ha.pointer, hl.pointer)
-        }
-        unsafe { releaseArrayRawData(hl) }
-        unsafe { releaseArrayRawData(ha) }
-        unsafe { releaseArrayRawData(hb) }
-        return Int64(n)
     }
 }

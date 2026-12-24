@@ -13,7 +13,7 @@ package mutsumi_core.tunnel
 //     pop 返回 None 退出 Process、tryPush 拒绝并 Drop。
 
 import std.collection.{ArrayList, HashMap}
-import std.sync.{MultiConditionMonitor, ConditionID, Mutex}
+import std.sync.{Mutex, Condition}
 import std.time.DateTime
 
 import mutsumi_base.common.context
@@ -25,8 +25,8 @@ import mutsumi_log.log.{Debugln, Warnln}
 // packetQueue：有界包队列（对照 Go chan C.PacketAdapter）。
 // 单 MultiConditionMonitor 守护 items + closed；pop 阻塞至有数据或关闭。
 class packetQueue {
-    private let mon = MultiConditionMonitor()
-    private let cid: ConditionID
+    private let mon = Mutex()
+    private let cid: Condition
     private let capacity: Int64
     private var items = ArrayList<constant.PacketAdapter>()
     private var closed = false
@@ -34,7 +34,7 @@ class packetQueue {
     init(capacity: Int64) {
         this.capacity = capacity
         this.mon.lock()
-        this.cid = this.mon.newCondition()
+        this.cid = this.mon.condition()
         this.mon.unlock()
     }
 
@@ -46,7 +46,7 @@ class packetQueue {
             return false
         }
         this.items.add(item)
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
         return true
     }
@@ -64,7 +64,7 @@ class packetQueue {
                 this.mon.unlock()
                 return None
             }
-            this.mon.wait(this.cid, timeout: Duration.second)
+            this.cid.wait(timeout: Duration.second)
         }
         return None
     }
@@ -75,7 +75,7 @@ class packetQueue {
         this.closed = true
         let remaining = this.items.toArray()
         this.items.clear()
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
         for (item in remaining) {
             item.Drop()

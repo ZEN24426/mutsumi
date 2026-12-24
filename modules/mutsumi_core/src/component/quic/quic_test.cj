@@ -2,10 +2,14 @@ package mutsumi_core.component.quic
 
 import std.collection.ArrayList
 import std.net.{IPAddress, IPSocketAddress}
+import std.time.DateTime
 import std.unittest.*
 import std.unittest.testmacro.*
 
 import mutsumi_base.common.crypto.AES
+import mutsumi_base.common.net.{NativeUdp, UDPAddr}
+import mutsumi_base.common.netip
+import mutsumi_base.common.pool.{RawSlab, TinySlabPool, SmallSlabPool, LargeSlabPool, CopyArrayToRaw, CopyRawToArray}
 
 func quicTestHexVal(c: Byte): Int64 {
     let v = Int64(c)
@@ -65,22 +69,24 @@ class QuicAesAndPacketTests {
             block.decryptBlock(ct, back)
             @Assert(quicTestToHex(back) == "00112233445566778899aabbccddeeff")
 
-            let hk = unsafe { acquireArrayRawData(key) }
-            let hp = unsafe { acquireArrayRawData(pt) }
-            let sched = Array<UInt8>(256, repeat: 0)
-            let hs = unsafe { acquireArrayRawData(sched) }
             let out = Array<Byte>(16, repeat: 0)
-            let ho = unsafe { acquireArrayRawData(out) }
-            let rc = unsafe { AES_set_encrypt_key(hk.pointer, Int32(bits), hs.pointer) }
-            unsafe { AES_encrypt(hp.pointer, ho.pointer, hs.pointer) }
-            unsafe {
-                releaseArrayRawData(ho)
-                releaseArrayRawData(hs)
-                releaseArrayRawData(hp)
-                releaseArrayRawData(hk)
+            let meta = TinySlabPool.Borrow()
+            try {
+                CopyArrayToRaw(key, 0, meta.ptr, Int64(key.size))
+                CopyArrayToRaw(pt, 0, unsafe { meta.ptr + 32 }, 16)
+                var z: Int64 = 0
+                while (z < 256) {
+                    unsafe { (meta.ptr + 64 + z).write(UInt8(0)) }
+                    z += 1
+                }
+                let rc = unsafe { AES_set_encrypt_key(meta.ptr, Int32(bits), meta.ptr + 64) }
+                unsafe { AES_encrypt(meta.ptr + 32, meta.ptr + 320, meta.ptr + 64) }
+                CopyRawToArray(unsafe { meta.ptr + 320 }, out, 0, 16)
+                @Assert(rc == 0)
+                @Assert(quicTestToHex(out) == ctHex)
+            } finally {
+                TinySlabPool.Release(meta)
             }
-            @Assert(rc == 0)
-            @Assert(quicTestToHex(out) == ctHex)
         }
     }
 
@@ -367,5 +373,138 @@ class QuicVarintFrameAndCongestionTests {
         @Assert(!client.IsClosed())
         client.Close()
         @Assert(client.IsClosed())
+    }
+}
+
+
+@Test
+class QuicOffheapUdpTests {
+    @TestCase
+    func posixUdpEpollRoundTripAndSlabZeroLive() {
+        let tiny0 = TinySlabPool.Live()
+        let small0 = SmallSlabPool.Live()
+        let large0 = LargeSlabPool.Live()
+
+        let (aOpt, aErr) = PosixUdp.Bind(IPSocketAddress(IPAddress.parse("127.0.0.1"), UInt16(0)))
+        @Assert(aErr.isNone() && aOpt.isSome())
+        let a = aOpt.getOrThrow()
+        let (bOpt, bErr) = PosixUdp.Bind(IPSocketAddress(IPAddress.parse("127.0.0.1"), UInt16(0)))
+        @Assert(bErr.isNone() && bOpt.isSome())
+        let b = bOpt.getOrThrow()
+        @Assert(a.Port() != 0 && b.Port() != 0)
+
+        let target = IPSocketAddress(IPAddress.parse("127.0.0.1"), b.Port())
+        let payload = quicTestFromHex("00112233445566778899aabbccddeeff")
+        @Assert(a.SendTo(target, payload))
+        let outBuf = payload.clone()
+        let recvOpt = b.ReceiveFrom(outBuf, 2000)
+        @Assert(recvOpt.isSome())
+        let (from, n) = recvOpt.getOrThrow()
+        @Assert(n == Int64(payload.size))
+        @Assert(from.port == a.Port())
+        @Assert(quicTestToHex(outBuf) == "00112233445566778899aabbccddeeff")
+
+        let noneRecv = b.Receive(Array<Byte>(64, repeat: 0), 0)
+        @Assert(noneRecv.isNone())
+
+        a.Close()
+        a.Close()
+        b.Close()
+        a.Close()
+
+        @Assert(TinySlabPool.Live() == tiny0)
+        @Assert(SmallSlabPool.Live() == small0)
+        @Assert(LargeSlabPool.Live() == large0)
+    }
+
+    @TestCase
+    func slabBorrowReleaseTryFinallyZeroLeak() {
+        let tiny0 = TinySlabPool.Live()
+        let small0 = SmallSlabPool.Live()
+        let large0 = LargeSlabPool.Live()
+        for (i in 0..64) {
+            let t = TinySlabPool.Borrow()
+            try {
+                let s = SmallSlabPool.Borrow()
+                try {
+                    let l = LargeSlabPool.Borrow()
+                    try {
+                        unsafe { t.ptr.write(UInt8(i & 0xff)) }
+                        unsafe { s.ptr.write(UInt8((i + 1) & 0xff)) }
+                        unsafe { l.ptr.write(UInt8((i + 2) & 0xff)) }
+                    } finally {
+                        LargeSlabPool.Release(l)
+                    }
+                } finally {
+                    SmallSlabPool.Release(s)
+                }
+            } finally {
+                TinySlabPool.Release(t)
+            }
+        }
+        @Assert(TinySlabPool.Live() == tiny0)
+        @Assert(SmallSlabPool.Live() == small0)
+        @Assert(LargeSlabPool.Live() == large0)
+    }
+}
+
+@Test
+class NativeUdpEpollTests {
+    private func loopbackAddr(): netip.Addr {
+        return netip.ParseAddr("127.0.0.1").getOrThrow()
+    }
+
+    @TestCase
+    func nativeUdpPacketDeadlineConnectAndSlabZeroLive() {
+        let tiny0 = TinySlabPool.Live()
+        let small0 = SmallSlabPool.Live()
+        let large0 = LargeSlabPool.Live()
+        let ip = loopbackAddr()
+        let (aOpt, aErr) = NativeUdp.Bind(ip, UInt16(0), false, 0)
+        @Assert(aErr.isNone() && aOpt.isSome())
+        let a = aOpt.getOrThrow()
+        let (bOpt, bErr) = NativeUdp.Bind(ip, UInt16(0), true, 0)
+        @Assert(bErr.isNone() && bOpt.isSome())
+        let b = bOpt.getOrThrow()
+        let bLocal = match (b.LocalAddr()) {
+            case ua: UDPAddr => ua
+            case _ => throw Exception("unexpected addr type")
+        }
+        @Assert(bLocal.Port != 0)
+
+        let payload = quicTestFromHex("00112233445566778899aabbccddeeff")
+        let (wn, werr) = a.WriteTo(payload, 0, Int64(payload.size), bLocal)
+        @Assert(werr.isNone() && wn == Int64(payload.size))
+        let buf = Array<Byte>(64, repeat: 0)
+        let (rn, from, rerr) = b.ReadFrom(buf, 0, 64)
+        @Assert(rerr.isNone() && rn == Int64(payload.size))
+        @Assert(quicTestToHex(buf[0..rn]) == "00112233445566778899aabbccddeeff")
+        let aLocal = match (a.LocalAddr()) {
+            case x: UDPAddr => x
+            case _ => throw Exception("unexpected addr type")
+        }
+        match (from) {
+            case ua: UDPAddr => @Assert(ua.Port == aLocal.Port)
+            case _ => @Assert(false)
+        }
+
+        b.SetReadDeadline(DateTime.now().toUnixTimeStamp().toMilliseconds() + 50)
+        let (tn, _, terr) = b.ReadFrom(buf, 0, 64)
+        @Assert(tn == 0 && terr.isSome())
+        b.SetReadDeadline(0)
+
+        let cerr = a.Connect(bLocal.IP, bLocal.Port)
+        @Assert(cerr.isNone())
+        let (cw, cwerr) = a.Write(payload, 0, Int64(payload.size))
+        @Assert(cwerr.isNone() && cw == Int64(payload.size))
+        let (crn, _, crerr) = b.ReadFrom(buf, 0, 64)
+        @Assert(crerr.isNone() && crn == Int64(payload.size))
+
+        a.Close()
+        b.Close()
+        a.Close()
+        @Assert(TinySlabPool.Live() == tiny0)
+        @Assert(SmallSlabPool.Live() == small0)
+        @Assert(LargeSlabPool.Live() == large0)
     }
 }

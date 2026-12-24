@@ -25,6 +25,8 @@ import mutsumi_base.common.crypto.cryptoRand
 import mutsumi_base.common.crypto.hkdfSHA1
 import mutsumi_base.common.io
 import mutsumi_base.common.net
+import mutsumi_base.common.pool.{RawSlab, TinySlabPool, SmallSlabPool, LargeSlabPool, RelaySlabPool,
+    SmallSlabSize, LargeSlabSize, CopyArrayToRaw, CopyRawToArray}
 
 @C
 foreign func EVP_sha1(): CPointer<Unit>
@@ -39,23 +41,31 @@ func hmacSha1Raw(key: Array<Byte>, data: Array<Byte>): Option<Array<Byte>> {
     if (md.isNull()) {
         return None
     }
-    let out = Array<Byte>(20, repeat: 0)
-    let hk = unsafe { acquireArrayRawData(key) }
-    let hd = unsafe { acquireArrayRawData(data) }
-    let ho = unsafe { acquireArrayRawData(out) }
-    let r = unsafe {
-        HMAC(md, hk.pointer, Int32(key.size), hd.pointer, UIntNative(data.size),
-            ho.pointer, CPointer<UInt32>())
-    }
-    unsafe {
-        releaseArrayRawData(ho)
-        releaseArrayRawData(hd)
-        releaseArrayRawData(hk)
-    }
-    if (r.isNull()) {
+    if (Int64(key.size) > 512 || Int64(data.size) > LargeSlabSize) {
         return None
     }
-    return Some(out)
+    let meta = TinySlabPool.Borrow()
+    let smallData = Int64(data.size) <= SmallSlabSize
+    let dataSlab = if (smallData) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
+    try {
+        CopyArrayToRaw(key, 0, meta.ptr, Int64(key.size))
+        if (data.size > 0) {
+            CopyArrayToRaw(data, 0, dataSlab.ptr, Int64(data.size))
+        }
+        let r = unsafe {
+            HMAC(md, meta.ptr, Int32(key.size), dataSlab.ptr, UIntNative(data.size),
+                meta.ptr + 64, CPointer<UInt32>())
+        }
+        if (r.isNull()) {
+            return None
+        }
+        let out = Array<Byte>(20, repeat: 0)
+        CopyRawToArray(unsafe { meta.ptr + 64 }, out, 0, 20)
+        return Some(out)
+    } finally {
+        if (smallData) { SmallSlabPool.Release(dataSlab) } else { LargeSlabPool.Release(dataSlab) }
+        TinySlabPool.Release(meta)
+    }
 }
 
 // HKDF-SHA1 走 libcrypto 一次性 HMAC：UDP 每包都要派生子密钥，纯仓颉
@@ -104,6 +114,41 @@ let ssZeroNonce: Array<Byte> = Array<Byte>(EvpAead.NonceLen, repeat: 0)
 
 // payloadSizeMask：单块明文上限（16K-1，对照 Go payloadSizeMask）。
 public let payloadSizeMask: Int64 = 0x3FFF
+
+// 堆外帧暂存里明文长度块的位置（32KB RelaySlab 中避开最大 16417B 密文帧）。
+let ssLenPlainOff: Int64 = 20480
+
+func readFullSlabAt(si: net.SlabConn, slab: RawSlab, off: Int64, length: Int64): Option<Exception> {
+    var total: Int64 = 0
+    var lastErr: Option<Exception> = None
+    while (total < length && lastErr.isNone()) {
+        let view = slab.Slice(off + total, length - total)
+        let (n, err) = si.ReadSlab(view)
+        if (n < 0) {
+            return Some(io.EOFException("reader returned negative count"))
+        }
+        total += n
+        lastErr = err
+        if (n == 0 && err.isNone()) {
+            break
+        }
+    }
+    if (total >= length) {
+        return None
+    }
+    match (lastErr) {
+        case Some(e) =>
+            if (total > 0 && e is io.EOFException) {
+                return Some(io.ErrUnexpectedEOFException())
+            }
+            return Some(e)
+        case None =>
+            if (total > 0) {
+                return Some(io.ErrUnexpectedEOFException())
+            }
+            return Some(io.EOFException())
+    }
+}
 
 // ss-subkey：HKDF info（对照 Go hkdfSHA1 的 "ss-subkey"）。
 let ssSubkeyInfo: Array<Byte> = "ss-subkey".toArray()
@@ -289,6 +334,7 @@ public class AeadWriter <: io.Writer {
     private let outBuf: Array<Byte>
     // Some ⇒ 就地封装（EVP）：两块密文直接写进 outBuf，不再有「Seal 返回值 + 拷回」。
     private let evp: Option<AeadEvp>
+    private let slabW: Option<net.SlabConn>
 
     public init(w: io.Writer, aead: AEAD) {
         this.w = w
@@ -302,11 +348,19 @@ public class AeadWriter <: io.Writer {
             case x: AeadEvp => Some(x)
             case _ => None
         }
+        this.slabW = net.SlabChain(w)
     }
 
     public func Write(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
         writeLock.lock()
         try {
+            return writeLocked(buffer, offset, length)
+        } finally {
+            writeLock.unlock()
+        }
+    }
+
+    private func writeLocked(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
             if (length == 0) {
                 // snell 兼容：空载荷也要写一个加密长度块 [0,0]
                 lenBuf[0] = 0
@@ -368,6 +422,81 @@ public class AeadWriter <: io.Writer {
                 n += nr
             }
             return (n, None)
+    }
+
+    private func emitFrame(scratch: RawSlab, at: Int64): Option<Exception> {
+        match (slabW) {
+            case Some(sw) =>
+                return sw.WriteSlab(scratch, at)
+            case None =>
+                if (at > outBuf.size) {
+                    return Some(Exception("ss: writer frame exceeds out buffer"))
+                }
+                CopyRawToArray(scratch.ptr, outBuf, 0, at)
+                let (_, err) = w.Write(outBuf, 0, at)
+                return err
+        }
+    }
+
+    // 堆外直写：帧直接封进 RelaySlab 再整帧交给内层 SlabConn，明文全程不进托管数组。
+    public func WriteSlab(slab: RawSlab, length: Int64): Option<Exception> {
+        if (length < 0 || length > slab.size) {
+            return Some(IllegalArgumentException("ss: invalid slab write length ${length}"))
+        }
+        writeLock.lock()
+        try {
+            match (evp) {
+                case Some(e) =>
+                    let scratch = RelaySlabPool.Borrow()
+                    try {
+                        let tag = aead.Overhead()
+                        let lenPlain = unsafe { scratch.ptr + ssLenPlainOff }
+                        if (length == 0) {
+                            unsafe {
+                                lenPlain.write(UInt8(0))
+                                (lenPlain + 1).write(UInt8(0))
+                            }
+                            let at = e.eng.SealRaw(nonce, lenPlain, 2, scratch.ptr)
+                            increment(nonce)
+                            return emitFrame(scratch, at)
+                        }
+                        var n: Int64 = 0
+                        while (n < length) {
+                            var nr = payloadSizeMask
+                            if (n + nr > length) {
+                                nr = length - n
+                            }
+                            unsafe {
+                                lenPlain.write(UInt8((UInt32(nr) >> 8) & 0xff))
+                                (lenPlain + 1).write(UInt8(UInt32(nr) & 0xff))
+                            }
+                            let at1 = e.eng.SealRaw(nonce, lenPlain, 2, scratch.ptr)
+                            increment(nonce)
+                            let at2 = e.eng.SealRaw(nonce,
+                                unsafe { slab.ptr + n }, nr, unsafe { scratch.ptr + at1 })
+                            increment(nonce)
+                            let at = at1 + at2
+                            if (at != 2 + nr + 2 * tag) {
+                                return Some(Exception("ss: writer frame accounting drift ${at}"))
+                            }
+                            let werr = emitFrame(scratch, at)
+                            if (werr.isSome()) {
+                                return werr
+                            }
+                            n += nr
+                        }
+                        return None
+                    } finally {
+                        RelaySlabPool.Release(scratch)
+                    }
+                case None =>
+                    let tmp = Array<Byte>(length, repeat: 0)
+                    if (length > 0) {
+                        CopyRawToArray(slab.ptr, tmp, 0, length)
+                    }
+                    let (_, err) = writeLocked(tmp, 0, length)
+                    return err
+            }
         } finally {
             writeLock.unlock()
         }
@@ -391,6 +520,7 @@ public class AeadReader <: io.Reader {
     private var have: Bool
     private let tag: Int64
     private let evp: Option<AeadEvp>
+    private let slabInner: Option<net.SlabConn>
     private let failMsg: String
 
     // nonceInit：服务端试解成功后从既有 nonce 状态继续（默认全零）。
@@ -418,6 +548,7 @@ public class AeadReader <: io.Reader {
             case x: AeadEvp => Some(x)
             case _ => None
         }
+        this.slabInner = net.SlabChain(reader)
         // 认证失败文案必须与各实现的 Open 逐字一致（上层日志/测试会比对）
         this.failMsg = match (aead) {
             case x: AeadEvp => x.failMsg
@@ -525,6 +656,111 @@ public class AeadReader <: io.Reader {
         this.have = n < plen
         return (n, None)
     }
+
+    // 堆外直读：密文读进 RelaySlab、OpenRaw 直接解到调用方 slab.ptr；
+    // 只有调用方 slab 小于单帧明文（或非 EVP/无 slab 内层）才走托管回退。
+    public func ReadSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        if (slab.size <= 0) {
+            return (0, None)
+        }
+        if (have) {
+            let avail = plainLen - this.offset
+            let n = if (slab.size < avail) { slab.size } else { avail }
+            CopyArrayToRaw(plain, this.offset, slab.ptr, n)
+            this.offset += n
+            if (this.offset == plainLen) {
+                have = false
+            }
+            return (n, None)
+        }
+        match (evp) {
+            case Some(e) =>
+                match (slabInner) {
+                    case Some(si) =>
+                        let scratch = RelaySlabPool.Borrow()
+                        try {
+                            let lenNeed = 2 + tag
+                            let lerr = readFullSlabAt(si, scratch, 0, lenNeed)
+                            if (lerr.isSome()) {
+                                return (0, lerr)
+                            }
+                            var lp = Int64(0)
+                            var oerr: Option<Exception> = None
+                            match (e.eng.OpenRaw(nonce, scratch.ptr, lenNeed,
+                                unsafe { scratch.ptr + ssLenPlainOff })) {
+                                case Some(got) => lp = got
+                                case None => oerr = Some(Exception(failMsg))
+                            }
+                            increment(nonce)
+                            if (oerr.isSome()) {
+                                return (0, oerr)
+                            }
+                            if (lp < 2) {
+                                return (0, Some(Exception("short length chunk")))
+                            }
+                            let b0 = Int64(unsafe { (scratch.ptr + ssLenPlainOff).read() })
+                            let b1 = Int64(unsafe { (scratch.ptr + ssLenPlainOff + 1).read() })
+                            let size = ((b0 << 8) + b1) & payloadSizeMask
+                            if (size == 0) {
+                                return (0, Some(Exception("zero chunk")))
+                            }
+                            let need = size + tag
+                            let perr = readFullSlabAt(si, scratch, 0, need)
+                            if (perr.isSome()) {
+                                return (0, perr)
+                            }
+                            if (slab.size >= size) {
+                                var plen = Int64(0)
+                                var oerr2: Option<Exception> = None
+                                match (e.eng.OpenRaw(nonce, scratch.ptr, need, slab.ptr)) {
+                                    case Some(got) => plen = got
+                                    case None => oerr2 = Some(Exception(failMsg))
+                                }
+                                increment(nonce)
+                                if (oerr2.isSome()) {
+                                    return (0, oerr2)
+                                }
+                                return (plen, None)
+                            }
+                            let big = LargeSlabPool.Borrow()
+                            try {
+                                var plen = Int64(0)
+                                var oerr2: Option<Exception> = None
+                                match (e.eng.OpenRaw(nonce, scratch.ptr, need, big.ptr)) {
+                                    case Some(got) => plen = got
+                                    case None => oerr2 = Some(Exception(failMsg))
+                                }
+                                increment(nonce)
+                                if (oerr2.isSome()) {
+                                    return (0, oerr2)
+                                }
+                                ensurePlain(plen)
+                                CopyRawToArray(big.ptr, plain, 0, plen)
+                                let n = if (slab.size < plen) { slab.size } else { plen }
+                                CopyArrayToRaw(plain, 0, slab.ptr, n)
+                                this.offset = n
+                                this.plainLen = plen
+                                this.have = n < plen
+                                return (n, None)
+                            } finally {
+                                LargeSlabPool.Release(big)
+                            }
+                        } finally {
+                            RelaySlabPool.Release(scratch)
+                        }
+                    case None =>
+                        let _ = 1
+                }
+            case None =>
+                let _ = 1
+        }
+        let tmp = Array<Byte>(slab.size, repeat: 0)
+        let (n, err) = Read(tmp, 0, slab.size)
+        if (n > 0) {
+            CopyArrayToRaw(tmp, 0, slab.ptr, n)
+        }
+        return (n, err)
+    }
 }
 
 // increment：小端无符号整数自增，溢出回绕（对照 Go shadowaead.increment）。
@@ -540,22 +776,41 @@ func increment(b: Array<Byte>): Unit {
 // AeadConn：net.Conn 的 AEAD 包装（对照 Go shadowaead.Conn）。
 // 读向惰性：首 Read 读 salt → Decrypter → AeadReader；
 // 写向惰性：首 Write 随机 salt → 写出 salt → Encrypter → AeadWriter。
-public class AeadConn <: net.Conn {
+public class AeadConn <: net.Conn & net.SlabConn & net.WithUpstream {
     private let conn: net.Conn
     private let cipher: AeadCipher
+    private let slabInner: Option<net.SlabConn>
     private var r: Option<AeadReader>
     private var w: Option<AeadWriter>
 
     public init(conn: net.Conn, cipher: AeadCipher) {
         this.conn = conn
         this.cipher = cipher
+        this.slabInner = net.SlabChain(conn)
         this.r = None
         this.w = None
     }
 
     private func initReader(): Option<Exception> {
         let salt = Array<Byte>(cipher.SaltSize(), repeat: 0)
-        let (_, err) = io.ReadFull(conn, salt, 0, salt.size)
+        let err: Option<Exception> = match (slabInner) {
+            case Some(si) =>
+                let small = SmallSlabPool.Borrow()
+                try {
+                    let rerr = readFullSlabAt(si, small, 0, salt.size)
+                    if (rerr.isSome()) {
+                        rerr
+                    } else {
+                        CopyRawToArray(small.ptr, salt, 0, salt.size)
+                        None
+                    }
+                } finally {
+                    SmallSlabPool.Release(small)
+                }
+            case None =>
+                let (_, e) = io.ReadFull(conn, salt, 0, salt.size)
+                e
+        }
         if (err.isSome()) {
             return err
         }
@@ -567,12 +822,62 @@ public class AeadConn <: net.Conn {
     private func initWriter(): Option<Exception> {
         let salt = cryptoRand(cipher.SaltSize())
         let aead = cipher.Encrypter(salt)
-        let (_, err) = conn.Write(salt, 0, salt.size)
+        let err: Option<Exception> = match (slabInner) {
+            case Some(si) =>
+                let small = SmallSlabPool.Borrow()
+                try {
+                    CopyArrayToRaw(salt, 0, small.ptr, salt.size)
+                    si.WriteSlab(small, salt.size)
+                } finally {
+                    SmallSlabPool.Release(small)
+                }
+            case None =>
+                let (_, we) = conn.Write(salt, 0, salt.size)
+                we
+        }
         if (err.isSome()) {
             return err
         }
         w = Some(AeadWriter(conn, aead))
         return None
+    }
+
+    public func ReadSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        if (r.isNone()) {
+            let err = initReader()
+            if (err.isSome()) {
+                return (0, err)
+            }
+        }
+        return (r.getOrThrow()).ReadSlab(slab)
+    }
+
+    public func WriteSlab(slab: RawSlab, length: Int64): Option<Exception> {
+        if (w.isNone()) {
+            let err = initWriter()
+            if (err.isSome()) {
+                return err
+            }
+        }
+        return (w.getOrThrow()).WriteSlab(slab, length)
+    }
+
+    public func PendingSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        let _ = slab
+        return (0, None)
+    }
+
+    public func OnSpliced(n: Int64, asRead: Bool): Unit {
+        let _ = n
+        let _ = asRead
+    }
+
+    public func NativePeer(): Option<net.NativeTcpConn> {
+        return None
+    }
+
+    public func Upstream(): Any {
+        return conn
     }
 
     public func Read(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {

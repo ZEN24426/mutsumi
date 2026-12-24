@@ -1,7 +1,16 @@
 package mortis_ctl.hub.entry
 
+import std.collection.HashMap
+import std.fs
 import std.unittest.*
 import std.unittest.testmacro.*
+
+import mutsumi_base.common.mmap.{CurrentPid, MRuleRegistry, NextTmpNonce}
+import mutsumi_core.component.resource.FileVehicle
+import mutsumi_core.rules.provider.RuleSetProvider
+import mutsumi_core.tunnel
+import mutsumi_contract.constant
+import mutsumi_contract.constant.provider as P
 
 func embedTestIsState(got: EmbedState, want: String): Bool {
     match (got) {
@@ -12,6 +21,51 @@ func embedTestIsState(got: EmbedState, want: String): Bool {
         case Stopping => want == "stopping"
         case Stopped => want == "stopped"
     }
+}
+
+func embedUnusedParse(_: String, _: String, _: String, _: Array<String>,
+    _: HashMap<String, Array<constant.Rule>>): constant.Rule {
+    throw IllegalStateException("unused parse fallback")
+}
+
+func embedTestCountFds(): Int64 {
+    var n: Int64 = 0
+    for (fi in fs.Directory.readFrom("/proc/self/fd")) {
+        if (fi.name != "." && fi.name != "..") {
+            n += 1
+        }
+    }
+    return n
+}
+
+func embedTestMapsHas(path: String): Bool {
+    let b = fs.File.readFrom("/proc/self/maps")
+    return String.fromUtf8(b).contains(path)
+}
+
+class EmbedProviderFixture {
+    let provider: RuleSetProvider
+    let cachePath: String
+
+    init(name: String, rule: String) {
+        let dir = "/tmp/embed_mrule_${CurrentPid()}_${NextTmpNonce()}_${name}"
+        fs.Directory.create(dir, recursive: true)
+        constant.Path.SetRuleCacheDir("${dir}/cache")
+        let src = "${dir}/rules.txt"
+        fs.File.writeTo(src, (rule + "\n").toArray())
+        let v = FileVehicle(src)
+        this.provider = RuleSetProvider(name, P.RuleBehavior.Domain, P.RuleFormat.TextRule,
+            Duration.second * 0, v, Array<String>(), embedUnusedParse)
+        this.provider.Initial()
+        let identity = "${name}|${P.RuleBehavior.Domain.toString()}|${P.RuleFormat.TextRule.toString()}|${v.Url()}"
+        this.cachePath = constant.Path.RuleCachePath(identity)
+    }
+}
+
+func embedRegisterProvider(p: P.RuleProvider): Unit {
+    let m = HashMap<String, P.RuleProvider>()
+    m.add(p.Name(), p)
+    tunnel.UpdateRules(Array<constant.Rule>(), HashMap<String, Array<constant.Rule>>(), m)
 }
 
 @Test
@@ -43,15 +97,34 @@ class EmbedControllerTests {
         @Assert(c.WaitReady(3000))
         @Assert(embedTestIsState(c.State(), "running"))
         @Assert(c.LastError().isSome())
-        @Assert(c.Stop().isNone())
+        let fxKeep = EmbedProviderFixture("embed-keep-1", "keep.example")
+        @Assert(fxKeep.provider.Count() == 1)
+        @Assert(MRuleRegistry.Live() == 1)
+        embedRegisterProvider(fxKeep.provider)
+        @Assert(c.Stop(releaseRules: false).isNone())
         @Assert(embedTestIsState(c.State(), "stopped"))
+        @Assert(MRuleRegistry.Live() == 1)
+        @Assert(embedTestMapsHas(fxKeep.cachePath))
         @Assert(c.Stop().isNone())
+        @Assert(MRuleRegistry.Live() == 0)
+        @Assert(!embedTestMapsHas(fxKeep.cachePath))
 
         @Assert(c.Start(configBytes: valid).isNone())
         @Assert(c.WaitReady(3000))
         @Assert(embedTestIsState(c.State(), "running"))
+        let fdBefore = embedTestCountFds()
+        let fxRelease = EmbedProviderFixture("embed-rel-1", "release.example")
+        @Assert(fxRelease.provider.Count() == 1)
+        @Assert(MRuleRegistry.Live() == 1)
+        @Assert(MRuleRegistry.LiveFds().size == 1)
+        embedRegisterProvider(fxRelease.provider)
         @Assert(c.Stop().isNone())
         @Assert(embedTestIsState(c.State(), "stopped"))
+        @Assert(MRuleRegistry.Live() == 0)
+        @Assert(MRuleRegistry.LiveFds().size == 0)
+        @Assert(!embedTestMapsHas(fxRelease.cachePath))
+        @Assert(embedTestCountFds() <= fdBefore)
+        @Assert(c.Stop().isNone())
 
         var threw = false
         try {

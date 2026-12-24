@@ -1,5 +1,5 @@
 [package]
-cjc-version = "1.0.6"
+cjc-version = "1.2.1"
 name = "ohos_embed_tests"
 description = "mutsumi OHOS/embed kernel-side gap closure tests (tun wake-stop, embed lifecycle, platform seams)"
 version = "1.0.0"

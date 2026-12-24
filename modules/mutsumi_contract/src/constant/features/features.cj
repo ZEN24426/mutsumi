@@ -20,26 +20,19 @@ public var GOAMD64: String = ""
 
 public func Tags(): Array<String> {
     let tags = ArrayList<String>()
-    if (CMFA) {
-        tags.add("cmfa")
-    }
-    if (WithLowMemory) {
-        tags.add("with_low_memory")
-    }
-    if (NoFakeTCP) {
-        tags.add("no_fake_tcp")
-    }
-    if (NoTailscale) {
-        tags.add("no_tailscale")
-    }
-    if (NoZeroTier) {
-        tags.add("no_zerotier")
-    }
-    if (NoEasyTier) {
-        tags.add("no_easytier")
-    }
-    if (WithGVisor) {
-        tags.add("with_gvisor")
+    let flags: Array<(Bool, String)> = [
+        (CMFA, "cmfa"),
+        (WithLowMemory, "with_low_memory"),
+        (NoFakeTCP, "no_fake_tcp"),
+        (NoTailscale, "no_tailscale"),
+        (NoZeroTier, "no_zerotier"),
+        (NoEasyTier, "no_easytier"),
+        (WithGVisor, "with_gvisor")
+    ]
+    for ((on, tag) in flags) {
+        if (on) {
+            tags.add(tag)
+        }
     }
     return tags.toArray()
 }

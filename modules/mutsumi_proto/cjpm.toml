@@ -1,10 +1,10 @@
 [package]
-cjc-version = "1.0.6"
+cjc-version = "1.2.1"
 name = "mutsumi_proto"
 description = "mutsumi microkernel module mutsumi_proto"
 version = "1.0.0"
 output-type = "static"
-compile-option = "-O2"
+compile-option = "-O2 --lto=thin -s"
 
 [dependencies]
 mutsumi_base = { path = "../mutsumi_base" }
@@ -13,4 +13,4 @@ mutsumi_core = { path = "../mutsumi_core" }
 mutsumi_log = { path = "../mutsumi_log" }
 
 [target.x86_64-unknown-linux-gnu]
-link-option = "-l:libssl.so.4 -l:libcrypto.so.4"
+link-option = "-l:libssl.so.4 -l:libcrypto.so.4 --gc-sections"

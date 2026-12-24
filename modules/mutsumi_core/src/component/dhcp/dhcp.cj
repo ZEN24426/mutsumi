@@ -13,7 +13,7 @@ import mutsumi_core.component.iface
 import std.collection.ArrayList
 import std.net.{IPAddress, IPSocketAddress, SocketTimeoutException, UdpSocket}
 import std.random.Random
-import std.sync.{MultiConditionMonitor, ConditionID}
+import std.sync.{Mutex, Condition}
 import std.time.DateTime
 
 func dhcpNowMs(): Int64 {
@@ -232,8 +232,8 @@ func listenDHCPClient(clientPort: UInt16): (Option<UdpSocket>, Option<Exception>
 //   - 收线程 receiveTimeout=200ms 周期唤醒检查 abort 标志，主线程超时/发送失败
 //     仅置 abort + fut.get() 等收线程自行 close，全路径无跨线程 close。
 class OfferHolder {
-    private let mcm: MultiConditionMonitor = MultiConditionMonitor()
-    private let cid: ConditionID
+    private let mcm: Mutex = Mutex()
+    private let cid: Condition
     private var v: Option<Array<netip.Addr>> = None
     private var err: Option<Exception> = None
     private var done: Bool = false
@@ -241,7 +241,7 @@ class OfferHolder {
 
     init() {
         mcm.lock()
-        cid = mcm.newCondition()
+        cid = mcm.condition()
         mcm.unlock()
     }
 
@@ -250,7 +250,7 @@ class OfferHolder {
         if (!done) {
             v = Some(addrs)
             done = true
-            mcm.notifyAll(cid)
+            cid.notifyAll()
         }
         mcm.unlock()
     }
@@ -259,7 +259,7 @@ class OfferHolder {
     func abort(): Unit {
         mcm.lock()
         aborted = true
-        mcm.notifyAll(cid)
+        cid.notifyAll()
         mcm.unlock()
     }
 
@@ -280,7 +280,7 @@ class OfferHolder {
                 mcm.unlock()
                 return (None, Some(Exception("dhcp: not responding")))
             }
-            mcm.wait(cid, timeout: Duration.millisecond * remain)
+            cid.wait(timeout: Duration.millisecond * remain)
         }
         let rv = v
         let re = err

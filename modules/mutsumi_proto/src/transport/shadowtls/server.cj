@@ -17,7 +17,7 @@ package mutsumi_proto.transport.shadowtls
 //     StlsVerifiedConn，并把 user.Name 包成 AuthenticatedConn 供内层入站取用户。
 
 import std.collection.{ArrayList, HashMap}
-import std.sync.{MultiConditionMonitor, ConditionID, Mutex}
+import std.sync.{Mutex, Condition}
 import std.time.DateTime
 
 import mutsumi_base.common.context
@@ -660,22 +660,22 @@ func closeWriteQuietly(c: net.Conn): Unit {
 
 // CopyResults：两个拷贝方向的结果队列（对齐 Go 的 chan + select）。
 public class CopyResults {
-    private let mon: MultiConditionMonitor
-    private let cid: ConditionID
+    private let mon: Mutex
+    private let cid: Condition
     private let items: ArrayList<(Int64, Option<Exception>)>
 
     public init() {
-        this.mon = MultiConditionMonitor()
+        this.mon = Mutex()
         this.items = ArrayList<(Int64, Option<Exception>)>()
         mon.lock()
-        this.cid = mon.newCondition()
+        this.cid = mon.condition()
         mon.unlock()
     }
 
     public func Put(index: Int64, err: Option<Exception>): Unit {
         mon.lock()
         items.add((index, err))
-        mon.notifyAll(cid)
+        cid.notifyAll()
         mon.unlock()
     }
 
@@ -712,7 +712,7 @@ public class CopyResults {
                 mon.unlock()
                 return None
             }
-            mon.wait(cid, timeout: Duration.millisecond * remain)
+            cid.wait(timeout: Duration.millisecond * remain)
             mon.unlock()
         }
         throw IllegalStateException("unreachable")

@@ -20,10 +20,11 @@ package mutsumi_core.tunnel
 //     空值将空指针；MiaoMeng 显式报错防 None 解包）。
 
 import std.collection.{ArrayList, HashMap, ReadOnlyList, ReadOnlyMap}
-import std.sync.{MultiConditionMonitor, ConditionID, Mutex, AtomicReference}
+import std.sync.{Mutex, AtomicReference, Condition}
 
 import mutsumi_base.common.atomic
 import mutsumi_base.common.context
+import mutsumi_base.common.mmap.MRuleRegistry
 import mutsumi_base.common.net
 import mutsumi_base.common.netip
 import mutsumi_base.common.utils
@@ -448,6 +449,15 @@ public func UpdateRules(newRules: Array<constant.Rule>, newSubRule: HashMap<Stri
     publishSnapshot(snap)
 }
 
+// ClearRuleProviders 仅清空规则 provider 表（停止路径用，不重置规则/其它 globals）。
+public func ClearRuleProviders(): Unit {
+    configMux.lock()
+    state.ruleProviders = HashMap<String, P.RuleProvider>()
+    let snap = snapNowLocked(state)
+    configMux.unlock()
+    publishSnapshot(snap)
+}
+
 func ProxiesFn(): HashMap<String, constant.Proxy> {
     return currentSnapshot().proxiesMap()
 }
@@ -645,6 +655,15 @@ func baseName(p: String): String {
 // 查表 + matchRules 里 scanOnce 每轮一次），Rematch 重扫还会把取锁次数乘上轮数。
 // 一致性收益顺带：一次选路不会跨代（旧路径中途 reload 会让 mode 与 proxies 来自不同代）。
 public func ResolveMetadata(metadata: constant.Metadata): (Option<constant.Proxy>, Option<constant.Rule>, Option<Exception>) {
+    let pinned = MRuleRegistry.PinAll()
+    try {
+        return resolveMetadataInner(metadata)
+    } finally {
+        MRuleRegistry.UnpinAll(pinned)
+    }
+}
+
+func resolveMetadataInner(metadata: constant.Metadata): (Option<constant.Proxy>, Option<constant.Rule>, Option<Exception>) {
     let snap = currentSnapshot()
     if (metadata.SpecialProxy != "") {
         let pOpt = snap.lookupProxy(metadata.SpecialProxy)
@@ -1156,13 +1175,13 @@ func udpDialBody(sender: constant.PacketSender, packet: constant.PacketAdapter, 
 // 交接原语替代（std.sync.Mutex 属主校验，跨线程 unlock 抛异常）。
 // Arm 后 Release 前的 Acquire 阻塞；未 Arm 时 Acquire 直通。
 class PeekHandoff {
-    private let mon = MultiConditionMonitor()
-    private let cid: ConditionID
+    private let mon = Mutex()
+    private let cid: Condition
     private var released = true
 
     init() {
         this.mon.lock()
-        this.cid = this.mon.newCondition()
+        this.cid = this.mon.condition()
         this.mon.unlock()
     }
 
@@ -1175,14 +1194,14 @@ class PeekHandoff {
     func Release(): Unit {
         this.mon.lock()
         this.released = true
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
     }
 
     func Acquire(): Unit {
         this.mon.lock()
         while (!this.released) {
-            this.mon.wait(this.cid, timeout: Duration.millisecond * 200)
+            this.cid.wait(timeout: Duration.millisecond * 200)
         }
         this.mon.unlock()
     }

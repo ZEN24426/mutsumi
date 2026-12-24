@@ -1,6 +1,6 @@
 package mutsumi_core.component.quic
 
-import std.sync.{MultiConditionMonitor, ConditionID}
+import std.sync.{Mutex, Condition}
 
 // 事件唤醒：取代固定 2ms sleep 轮询。
 // 等待侧 wait(timeout) 最多睡 timeout 就返回，唤醒侧 signal() 立即叫醒所有等待者，
@@ -12,14 +12,14 @@ import std.sync.{MultiConditionMonitor, ConditionID}
 // 分散在收包、Tick、关连接三处，纯条件等待一旦漏掉某个 signal 就是永久挂死，
 // 而超时兜底让最坏情况退化成旧行为。
 public class Wakeup {
-    private let mon: MultiConditionMonitor = MultiConditionMonitor()
-    private let cid: ConditionID
+    private let mon: Mutex = Mutex()
+    private let cid: Condition
     private var seq: Int64 = 0
     private var seen: Int64 = 0
 
     public init() {
         mon.lock()
-        cid = mon.newCondition()
+        cid = mon.condition()
         mon.unlock()
     }
 
@@ -28,7 +28,7 @@ public class Wakeup {
     public func signal(): Unit {
         mon.lock()
         seq += 1
-        mon.notifyAll(cid)
+        cid.notifyAll()
         mon.unlock()
     }
 
@@ -43,7 +43,7 @@ public class Wakeup {
             mon.unlock()
             return
         }
-        mon.wait(cid, timeout: timeout)
+        cid.wait(timeout: timeout)
         mon.unlock()
     }
 }

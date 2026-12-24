@@ -18,11 +18,11 @@ package mutsumi_core.component.dialer
 
 import std.collection.ArrayList
 import std.convert.*
-import std.net.{TcpSocket, TcpServerSocket, UdpSocket, IPSocketAddress, IPAddress, SocketKeepAliveConfig}
-import std.sync.{AtomicBool, MultiConditionMonitor, ConditionID}
+import std.net.{IPAddress}
+import std.sync.{AtomicBool, Mutex, Condition}
 import std.time.DateTime
 import mutsumi_base.common.context.{Context, CanceledError}
-import mutsumi_base.common.net.{Conn, PacketConn, Listener, SplitHostPort, JoinHostPort, SysTCPConn, SysUDPConn, SysPacketConn, SysListener}
+import mutsumi_base.common.net.{Conn, PacketConn, Listener, SplitHostPort, JoinHostPort, SysUDPConn, SysPacketConn, NativeUdp, NativeTcp, NetTimeoutException}
 import mutsumi_base.common.netip
 import mutsumi_core.component.resolver
 import mutsumi_core.component.mptcp
@@ -31,9 +31,6 @@ import mutsumi_core.component.mptcp
 // 原先 constant/adapters.cj 反向 import 本包只为取这两个值，是模块图里唯一一处契约→数据面。
 
 let DualStackFallbackTimeoutMs: Int64 = 300
-
-let SOL_SOCKET: Int32 = 1
-let SO_MARK: Int32 = 36
 
 let tcpConcurrent: AtomicBool = AtomicBool(false)
 
@@ -123,20 +120,6 @@ func listenAddressIsLoopback(address: String): Bool {
 // 单目的地拨号（对照 Go dialer.dialContext + dialer.go 平台 bind/mark）
 // ---------------------------------------------------------------------------
 
-// ctx deadline → connect 超时
-func connectTimeoutFromCtx(ctx: Context): Option<Duration> {
-    match (ctx.Deadline()) {
-        case Some(d) =>
-            let remain = d.toMilliseconds() - nowMs()
-            if (remain <= 0) {
-                return Some(Duration.millisecond)
-            }
-            return Some(Duration.millisecond * remain)
-        case None =>
-            return None
-    }
-}
-
 // 接口名解析：显式选项 > DefaultInterface > DefaultInterfaceFinder
 func resolveInterfaceName(explicit: String, destination: netip.Addr): String {
     var name = explicit
@@ -161,50 +144,43 @@ func dialTCP(ctx: Context, _: String, destination: netip.Addr, port: String, opt
         case None =>
             return (None, Some(Exception("dial tcp: invalid port ${port}")))
     }
-    let remote = IPSocketAddress(IPAddress.parse(destination.toString()), portV)
-    let sock = TcpSocket(remote) // 惰性：connect 前可设 bindToDevice/sockopt
-    // TCP keepalive（对照 Go net.Dialer 默认 keepalive / mihomo keepalive.SetNetDialer）
-    sock.keepAlive = SocketKeepAliveConfig(idle: Duration.second * 15, interval: Duration.second * 15, count: 9)
-    // MPTCP（对照 mptcp.SetNetDialer(dialer, opt.mpTcp)）：Linux 需
-    // IPPROTO_MPTCP(262) 创建 socket，std.net 无 protocol 参数 →
-    // MultipathTCPAvailable=false 恒短路降级普通 TCP（批 42 破案，详见
-    // component/mptcp 头注释）
-    if (opt.mpTcp && mptcp.MultipathTCPAvailable) {
-        // 占位：未来 FFI socket(2) IPPROTO_MPTCP 路径在此接入
-        ()
-    }
     // 接口绑定（bind_linux.go bindControl：非全局单播地址跳过）
     let ifaceName = resolveInterfaceName(opt.interfaceName, destination)
-    if (ifaceName != "" && destination.Unmap().IsGlobalUnicast()) {
-        sock.bindToDevice = ifaceName
+    let dialIface = if (ifaceName != "" && destination.Unmap().IsGlobalUnicast()) {
+        ifaceName
+    } else {
+        ""
     }
     // mark（mark_linux.go bindMarkToControl：非全局单播地址跳过；需 CAP_NET_ADMIN）
     var mark = opt.routingMark
     if (mark == 0) {
         mark = DefaultRoutingMark.load()
     }
-    if (mark != 0 && destination.Unmap().IsGlobalUnicast()) {
-        try {
-            sock.setSocketOptionIntNative(SOL_SOCKET, SO_MARK, IntNative(mark))
-        } catch (e: Exception) {
-            sock.close()
-            return (None, Some(e))
-        }
+    let dialMark = if (mark != 0 && destination.Unmap().IsGlobalUnicast()) {
+        mark
+    } else {
+        Int32(0)
     }
     // connect：ctx deadline → connect timeout
-    let timeout = connectTimeoutFromCtx(ctx)
-    try {
-        match (timeout) {
-            case Some(t) =>
-                sock.connect(timeout: Some(t))
-            case None =>
-                sock.connect()
-        }
-    } catch (e: Exception) {
-        sock.close()
-        return (None, Some(e))
+    var timeoutMs: Int64 = -1
+    match (ctx.Deadline()) {
+        case Some(d) =>
+            let remain = d.toMilliseconds() - nowMs()
+            if (remain <= 0) {
+                return (None, Some(NetTimeoutException("i/o timeout")))
+            }
+            timeoutMs = remain
+        case None =>
+            ()
     }
-    return (Some(SysTCPConn(sock)), None)
+    // 原生非阻塞 TCP + 运行时纤程等待：绕开 std.net MCC_AcquireRawData 崩溃
+    let (connOpt, err) = NativeTcp.Dial(destination, portV, timeoutMs, dialIface, dialMark)
+    match (connOpt) {
+        case Some(c) =>
+            return (Some(c), None)
+        case None =>
+            return (None, err)
+    }
 }
 
 func dialUDP(_: Context, network: String, destination: netip.Addr, port: String, opt: DialerOption): (Option<Conn>, Option<Exception>) {
@@ -214,40 +190,38 @@ func dialUDP(_: Context, network: String, destination: netip.Addr, port: String,
         case None =>
             return (None, Some(Exception("dial udp: invalid port ${port}")))
     }
-    let remote = IPSocketAddress(IPAddress.parse(destination.toString()), portV)
-    // 接口绑定：UdpSocket 无 bindToDevice（netprobe 实测仅 TCP 有）→
-    // fallbackBind（bind.go fallbackBindIfaceToDialer）绑定接口 IP
+    // 接口绑定：绑定接口 IP（等价 fallbackBind；UDP socket 走 NativeUdp 非阻塞 epoll）
     let ifaceName = resolveInterfaceName(opt.interfaceName, destination)
-    var localIP = IPAddress.parse(if (destination.Is4()) { "0.0.0.0" } else { "::" })
+    var localNet = netip.ParseAddr(if (destination.Is4()) { "0.0.0.0" } else { "::" }).getOrThrow()
     if (ifaceName != "") {
         let (prefixOpt, berr) = LookupLocalPrefixFromIfaceName(ifaceName, network, destination)
         if (berr.isSome()) {
             return (None, Some(Exception("dial udp: bind interface ${ifaceName}: ${berr.getOrThrow().message}")))
         }
-        localIP = IPAddress.parse(prefixOpt.getOrThrow().addr.Unmap().toString())
+        localNet = prefixOpt.getOrThrow().addr.Unmap()
     }
-    let sock = UdpSocket(bindAt: IPSocketAddress(localIP, UInt16(0)))
     // mark（需 CAP_NET_ADMIN）
     var mark = opt.routingMark
     if (mark == 0) {
         mark = DefaultRoutingMark.load()
     }
-    if (mark != 0) {
-        try {
-            sock.setSocketOptionIntNative(SOL_SOCKET, SO_MARK, IntNative(mark))
-        } catch (e: Exception) {
-            sock.close()
-            return (None, Some(e))
-        }
+    let (uOpt, uErr) = NativeUdp.Bind(localNet, UInt16(0), false, mark)
+    if (uErr.isSome()) {
+        return (None, uErr)
     }
-    try {
-        sock.bind()
-        sock.connect(remote)
-    } catch (e: Exception) {
-        sock.close()
-        return (None, Some(e))
+    let u = uOpt.getOrThrow()
+    let cerr = u.Connect(destination, portV)
+    if (cerr.isSome()) {
+        u.Close()
+        return (None, cerr)
     }
-    return (Some(SysUDPConn(sock)), None)
+    return (Some(SysUDPConn(u)), None)
+}
+
+// isTcpNetwork：等价 tcp/tcp4/tcp6 判断；避免 String.contains 在数据面
+// 触达 CJ_MCC_AcquireRawData（每次拨号都会命中 indexOfString）。
+func isTcpNetwork(network: String): Bool {
+    return network == "tcp" || network == "tcp4" || network == "tcp6"
 }
 
 // dialContext：单目的地拨号入口（对照 Go dialer.dialContext）
@@ -266,7 +240,7 @@ func dialContext(ctx: Context, network: String, destination: netip.Addr, port: S
         case None =>
             ()
     }
-    if (network.contains("tcp")) {
+    if (isTcpNetwork(network)) {
         return dialTCP(ctx, network, dest, p, opt)
     }
     return dialUDP(ctx, network, dest, p, opt)
@@ -294,15 +268,15 @@ func joinErrors(errs: ArrayList<Exception>): Exception {
 
 // 并发拨号状态（spawn 闭包不能捕获 var，用类实例字段做跨线程容器）
 class ParallelDialState {
-    let mon: MultiConditionMonitor = MultiConditionMonitor()
-    let cid: ConditionID
+    let mon: Mutex = Mutex()
+    let cid: Condition
     let results: ArrayList<(Option<Conn>, Option<Exception>)> = ArrayList<(Option<Conn>, Option<Exception>)>()
     var returned: Bool = false
     var pending: Int64 = 0
 
     init() {
         this.mon.lock()
-        this.cid = this.mon.newCondition()
+        this.cid = this.mon.condition()
         this.mon.unlock()
     }
 }
@@ -334,7 +308,7 @@ func parallelDialContext(ctx: Context, network: String, ips: Array<netip.Addr>, 
             } else {
                 st.results.add((conn, err))
                 st.pending -= 1
-                st.mon.notifyAll(st.cid)
+                st.cid.notifyAll()
                 st.mon.unlock()
             }
         }
@@ -360,7 +334,7 @@ func parallelDialContext(ctx: Context, network: String, ips: Array<netip.Addr>, 
             }
             return (None, Some(joinErrors(errs)))
         }
-        st.mon.wait(st.cid)
+        st.cid.wait()
     }
     return (None, None) // unreachable
 }
@@ -383,8 +357,8 @@ func serialDialContext(ctx: Context, network: String, ips: Array<netip.Addr>, po
 
 // dualStack 状态
 class DualStackState {
-    let mon: MultiConditionMonitor = MultiConditionMonitor()
-    let cid: ConditionID
+    let mon: Mutex = Mutex()
+    let cid: Condition
     var finished: Int64 = 0
     var total: Int64 = 0
     var returned: Bool = false
@@ -395,7 +369,7 @@ class DualStackState {
 
     init() {
         this.mon.lock()
-        this.cid = this.mon.newCondition()
+        this.cid = this.mon.condition()
         this.mon.unlock()
     }
 }
@@ -445,7 +419,7 @@ func dualStackDialContext(ctx: Context, dialFn: DialFunc, network: String, ips: 
                         st.fallbackErrs.add(Exception("connect failed: ${err.getOrThrow().message}"))
                     }
                 }
-                st.mon.notifyAll(st.cid)
+                st.cid.notifyAll()
                 st.mon.unlock()
             }
         }
@@ -506,7 +480,7 @@ func dualStackDialContext(ctx: Context, dialFn: DialFunc, network: String, ips: 
         if (waitMs < 1) {
             waitMs = 1
         }
-        st.mon.wait(st.cid, timeout: Duration.millisecond * waitMs)
+        st.cid.wait(timeout: Duration.millisecond * waitMs)
     }
     return (None, None) // unreachable
 }
@@ -525,7 +499,7 @@ public func DialContext(ctx: Context, network: String, address: String, options:
 
     var net = network
     if (opt.network == 4 || opt.network == 6) {
-        if (net.contains("tcp")) {
+        if (isTcpNetwork(net)) {
             net = "tcp"
         } else {
             net = "udp"
@@ -649,26 +623,16 @@ public func ListenPacket(_: Context, network: String, address: String, rAddrPort
         mark = DefaultRoutingMark.load()
     }
 
-    let sock = UdpSocket(bindAt: IPSocketAddress(bindIP, portV))
-    if (opt.addrReuse) {
-        // 对照 reuse.go addrReuseToListenConfig → SO_REUSEADDR
-        sock.reuseAddress = true
+    let bindNetOpt = netip.ParseAddr(bindIP.toString())
+    let bindNet = match (bindNetOpt) {
+        case Some(a) => a
+        case None => return (None, Some(Exception("listen: invalid bind ip ${bindIP}")))
     }
-    if (mark != 0) {
-        try {
-            sock.setSocketOptionIntNative(SOL_SOCKET, SO_MARK, IntNative(mark))
-        } catch (e: Exception) {
-            sock.close()
-            return (None, Some(e))
-        }
+    let (uOpt, uErr) = NativeUdp.Bind(bindNet, portV, opt.addrReuse, mark)
+    if (uErr.isSome()) {
+        return (None, uErr)
     }
-    try {
-        sock.bind()
-    } catch (e: Exception) {
-        sock.close()
-        return (None, Some(e))
-    }
-    return (Some(SysPacketConn(sock)), None)
+    return (Some(SysPacketConn(uOpt.getOrThrow())), None)
 }
 
 // Listen：TCP 监听（对照 Go dialer.Listen）
@@ -705,34 +669,21 @@ public func Listen(_: Context, network: String, address: String, options: Array<
         mark = DefaultRoutingMark.load()
     }
 
-    let svr = TcpServerSocket(bindAt: IPSocketAddress(ipOpt.getOrThrow(), portV))
-    if (opt.addrReuse) {
-        svr.reuseAddress = true
-    }
     // MPTCP（对照 mptcp.SetNetListenConfig(lc, open)）：同 dialTCP——
     // MultipathTCPAvailable=false 恒短路降级（批 42 破案）
     if (opt.mpTcp && mptcp.MultipathTCPAvailable) {
         // 占位：未来 FFI socket(2) IPPROTO_MPTCP 路径在此接入
         ()
     }
-    if (ifaceName != "") {
-        svr.bindToDevice = ifaceName
+    // 原生非阻塞 TCP 监听（accept4 后同样注册运行时调度器 fd）
+    let (lnOpt, lerr) = NativeTcp.Listen(netip.MustParseAddr(ipOpt.getOrThrow().toString()),
+        portV, opt.addrReuse, ifaceName, mark, 1024)
+    match (lnOpt) {
+        case Some(ln) =>
+            return (Some(ln), None)
+        case None =>
+            return (None, lerr)
     }
-    if (mark != 0) {
-        try {
-            svr.setSocketOptionIntNative(SOL_SOCKET, SO_MARK, IntNative(mark))
-        } catch (e: Exception) {
-            svr.close()
-            return (None, Some(e))
-        }
-    }
-    try {
-        svr.bind()
-    } catch (e: Exception) {
-        svr.close()
-        return (None, Some(e))
-    }
-    return (Some(SysListener(svr)), None)
 }
 
 // ParseNetwork：平台特化钩子（Linux 直通，对照 bind_linux.go ParseNetwork）

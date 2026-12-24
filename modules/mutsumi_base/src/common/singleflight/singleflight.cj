@@ -117,7 +117,7 @@ public class Group<T> {
             c.chans.clear()
             mu.unlock()
             for (q in chansCopy) {
-                q.enqueue(Result<T>(c.valOpt, c.errOpt, c.dups > 0))
+                q.add(Result<T>(c.valOpt, c.errOpt, c.dups > 0))
             }
         }
         match (rethrow) {

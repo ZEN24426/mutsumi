@@ -26,6 +26,8 @@ import std.time.DateTime
 import mutsumi_base.common.crypto.SHA256
 import mutsumi_base.common.io
 import mutsumi_base.common.net
+import mutsumi_base.common.pool.{TinySlabPool, SmallSlabPool, LargeSlabPool, RelaySlabPool,
+    TinySlabSize, SmallSlabSize, LargeSlabSize, RawSlab, CopyArrayToRaw, CopyRawToArray}
 
 // TLSConfig：对照 vmess.TLSConfig.ToStdConfig 的 std 三要素 + 服务端证书对。
 public class TLSConfig {
@@ -81,13 +83,46 @@ public class TLSConfig {
     }
 }
 
+
+func tlsSlabCall<R>(n: Int64, body: (CPointer<UInt8>) -> R): R {
+    if (n > LargeSlabSize) {
+        throw Exception("tls: pinned buffer too large")
+    }
+    let tier = if (n <= TinySlabSize) {
+        0
+    } else if (n <= SmallSlabSize) {
+        1
+    } else {
+        2
+    }
+    let slab = if (tier == 0) {
+        TinySlabPool.Borrow()
+    } else if (tier == 1) {
+        SmallSlabPool.Borrow()
+    } else {
+        LargeSlabPool.Borrow()
+    }
+    try {
+        return body(slab.ptr)
+    } finally {
+        if (tier == 0) {
+            TinySlabPool.Release(slab)
+        } else if (tier == 1) {
+            SmallSlabPool.Release(slab)
+        } else {
+            LargeSlabPool.Release(slab)
+        }
+    }
+}
+
 // TlsConn：TLS 包装后的 net.Conn（对照 Go tls.Conn）。
-public class TlsConn <: net.Conn {
+public class TlsConn <: net.Conn & net.SlabConn & net.WithUpstream {
     private let ctx: CPointer<Unit>
     private let ssl: CPointer<Unit>
     private let rbio: CPointer<Unit>
     private let wbio: CPointer<Unit>
     private let inner: net.Conn
+    private let slabInner: Option<net.SlabConn>
     private let readMu: Mutex = Mutex()
     private let writeMu: Mutex = Mutex()
     // OpenSSL 同一 SSL* 不支持 SSL_read/SSL_write 并发（会偶发 bad record）；
@@ -105,6 +140,7 @@ public class TlsConn <: net.Conn {
         this.rbio = rbio
         this.wbio = wbio
         this.inner = inner
+        this.slabInner = net.SlabChain(inner)
     }
 
     // ---- 连接状态（对照 Go tls.ConnectionState）----
@@ -132,23 +168,25 @@ public class TlsConn <: net.Conn {
     }
 
     // ALPN 协商结果（未协商为 ""；对照 Go ConnectionState.NegotiatedProtocol）。
-    // out 参数经数组钉住（CPointer 无参构造 = NULL；probe-byte 实证）。
     public func NegotiatedProtocol(): String {
-        let dataArr = Array<CPointer<UInt8>>(1, repeat: CPointer<UInt8>())
-        let lenArr = Array<UInt32>(1, repeat: UInt32(0))
-        pinned(dataArr, { dp =>
-            pinned(lenArr, { lp =>
-                unsafe {
-                    SSL_get0_alpn_selected(ssl, dp, lp)
-                }
-            })
-        })
-        let data = dataArr[0]
-        let l = lenArr[0]
-        if (data.isNull() || l == 0) {
-            return ""
+        let slab = TinySlabPool.Borrow()
+        try {
+            let pData = CPointer<CPointer<UInt8>>(slab.ptr)
+            let pLen = unsafe { CPointer<UInt32>(slab.ptr + 8) }
+            unsafe {
+                pData.write(CPointer<UInt8>())
+                pLen.write(UInt32(0))
+                SSL_get0_alpn_selected(ssl, pData, pLen)
+            }
+            let data = unsafe { pData.read() }
+            let l = unsafe { pLen.read() }
+            if (data.isNull() || l == 0) {
+                return ""
+            }
+            return cptrToString(data, Int64(l))
+        } finally {
+            TinySlabPool.Release(slab)
         }
-        return cptrToString(data, Int64(l))
     }
 
     // 握手后把 TLS 层"已读进内存但没解析"的字节交还给调用方：shadow-tls 这类
@@ -167,8 +205,12 @@ public class TlsConn <: net.Conn {
                 let tmp = Array<Byte>(4096, repeat: 0)
                 sslMu.lock()
                 let n = try {
-                    pinned(tmp, { p =>
-                        unsafe { BIO_read(rbio, p, Int32(tmp.size)) }
+                    tlsSlabCall(Int64(tmp.size), { p =>
+                        let r = unsafe { BIO_read(rbio, p, Int32(tmp.size)) }
+                        if (r > 0) {
+                            CopyRawToArray(p, tmp, 0, Int64(r))
+                        }
+                        r
                     })
                 } finally {
                     sslMu.unlock()
@@ -208,7 +250,7 @@ public class TlsConn <: net.Conn {
                 let tmp = Array<Byte>(4096, repeat: 0)
                 sslMu.lock()
                 let rc = try {
-                    pinned(tmp, { p =>
+                    tlsSlabCall(Int64(tmp.size), { p =>
                         unsafe { SSL_read(ssl, p, Int32(tmp.size)) }
                     })
                 } finally {
@@ -253,8 +295,12 @@ public class TlsConn <: net.Conn {
                 var err: Int32 = 0
                 sslMu.lock()
                 try {
-                    rc = pinned(buffer, { p =>
-                        unsafe { SSL_read(ssl, p + offset, Int32(length)) }
+                    rc = tlsSlabCall(length, { p =>
+                        let r = unsafe { SSL_read(ssl, p, Int32(length)) }
+                        if (r > 0) {
+                            CopyRawToArray(p, buffer, offset, Int64(r))
+                        }
+                        r
                     })
                     err = unsafe { SSL_get_error(ssl, rc) }
                 } finally {
@@ -309,8 +355,9 @@ public class TlsConn <: net.Conn {
             var werr: Int32 = 0
             sslMu.lock()
             try {
-                rc = pinned(buffer, { p =>
-                    unsafe { SSL_write(ssl, p + offset, Int32(length)) }
+                rc = tlsSlabCall(length, { p =>
+                    CopyArrayToRaw(buffer, offset, p, length)
+                    unsafe { SSL_write(ssl, p, Int32(length)) }
                 })
                 if (rc <= 0) {
                     werr = unsafe { SSL_get_error(ssl, rc) }
@@ -330,6 +377,109 @@ public class TlsConn <: net.Conn {
         } finally {
             writeMu.unlock()
         }
+    }
+
+    // ---- SlabConn（堆外直通：SSL_* 直接读写调用方 RawSlab）----
+
+    public func ReadSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        readMu.lock()
+        try {
+            if (closed) {
+                return (0, Some(net.ErrClosedException()))
+            }
+            if (slab.size <= 0) {
+                return (0, None)
+            }
+            let cap = Int32(slab.size)
+            while (true) {
+                var rc: Int32 = 0
+                var err: Int32 = 0
+                sslMu.lock()
+                try {
+                    rc = unsafe { SSL_read(ssl, slab.ptr, cap) }
+                    err = unsafe { SSL_get_error(ssl, rc) }
+                } finally {
+                    sslMu.unlock()
+                }
+                if (rc > 0) {
+                    return (Int64(rc), None)
+                }
+                if (err == SSL_ERROR_WANT_READ) {
+                    let (_, re) = pumpIn()
+                    if (re.isSome()) {
+                        return (0, re)
+                    }
+                    continue
+                }
+                if (err == SSL_ERROR_WANT_WRITE) {
+                    writeMu.lock()
+                    let (_, we) = pumpOut()
+                    writeMu.unlock()
+                    if (we.isSome()) {
+                        return (0, we)
+                    }
+                    continue
+                }
+                if (err == SSL_ERROR_ZERO_RETURN) {
+                    return (0, Some(io.EOFException()))
+                }
+                return (0, Some(tlsReadError(err)))
+            }
+            return (0, Some(io.EOFException()))
+        } finally {
+            readMu.unlock()
+        }
+    }
+
+    public func WriteSlab(slab: RawSlab, length: Int64): Option<Exception> {
+        if (length < 0 || length > slab.size) {
+            return Some(IllegalArgumentException("tls: invalid slab write length ${length}"))
+        }
+        writeMu.lock()
+        try {
+            if (closed) {
+                return Some(net.ErrClosedException())
+            }
+            if (length == 0) {
+                return None
+            }
+            var rc: Int32 = 0
+            var werr: Int32 = 0
+            sslMu.lock()
+            try {
+                rc = unsafe { SSL_write(ssl, slab.ptr, Int32(length)) }
+                if (rc <= 0) {
+                    werr = unsafe { SSL_get_error(ssl, rc) }
+                }
+            } finally {
+                sslMu.unlock()
+            }
+            if (rc <= 0) {
+                return Some(tlsWriteError(werr))
+            }
+            let (_, we) = pumpOut()
+            return we
+        } finally {
+            writeMu.unlock()
+        }
+    }
+
+    public func PendingSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        let _ = slab
+        return (0, None)
+    }
+
+    public func OnSpliced(n: Int64, asRead: Bool): Unit {
+        let _ = n
+        let _ = asRead
+    }
+
+    public func NativePeer(): Option<net.NativeTcpConn> {
+        return None
+    }
+
+    public func Upstream(): Any {
+        return inner
     }
 
     // ---- Closer ----
@@ -401,51 +551,110 @@ public class TlsConn <: net.Conn {
 
     // ---- 内部泵 ----
 
-    // inner → rbio：阻塞读一块网络数据喂给 SSL 读 BIO
+    // inner → rbio：阻塞读一块网络数据喂给 SSL 读 BIO。
+    // 内层整链支持堆外时直接读写 RawSlab，省掉 16KB 托管中转。
     func pumpIn(): (Int64, Option<Exception>) {
-        let (n, e) = inner.Read(inBuf, 0, 16384)
-        if (e.isSome()) {
-            return (n, e)
+        match (slabInner) {
+            case Some(si) =>
+                let scratch = RelaySlabPool.Borrow()
+                try {
+                    let (n, e) = si.ReadSlab(scratch)
+                    if (e.isSome()) {
+                        return (n, e)
+                    }
+                    if (n <= 0) {
+                        return (0, Some(io.EOFException()))
+                    }
+                    sslMu.lock()
+                    let rc = try {
+                        unsafe { BIO_write(rbio, scratch.ptr, Int32(n)) }
+                    } finally {
+                        sslMu.unlock()
+                    }
+                    if (rc <= 0) {
+                        return (0, Some(Exception("tls: BIO_write failed")))
+                    }
+                    return (Int64(rc), None)
+                } finally {
+                    RelaySlabPool.Release(scratch)
+                }
+            case None =>
+                let (n, e) = inner.Read(inBuf, 0, 16384)
+                if (e.isSome()) {
+                    return (n, e)
+                }
+                if (n <= 0) {
+                    return (0, Some(io.EOFException()))
+                }
+                sslMu.lock()
+                let rc = try {
+                    tlsSlabCall(n, { p =>
+                        CopyArrayToRaw(inBuf, 0, p, n)
+                        unsafe { BIO_write(rbio, p, Int32(n)) }
+                    })
+                } finally {
+                    sslMu.unlock()
+                }
+                if (rc <= 0) {
+                    return (0, Some(Exception("tls: BIO_write failed")))
+                }
+                return (Int64(rc), None)
         }
-        if (n <= 0) {
-            return (0, Some(io.EOFException()))
-        }
-        sslMu.lock()
-        let rc = try {
-            pinned(inBuf, { p =>
-                unsafe { BIO_write(rbio, p, Int32(n)) }
-            })
-        } finally {
-            sslMu.unlock()
-        }
-        if (rc <= 0) {
-            return (0, Some(Exception("tls: BIO_write failed")))
-        }
-        return (Int64(rc), None)
     }
 
     // wbio → inner：取出 SSL 待发数据全部写出（调用方持 writeMu）
     func pumpOut(): (Int64, Option<Exception>) {
-        var total: Int64 = 0
-        while (true) {
-            sslMu.lock()
-            let n = try {
-                pinned(pumpBuf, { p =>
-                    unsafe { BIO_read(wbio, p, Int32(pumpBuf.size)) }
-                })
-            } finally {
-                sslMu.unlock()
-            }
-            if (n <= 0) {
-                break
-            }
-            let (wn, we) = inner.Write(pumpBuf, 0, Int64(n))
-            if (we.isSome()) {
-                return (total, we)
-            }
-            total += wn
+        match (slabInner) {
+            case Some(si) =>
+                let scratch = RelaySlabPool.Borrow()
+                try {
+                    var total: Int64 = 0
+                    while (true) {
+                        sslMu.lock()
+                        let n = try {
+                            unsafe { BIO_read(wbio, scratch.ptr, Int32(scratch.size)) }
+                        } finally {
+                            sslMu.unlock()
+                        }
+                        if (n <= 0) {
+                            break
+                        }
+                        let we = si.WriteSlab(scratch, Int64(n))
+                        if (we.isSome()) {
+                            return (total, we)
+                        }
+                        total += Int64(n)
+                    }
+                    return (total, None)
+                } finally {
+                    RelaySlabPool.Release(scratch)
+                }
+            case None =>
+                var total: Int64 = 0
+                while (true) {
+                    sslMu.lock()
+                    let n = try {
+                        tlsSlabCall(Int64(pumpBuf.size), { p =>
+                            let r = unsafe { BIO_read(wbio, p, Int32(pumpBuf.size)) }
+                            if (r > 0) {
+                                CopyRawToArray(p, pumpBuf, 0, Int64(r))
+                            }
+                            r
+                        })
+                    } finally {
+                        sslMu.unlock()
+                    }
+                    if (n <= 0) {
+                        break
+                    }
+                    let (wn, we) = inner.Write(pumpBuf, 0, Int64(n))
+                    if (we.isSome()) {
+                        return (total, we)
+                    }
+                    total += wn
+                }
+                return (total, None)
         }
-        return (total, None)
     }
 
     // 握手循环（isServer 区分 SSL_connect/SSL_accept）
@@ -708,16 +917,21 @@ func bytesEqual(a: Array<Byte>, b: Array<Byte>): Bool {
 
 // certSha256：X509 DER（i2d）→ SHA-256。
 func certSha256(x509: CPointer<Unit>): Array<Byte> {
-    let box = Array<CPointer<UInt8>>(1, { _ => CPointer<UInt8>() })
-    let h = unsafe { acquireArrayRawData(box) }
-    let n = unsafe { i2d_X509(x509, h.pointer) }
+    let slab = TinySlabPool.Borrow()
     var der = Array<Byte>(0, repeat: 0)
-    if (n > 0 && box[0].isNotNull()) {
-        let len = Int64(n)
-        der = Array<Byte>(len, { i => unsafe { box[0].read(i) } })
-        unsafe { CRYPTO_free(box[0], CPointer<Unit>(), 0) }
+    try {
+        let pbox = CPointer<CPointer<UInt8>>(slab.ptr)
+        unsafe { pbox.write(CPointer<UInt8>()) }
+        let n = unsafe { i2d_X509(x509, pbox) }
+        let p = unsafe { pbox.read() }
+        if (n > 0 && p.isNotNull()) {
+            let len = Int64(n)
+            der = Array<Byte>(len, { i => unsafe { p.read(i) } })
+            unsafe { CRYPTO_free(p, CPointer<Unit>(), 0) }
+        }
+    } finally {
+        TinySlabPool.Release(slab)
     }
-    unsafe { releaseArrayRawData(h) }
     if (der.size == 0) {
         return der
     }

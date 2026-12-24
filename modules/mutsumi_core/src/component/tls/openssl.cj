@@ -14,11 +14,13 @@
 //   - LibC.mallocCString(String): CString（unsafe，std.core 公开）；
 //   - CString.toString(): String（extend CString <: ToString）；
 //   - CPointer<T>.isNull()/isNotNull()；CPointer<T> + Int64 指针算术；
-//   - acquireArrayRawData(Array<T>): CPointerHandle<T>（.pointer 成员）+
-//     releaseArrayRawData —— Array 零拷贝钉住（unsafe，std.core 公开，无包前缀）；
+//   - Array 不再用 acquireArrayRawData 钉住：pinned() 把字节拷进堆外 Slab 后传裸指针；
 //   - mem BIO 模式（BIO_new(BIO_s_mem()) + SSL_set_bio）替代 SSL_set_fd：
 //     std.net TcpSocket 不暴露 fd，且 TlsConn 可包装任意 net.Conn。
 package mutsumi_core.component.tls
+
+import mutsumi_base.common.pool.{RawSlab, SmallSlabPool, LargeSlabPool, SmallSlabSize,
+    LargeSlabSize, CopyArrayToRaw}
 
 // ===== libssl =====
 
@@ -252,11 +254,20 @@ func cptrToString(p: CPointer<UInt8>, n: Int64): String {
     return String.fromUtf8(arr)
 }
 
-// Array 钉住零拷贝读（返回值模式：body 直接返回 FFI 结果，不捕获外层 var；
-// body 内不得 return/再钉同一数组）。T 需满足 CType（probe-byte 实证 where 语法）。
-func pinned<T, R>(arr: Array<T>, body: (CPointer<T>) -> R): R where T <: CType {
-    let h = unsafe { acquireArrayRawData(arr) }
-    let r = unsafe { body(h.pointer) }
-    unsafe { releaseArrayRawData(h) }
-    return r
+// 把托管字节数组拷进堆外 Slab 后调用 FFI（返回值模式，不钉住托管数组）。
+func pinned<R>(arr: Array<Byte>, body: (CPointer<UInt8>) -> R): R {
+    let n = Int64(arr.size)
+    if (n > LargeSlabSize) {
+        throw Exception("tls: pinned buffer too large")
+    }
+    let small = n <= SmallSlabSize
+    let slab = if (small) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
+    try {
+        if (n > 0) {
+            CopyArrayToRaw(arr, 0, slab.ptr, n)
+        }
+        return body(slab.ptr)
+    } finally {
+        if (small) { SmallSlabPool.Release(slab) } else { LargeSlabPool.Release(slab) }
+    }
 }

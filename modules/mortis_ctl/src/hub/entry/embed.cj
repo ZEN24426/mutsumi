@@ -191,7 +191,7 @@ public class EmbedController {
 
     /// Stop 执行收尾清单并返回收据：None = 可证项全部证毕；Some = 有未证/失败项
     /// （外部 fd 与内核状态均不受影响，可复查 LastError）。幂等：非运行态调用直接成功。
-    public func Stop(): Option<Exception> {
+    public func Stop(releaseRules!: Bool = true): Option<Exception> {
         this.mux.lock()
         let live = this.state == "running" || this.state == "failed"
         if (!live) {
@@ -200,7 +200,19 @@ public class EmbedController {
                 this.mux.unlock()
                 return Some(Exception("embed: Stop rejected while assembling; wait for WaitReady first (B-8)"))
             }
+            let st = this.state
             this.mux.unlock()
+            // Stop(releaseRules:false) 之后仍允许再一次默认 Stop() 补做规则映射释放。
+            if (st == "stopped" && releaseRules) {
+                try {
+                    let remaining = executor.ShutdownRules()
+                    if (remaining > 0) {
+                        return Some(Exception("rule mmap regions still live after stop: ${remaining}"))
+                    }
+                } catch (e: Exception) {
+                    return Some(Exception("rule shutdown: ${e.message}"))
+                }
+            }
             return None // idle/stopping/stopped：幂等空操作
         }
         this.state = "stopping"
@@ -219,6 +231,17 @@ public class EmbedController {
             executor.Shutdown()
         } catch (e: Exception) {
             problems.add("executor shutdown: ${e.message}")
+        }
+        // ②b 规则 provider / .mrule 映射释放（D-1 B：Stop(releaseRules:false) 保留旧热启语义）。
+        if (releaseRules) {
+            try {
+                let remaining = executor.ShutdownRules()
+                if (remaining > 0) {
+                    problems.add("rule mmap regions still live after stop: ${remaining}")
+                }
+            } catch (e: Exception) {
+                problems.add("rule shutdown: ${e.message}")
+            }
         }
         // ③ REST 控制器监听（B-6：Shutdown 路径不含它）。
         try {

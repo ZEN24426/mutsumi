@@ -6,7 +6,7 @@ package mutsumi_core.rules.logic
 // 2. Range 结构改名 PayloadRange，避开 std.core 内置 Range<T> 类型名。
 
 import std.collection.{ArrayList, HashMap}
-import std.sort.stableSort
+import std.sort.sort
 
 import mutsumi_contract.constant
 import mutsumi_core.rules.common
@@ -111,7 +111,7 @@ public class Logic <: constant.Rule {
         }
 
         let arr = subRanges.toArray()
-        stableSort(arr, { a, b =>
+        sort(arr, by: { a, b =>
             if (a.start < b.start) {
                 return Ordering.LT
             }
@@ -119,7 +119,7 @@ public class Logic <: constant.Rule {
                 return Ordering.GT
             }
             return Ordering.EQ
-        })
+        }, stable: true)
         return arr
     }
 

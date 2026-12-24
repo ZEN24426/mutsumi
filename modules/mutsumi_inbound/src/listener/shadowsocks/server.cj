@@ -25,6 +25,7 @@ import mutsumi_base.common.context
 import mutsumi_base.common.crypto.cryptoRand
 import mutsumi_base.common.io
 import mutsumi_base.common.net
+import mutsumi_base.common.pool.{RawSlab, SmallSlabPool, CopyArrayToRaw}
 import mutsumi_contract.constant
 import mutsumi_inbound.listener.config as LC
 import mutsumi_proto.transport.socks5
@@ -434,13 +435,37 @@ class PrefixedReader <: io.Reader {
         }
         return inner.Read(buffer, offset, length)
     }
+
+    func ReadSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        if (slab.size <= 0) {
+            return (0, None)
+        }
+        if (prefix.size > 0) {
+            let n = if (slab.size < prefix.size) { slab.size } else { prefix.size }
+            CopyArrayToRaw(prefix, 0, slab.ptr, n)
+            prefix = prefix[n..prefix.size]
+            return (n, None)
+        }
+        match (inner) {
+            case ar: ss.AeadReader =>
+                return ar.ReadSlab(slab)
+            case _ =>
+                let tmp = Array<Byte>(slab.size, repeat: 0)
+                let (n, err) = Read(tmp, 0, slab.size)
+                if (n > 0) {
+                    CopyArrayToRaw(tmp, 0, slab.ptr, n)
+                }
+                return (n, err)
+        }
+    }
 }
 
 // ShadowConn：服务端 AEAD 连接（读向已建好 reader；写向惰性写随机盐 + AeadWriter）。
-class ShadowConn <: net.Conn {
+class ShadowConn <: net.Conn & net.SlabConn & net.WithUpstream {
     private let conn: net.Conn
     private let cipher: ss.AeadMetaCipher
     private let reader: io.Reader
+    private let slabInner: Option<net.SlabConn>
     private var writer: Option<ss.AeadWriter>
     private let saltSize: Int64
 
@@ -448,8 +473,49 @@ class ShadowConn <: net.Conn {
         this.conn = conn
         this.cipher = cipher
         this.reader = reader
+        this.slabInner = net.SlabChain(conn)
         this.writer = None
         this.saltSize = cipher.SaltSize()
+    }
+
+    private func ensureWriter(): Option<Exception> {
+        match (writer) {
+            case Some(_) =>
+                return None
+            case None =>
+                let salt = cryptoRand(saltSize)
+                let err: Option<Exception> = match (slabInner) {
+                    case Some(si) =>
+                        let small = SmallSlabPool.Borrow()
+                        try {
+                            CopyArrayToRaw(salt, 0, small.ptr, salt.size)
+                            si.WriteSlab(small, salt.size)
+                        } finally {
+                            SmallSlabPool.Release(small)
+                        }
+                    case None =>
+                        var off: Int64 = 0
+                        var werr: Option<Exception> = None
+                        while (off < salt.size) {
+                            let (n, e) = conn.Write(salt, off, salt.size - off)
+                            if (e.isSome()) {
+                                werr = e
+                                break
+                            }
+                            if (n <= 0) {
+                                werr = Some(Exception("shadowsocks: short salt write"))
+                                break
+                            }
+                            off += n
+                        }
+                        werr
+                }
+                if (err.isSome()) {
+                    return err
+                }
+                writer = Some(ss.AeadWriter(conn, cipher.Encrypter(salt)))
+                return None
+        }
     }
 
     public func Read(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
@@ -457,25 +523,53 @@ class ShadowConn <: net.Conn {
     }
 
     public func Write(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
-        match (writer) {
-            case None =>
-                let salt = cryptoRand(saltSize)
-                var off: Int64 = 0
-                while (off < salt.size) {
-                    let (n, err) = conn.Write(salt, off, salt.size - off)
-                    if (err.isSome()) {
-                        return (0, err)
-                    }
-                    if (n <= 0) {
-                        return (0, Some(Exception("shadowsocks: short salt write")))
-                    }
-                    off += n
-                }
-                writer = Some(ss.AeadWriter(conn, cipher.Encrypter(salt)))
-            case Some(_) =>
-                ()
+        let err = ensureWriter()
+        if (err.isSome()) {
+            return (0, err)
         }
         return writer.getOrThrow().Write(b, offset, length)
+    }
+
+    public func ReadSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        match (reader) {
+            case pr: PrefixedReader =>
+                return pr.ReadSlab(slab)
+            case ar: ss.AeadReader =>
+                return ar.ReadSlab(slab)
+            case _ =>
+                let tmp = Array<Byte>(slab.size, repeat: 0)
+                let (n, err) = reader.Read(tmp, 0, slab.size)
+                if (n > 0) {
+                    CopyArrayToRaw(tmp, 0, slab.ptr, n)
+                }
+                return (n, err)
+        }
+    }
+
+    public func WriteSlab(slab: RawSlab, length: Int64): Option<Exception> {
+        let err = ensureWriter()
+        if (err.isSome()) {
+            return err
+        }
+        return writer.getOrThrow().WriteSlab(slab, length)
+    }
+
+    public func PendingSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        let _ = slab
+        return (0, None)
+    }
+
+    public func OnSpliced(n: Int64, asRead: Bool): Unit {
+        let _ = n
+        let _ = asRead
+    }
+
+    public func NativePeer(): Option<net.NativeTcpConn> {
+        return None
+    }
+
+    public func Upstream(): Any {
+        return conn
     }
 
     public func Close(): Unit {

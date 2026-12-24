@@ -6,7 +6,8 @@ package mutsumi_proto.transport.ssh
 import std.collection.ArrayList
 
 import mutsumi_base.common.base64.StdEncoding
-import mutsumi_base.common.crypto.ed25519Verify
+import mutsumi_base.common.crypto.{ed25519Verify, ed25519Sign}
+import mutsumi_base.common.pool.{TinySlabPool, SmallSlabPool, LargeSlabPool, SmallSlabSize, LargeSlabSize, CopyArrayToRaw}
 
 @C
 foreign func EVP_MD_CTX_new(): CPointer<Unit>
@@ -29,8 +30,6 @@ foreign func EVP_PKEY_new_raw_private_key(typ: Int32, e: CPointer<Unit>, priv: C
 
 @C
 foreign func EVP_PKEY_free(pkey: CPointer<Unit>): Unit
-
-let evpPkeyEd25519: Int32 = 1087
 
 class KeyCursor {
     let d: Array<Byte>
@@ -294,36 +293,54 @@ func mdFor(kind: Int64): CPointer<Unit> {
 // 本仓链的 libcrypto 未导出 EVP_PKEY_CTX_set_signature_padding，也正好不需要）。
 func verifyDerKey(der: Array<Byte>, sig: Array<Byte>, data: Array<Byte>,
     md: CPointer<Unit>): Option<Exception> {
-    let hDer = unsafe { acquireArrayRawData(der) }
-    let box = Array<CPointer<UInt8>>(1, { _ => hDer.pointer })
-    let hBox = unsafe { acquireArrayRawData(box) }
-    let pkey = unsafe { d2i_PUBKEY(CPointer<CPointer<Unit>>(), hBox.pointer, der.size) }
-    unsafe {
-        releaseArrayRawData(hBox)
-        releaseArrayRawData(hDer)
+    if (Int64(der.size) > LargeSlabSize || Int64(sig.size) > LargeSlabSize ||
+        Int64(data.size) > LargeSlabSize) {
+        return Some(Exception("ssh: host key input too large"))
     }
-    if (pkey.isNull()) { return Some(Exception("ssh: host key rejected by OpenSSL")) }
-    let ctx = unsafe { EVP_MD_CTX_new() }
-    if (ctx.isNull()) {
-        unsafe { EVP_PKEY_free(pkey) }
-        return Some(Exception("ssh: EVP_MD_CTX_new failed"))
+    let tiny = TinySlabPool.Borrow()
+    let smallDer = Int64(der.size) <= SmallSlabSize
+    let derSlab = if (smallDer) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
+    let smallSig = Int64(sig.size) <= SmallSlabSize
+    let sigSlab = if (smallSig) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
+    let smallData = Int64(data.size) <= SmallSlabSize
+    let dataSlab = if (smallData) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
+    try {
+        if (der.size > 0) {
+            CopyArrayToRaw(der, 0, derSlab.ptr, Int64(der.size))
+        }
+        if (sig.size > 0) {
+            CopyArrayToRaw(sig, 0, sigSlab.ptr, Int64(sig.size))
+        }
+        if (data.size > 0) {
+            CopyArrayToRaw(data, 0, dataSlab.ptr, Int64(data.size))
+        }
+        let pp = unsafe { CPointer<CPointer<UInt8>>(tiny.ptr) }
+        unsafe { pp.write(derSlab.ptr) }
+        let pkey = unsafe { d2i_PUBKEY(CPointer<CPointer<Unit>>(), pp, Int64(der.size)) }
+        if (pkey.isNull()) { return Some(Exception("ssh: host key rejected by OpenSSL")) }
+        let ctx = unsafe { EVP_MD_CTX_new() }
+        if (ctx.isNull()) {
+            unsafe { EVP_PKEY_free(pkey) }
+            return Some(Exception("ssh: EVP_MD_CTX_new failed"))
+        }
+        var ok = unsafe { EVP_DigestVerifyInit(ctx, CPointer<CPointer<Unit>>(), md,
+            CPointer<Unit>(), pkey) } == 1
+        if (ok) {
+            ok = unsafe { EVP_DigestVerify(ctx, sigSlab.ptr, UIntNative(sig.size), dataSlab.ptr,
+                UIntNative(data.size)) } == 1
+        }
+        unsafe {
+            EVP_MD_CTX_free(ctx)
+            EVP_PKEY_free(pkey)
+        }
+        if (!ok) { return Some(Exception("ssh: host key signature verification failed")) }
+        return None
+    } finally {
+        if (smallData) { SmallSlabPool.Release(dataSlab) } else { LargeSlabPool.Release(dataSlab) }
+        if (smallSig) { SmallSlabPool.Release(sigSlab) } else { LargeSlabPool.Release(sigSlab) }
+        if (smallDer) { SmallSlabPool.Release(derSlab) } else { LargeSlabPool.Release(derSlab) }
+        TinySlabPool.Release(tiny)
     }
-    var ok = unsafe { EVP_DigestVerifyInit(ctx, CPointer<CPointer<Unit>>(), md,
-        CPointer<Unit>(), pkey) } == 1
-    let hSig = unsafe { acquireArrayRawData(sig) }
-    let hData = unsafe { acquireArrayRawData(data) }
-    if (ok) {
-        ok = unsafe { EVP_DigestVerify(ctx, hSig.pointer, UIntNative(sig.size), hData.pointer,
-            UIntNative(data.size)) } == 1
-    }
-    unsafe {
-        releaseArrayRawData(hData)
-        releaseArrayRawData(hSig)
-        EVP_MD_CTX_free(ctx)
-        EVP_PKEY_free(pkey)
-    }
-    if (!ok) { return Some(Exception("ssh: host key signature verification failed")) }
-    return None
 }
 
 /// 校验 KEX_ECDH_REPLY 的签名。hostKey / sigBlob 是线格式的两个字符串本体（不含长度前缀），
@@ -401,38 +418,5 @@ public func VerifyHostKey(hostKey: Array<Byte>, sigBlob: Array<Byte>,
 }
 
 public func Ed25519Sign(seed: Array<Byte>, data: Array<Byte>): Option<Array<Byte>> {
-    if (seed.size != 32) { return None }
-    let hs = unsafe { acquireArrayRawData(seed) }
-    let pkey = unsafe { EVP_PKEY_new_raw_private_key(evpPkeyEd25519, CPointer<Unit>(),
-        hs.pointer, 32) }
-    unsafe { releaseArrayRawData(hs) }
-    if (pkey.isNull()) { return None }
-    let ctx = unsafe { EVP_MD_CTX_new() }
-    if (ctx.isNull()) {
-        unsafe { EVP_PKEY_free(pkey) }
-        return None
-    }
-    var ok = unsafe { EVP_DigestSignInit(ctx, CPointer<CPointer<Unit>>(), CPointer<Unit>(),
-        CPointer<Unit>(), pkey) } == 1
-    let sig = Array<UInt8>(64, repeat: 0)
-    let slen = Array<UIntNative>(1, { _ => UIntNative(64) })
-    let hsig = unsafe { acquireArrayRawData(sig) }
-    let hslen = unsafe { acquireArrayRawData(slen) }
-    let hdata = unsafe { acquireArrayRawData(data) }
-    if (ok) {
-        ok = unsafe { EVP_DigestSign(ctx, hsig.pointer, hslen.pointer, hdata.pointer,
-            UIntNative(data.size)) } == 1
-    }
-    unsafe {
-        releaseArrayRawData(hdata)
-        releaseArrayRawData(hslen)
-        releaseArrayRawData(hsig)
-        EVP_MD_CTX_free(ctx)
-        EVP_PKEY_free(pkey)
-    }
-    if (!ok) { return None }
-    let n = Int64(slen[0])
-    let out = Array<Byte>(n, repeat: 0)
-    for (i in 0..n) { out[i] = sig[i] }
-    return Some(out)
+    return ed25519Sign(seed, data)
 }

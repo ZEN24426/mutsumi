@@ -20,6 +20,8 @@ package mutsumi_base.common.crypto
 
 import std.collection.ArrayList
 import std.sync.Mutex
+import mutsumi_base.common.pool.{RawSlab, TinySlabPool, SmallSlabPool, LargeSlabPool,
+    SmallSlabSize, LargeSlabSize, CopyArrayToRaw, CopyRawToArray}
 
 @C
 foreign func EVP_aes_192_gcm(): CPointer<Unit>
@@ -47,11 +49,9 @@ public enum EvpAeadFamily {
 /// 也不再每调用分配一个 1 元素的 Int32 数组。
 class EvpCtxSlot {
     let ctx: CPointer<Unit>
-    let outl: Array<Int32>
 
-    init(ctx: CPointer<Unit>, outl: Array<Int32>) {
+    init(ctx: CPointer<Unit>) {
         this.ctx = ctx
-        this.outl = outl
     }
 }
 
@@ -73,7 +73,7 @@ func borrowEvpCtx(): Option<EvpCtxSlot> {
     if (ctx.isNull()) {
         return None
     }
-    return Some(EvpCtxSlot(ctx, Array<Int32>(1, repeat: 0)))
+    return Some(EvpCtxSlot(ctx))
 }
 
 func releaseEvpCtx(slot: EvpCtxSlot): Unit {
@@ -152,43 +152,37 @@ public class EvpAead {
         }
         let slot = slotOpt.getOrThrow()
         let ctx = slot.ctx
-        let outl = slot.outl
-        let hk = unsafe { acquireArrayRawData(key) }
-        let hn = unsafe { acquireArrayRawData(nonce) }
-        let hd = unsafe { acquireArrayRawData(dst) }
-        let hl = unsafe { acquireArrayRawData(outl) }
-        var hs: Option<CPointerHandle<Byte>> = None
-        var ha: Option<CPointerHandle<Byte>> = None
+        if (srcLen + EvpAead.TagLen > LargeSlabSize || aadLen > LargeSlabSize) {
+            releaseEvpCtx(slot)
+            throw Exception("openssl: aead payload too large")
+        }
+        let meta = TinySlabPool.Borrow()
+        let smallSrc = srcLen <= SmallSlabSize
+        let srcSlab = if (smallSrc) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
+        let smallAad = aadLen <= SmallSlabSize
+        let aadSlab = if (smallAad) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
+        let smallDst = srcLen + EvpAead.TagLen <= SmallSlabSize
+        let dstSlab = if (smallDst) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
         try {
+            CopyArrayToRaw(key, 0, meta.ptr, Int64(key.size))
+            let noncePtr = unsafe { meta.ptr + 32 }
+            CopyArrayToRaw(nonce, 0, noncePtr, Int64(nonce.size))
             if (srcLen > 0) {
-                hs = Some(unsafe { acquireArrayRawData(src) })
+                CopyArrayToRaw(src, srcOff, srcSlab.ptr, srcLen)
             }
             if (aadLen > 0) {
-                ha = Some(unsafe { acquireArrayRawData(aad) })
+                CopyArrayToRaw(aad, aadOff, aadSlab.ptr, aadLen)
             }
-            let sp = match (hs) {
-                case Some(h) => h.pointer
-                case None => CPointer<UInt8>()
-            }
-            let ap = match (ha) {
-                case Some(h) => h.pointer
-                case None => CPointer<UInt8>()
-            }
-            return sealPinned(ctx, hk.pointer, hn.pointer, sp, srcOff, srcLen, ap, aadOff, aadLen,
-                hd.pointer, hl.pointer, dstOff)
+            let lp = unsafe { CPointer<Int32>(meta.ptr + 48) }
+            let n = sealRaw(ctx, meta.ptr, noncePtr, srcSlab.ptr, srcLen,
+                aadSlab.ptr, aadLen, dstSlab.ptr, lp)
+            CopyRawToArray(dstSlab.ptr, dst, dstOff, n)
+            return n
         } finally {
-            match (ha) {
-                case Some(h) => unsafe { releaseArrayRawData(h) }
-                case None => ()
-            }
-            match (hs) {
-                case Some(h) => unsafe { releaseArrayRawData(h) }
-                case None => ()
-            }
-            unsafe { releaseArrayRawData(hl) }
-            unsafe { releaseArrayRawData(hd) }
-            unsafe { releaseArrayRawData(hn) }
-            unsafe { releaseArrayRawData(hk) }
+            if (smallDst) { SmallSlabPool.Release(dstSlab) } else { LargeSlabPool.Release(dstSlab) }
+            if (smallAad) { SmallSlabPool.Release(aadSlab) } else { LargeSlabPool.Release(aadSlab) }
+            if (smallSrc) { SmallSlabPool.Release(srcSlab) } else { LargeSlabPool.Release(srcSlab) }
+            TinySlabPool.Release(meta)
             releaseEvpCtx(slot)
         }
     }
@@ -209,37 +203,97 @@ public class EvpAead {
         }
         let slot = slotOpt.getOrThrow()
         let ctx = slot.ctx
-        let outl = slot.outl
-        let hk = unsafe { acquireArrayRawData(key) }
-        let hn = unsafe { acquireArrayRawData(nonce) }
-        let hd = unsafe { acquireArrayRawData(dst) }
-        let hs = unsafe { acquireArrayRawData(src) }
-        let hl = unsafe { acquireArrayRawData(outl) }
-        var ha: Option<CPointerHandle<Byte>> = None
+        if (srcLen > LargeSlabSize || srcLen - EvpAead.TagLen > LargeSlabSize ||
+            aadLen > LargeSlabSize) {
+            releaseEvpCtx(slot)
+            return None
+        }
+        let meta = TinySlabPool.Borrow()
+        let smallSrc = srcLen <= SmallSlabSize
+        let srcSlab = if (smallSrc) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
+        let smallAad = aadLen <= SmallSlabSize
+        let aadSlab = if (smallAad) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
+        let smallDst = srcLen - EvpAead.TagLen <= SmallSlabSize
+        let dstSlab = if (smallDst) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
         try {
+            CopyArrayToRaw(key, 0, meta.ptr, Int64(key.size))
+            let noncePtr = unsafe { meta.ptr + 32 }
+            CopyArrayToRaw(nonce, 0, noncePtr, Int64(nonce.size))
+            CopyArrayToRaw(src, srcOff, srcSlab.ptr, srcLen)
             if (aadLen > 0) {
-                ha = Some(unsafe { acquireArrayRawData(aad) })
+                CopyArrayToRaw(aad, aadOff, aadSlab.ptr, aadLen)
             }
-            let ap = match (ha) {
-                case Some(h) => h.pointer
-                case None => CPointer<UInt8>()
+            let lp = unsafe { CPointer<Int32>(meta.ptr + 48) }
+            let n = openRaw(ctx, meta.ptr, noncePtr, srcSlab.ptr, srcLen,
+                aadSlab.ptr, aadLen, dstSlab.ptr, lp)
+            if (n < 0) {
+                return None
             }
-            let n = openPinned(ctx, hk.pointer, hn.pointer, hs.pointer, srcOff, srcLen, ap, aadOff,
-                aadLen, hd.pointer, hl.pointer, dstOff)
+            CopyRawToArray(dstSlab.ptr, dst, dstOff, n)
+            return Some(n)
+        } finally {
+            if (smallDst) { SmallSlabPool.Release(dstSlab) } else { LargeSlabPool.Release(dstSlab) }
+            if (smallAad) { SmallSlabPool.Release(aadSlab) } else { LargeSlabPool.Release(aadSlab) }
+            if (smallSrc) { SmallSlabPool.Release(srcSlab) } else { LargeSlabPool.Release(srcSlab) }
+            TinySlabPool.Release(meta)
+            releaseEvpCtx(slot)
+        }
+    }
+
+    // 裸指针版：调用方直接给出堆外明文/密文地址，避免任何托管数组与 slab 中转。
+    // 仅用于无 AAD 的分块协议（Shadowsocks AEAD）；tag 布局与 SealInto/OpenInto 一致。
+    public func SealRaw(nonce: Array<Byte>, src: CPointer<UInt8>, srcLen: Int64,
+        dst: CPointer<UInt8>): Int64 {
+        if (nonce.size != EvpAead.NonceLen) {
+            throw IllegalArgumentException("evp_aead: nonce must be 12 bytes")
+        }
+        if (srcLen < 0 || srcLen > Int64(Int32.Max) - EvpAead.TagLen) {
+            throw IllegalArgumentException("evp_aead: raw src length out of range")
+        }
+        let slotOpt = borrowEvpCtx()
+        if (slotOpt.isNone()) {
+            throw Exception("openssl: EVP_CIPHER_CTX_new failed")
+        }
+        let slot = slotOpt.getOrThrow()
+        let meta = TinySlabPool.Borrow()
+        try {
+            CopyArrayToRaw(key, 0, meta.ptr, Int64(key.size))
+            let noncePtr = unsafe { meta.ptr + 32 }
+            CopyArrayToRaw(nonce, 0, noncePtr, Int64(nonce.size))
+            let lp = unsafe { CPointer<Int32>(meta.ptr + 48) }
+            return sealRaw(slot.ctx, meta.ptr, noncePtr, src, srcLen, meta.ptr, 0, dst, lp)
+        } finally {
+            TinySlabPool.Release(meta)
+            releaseEvpCtx(slot)
+        }
+    }
+
+    public func OpenRaw(nonce: Array<Byte>, src: CPointer<UInt8>, srcLen: Int64,
+        dst: CPointer<UInt8>): Option<Int64> {
+        if (nonce.size != EvpAead.NonceLen) {
+            throw IllegalArgumentException("evp_aead: nonce must be 12 bytes")
+        }
+        if (srcLen < EvpAead.TagLen || srcLen > Int64(Int32.Max)) {
+            return None
+        }
+        let slotOpt = borrowEvpCtx()
+        if (slotOpt.isNone()) {
+            return None
+        }
+        let slot = slotOpt.getOrThrow()
+        let meta = TinySlabPool.Borrow()
+        try {
+            CopyArrayToRaw(key, 0, meta.ptr, Int64(key.size))
+            let noncePtr = unsafe { meta.ptr + 32 }
+            CopyArrayToRaw(nonce, 0, noncePtr, Int64(nonce.size))
+            let lp = unsafe { CPointer<Int32>(meta.ptr + 48) }
+            let n = openRaw(slot.ctx, meta.ptr, noncePtr, src, srcLen, meta.ptr, 0, dst, lp)
             if (n < 0) {
                 return None
             }
             return Some(n)
         } finally {
-            match (ha) {
-                case Some(h) => unsafe { releaseArrayRawData(h) }
-                case None => ()
-            }
-            unsafe { releaseArrayRawData(hs) }
-            unsafe { releaseArrayRawData(hl) }
-            unsafe { releaseArrayRawData(hd) }
-            unsafe { releaseArrayRawData(hn) }
-            unsafe { releaseArrayRawData(hk) }
+            TinySlabPool.Release(meta)
             releaseEvpCtx(slot)
         }
     }
@@ -262,9 +316,9 @@ public class EvpAead {
         }
     }
 
-    private func sealPinned(ctx: CPointer<Unit>, kp: CPointer<UInt8>, np: CPointer<UInt8>,
-        sp: CPointer<UInt8>, srcOff: Int64, srcLen: Int64, ap: CPointer<UInt8>, aadOff: Int64,
-        aadLen: Int64, dp: CPointer<UInt8>, lp: CPointer<Int32>, dstOff: Int64): Int64 {
+    private func sealRaw(ctx: CPointer<Unit>, kp: CPointer<UInt8>, np: CPointer<UInt8>,
+        sp: CPointer<UInt8>, srcLen: Int64, ap: CPointer<UInt8>, aadLen: Int64,
+        dp: CPointer<UInt8>, lp: CPointer<Int32>): Int64 {
         // 三段式初始化：先绑算法，再钉 IV 长度，最后灌 key/iv。单段式初始化在
         // 某些 libcrypto 构建上会用算法默认 IV 长度，ChaCha20-Poly1305 尤其如此。
         if (unsafe { EVP_EncryptInit_ex(ctx, cipher, CPointer<Unit>(), CPointer<UInt8>(),
@@ -279,30 +333,29 @@ public class EvpAead {
             throw Exception("openssl: EVP_EncryptInit_ex(key/iv) failed")
         }
         if (aadLen > 0) {
-            if (unsafe { EVP_EncryptUpdate(ctx, CPointer<UInt8>(), lp, ap + aadOff,
+            if (unsafe { EVP_EncryptUpdate(ctx, CPointer<UInt8>(), lp, ap,
                 Int32(aadLen)) } != 1) {
                 throw Exception("openssl: EVP_EncryptUpdate(aad) failed")
             }
         }
         if (srcLen > 0) {
-            if (unsafe { EVP_EncryptUpdate(ctx, dp + dstOff, lp, sp + srcOff,
-                Int32(srcLen)) } != 1) {
+            if (unsafe { EVP_EncryptUpdate(ctx, dp, lp, sp, Int32(srcLen)) } != 1) {
                 throw Exception("openssl: EVP_EncryptUpdate failed")
             }
         }
-        if (unsafe { EVP_EncryptFinal_ex(ctx, dp + dstOff + srcLen, lp) } != 1) {
+        if (unsafe { EVP_EncryptFinal_ex(ctx, dp + srcLen, lp) } != 1) {
             throw Exception("openssl: EVP_EncryptFinal_ex failed")
         }
         if (unsafe { EVP_CIPHER_CTX_ctrl(ctx, evpTagGet, Int32(EvpAead.TagLen),
-            dp + dstOff + srcLen) } != 1) {
+            dp + srcLen) } != 1) {
             throw Exception("openssl: evpTagGet failed")
         }
         return srcLen + EvpAead.TagLen
     }
 
-    private func openPinned(ctx: CPointer<Unit>, kp: CPointer<UInt8>, np: CPointer<UInt8>,
-        sp: CPointer<UInt8>, srcOff: Int64, srcLen: Int64, ap: CPointer<UInt8>, aadOff: Int64,
-        aadLen: Int64, dp: CPointer<UInt8>, lp: CPointer<Int32>, dstOff: Int64): Int64 {
+    private func openRaw(ctx: CPointer<Unit>, kp: CPointer<UInt8>, np: CPointer<UInt8>,
+        sp: CPointer<UInt8>, srcLen: Int64, ap: CPointer<UInt8>, aadLen: Int64,
+        dp: CPointer<UInt8>, lp: CPointer<Int32>): Int64 {
         let ctLen = srcLen - EvpAead.TagLen
         if (unsafe { EVP_DecryptInit_ex(ctx, cipher, CPointer<Unit>(), CPointer<UInt8>(),
             CPointer<UInt8>()) } != 1) {
@@ -316,25 +369,25 @@ public class EvpAead {
             throw Exception("openssl: EVP_DecryptInit_ex(key/iv) failed")
         }
         if (aadLen > 0) {
-            if (unsafe { EVP_DecryptUpdate(ctx, CPointer<UInt8>(), lp, ap + aadOff,
+            if (unsafe { EVP_DecryptUpdate(ctx, CPointer<UInt8>(), lp, ap,
                 Int32(aadLen)) } != 1) {
                 throw Exception("openssl: EVP_DecryptUpdate(aad) failed")
             }
         }
         if (ctLen > 0) {
-            if (unsafe { EVP_DecryptUpdate(ctx, dp + dstOff, lp, sp + srcOff,
-                Int32(ctLen)) } != 1) {
+            if (unsafe { EVP_DecryptUpdate(ctx, dp, lp, sp, Int32(ctLen)) } != 1) {
                 return -1
             }
         }
         // SET_TAG 必须在 Final 之前，且直接指向 src 尾部的 tag（不另拷一份）。
         if (unsafe { EVP_CIPHER_CTX_ctrl(ctx, evpTagSet, Int32(EvpAead.TagLen),
-            sp + srcOff + ctLen) } != 1) {
+            sp + ctLen) } != 1) {
             return -1
         }
-        if (unsafe { EVP_DecryptFinal_ex(ctx, dp + dstOff + ctLen, lp) } != 1) {
+        if (unsafe { EVP_DecryptFinal_ex(ctx, dp + ctLen, lp) } != 1) {
             return -1
         }
         return ctLen
     }
+
 }

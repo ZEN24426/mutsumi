@@ -12,7 +12,7 @@ package mutsumi_core.component.http2
 
 import std.collection.{ArrayList, HashMap}
 import std.convert.*
-import std.sync.{ConditionID, MultiConditionMonitor, Mutex}
+import std.sync.{Mutex, Condition}
 
 import mutsumi_base.common.hpack
 import mutsumi_base.common.io
@@ -45,7 +45,7 @@ public class ClientStream <: net.Conn {
 
     func markRemoteDoneLocked(): Unit {
         this.remoteDone = true
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
     }
 
     func pushInLocked(data: Array<Byte>): Unit {
@@ -53,7 +53,7 @@ public class ClientStream <: net.Conn {
             return
         }
         this.chunks.add(data)
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
     }
 
     func failLocked(msg: String): Unit {
@@ -61,13 +61,13 @@ public class ClientStream <: net.Conn {
             this.errMsg = msg
         }
         this.remoteDone = true
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
     }
 
     func setStatusLocked(v: Option<Int64>): Unit {
         this.status = v
         this.headersDone = true
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
     }
 
     // WaitStatus：等待响应 HEADERS（TrustTunnel CONNECT 需 200）。
@@ -85,7 +85,7 @@ public class ClientStream <: net.Conn {
                     return None
                 }
                 let waitMs = if (left < 100) { left } else { 100 }
-                sess.mon.wait(sess.cid, timeout: Duration.millisecond * waitMs)
+                sess.cid.wait(timeout: Duration.millisecond * waitMs)
             }
             return this.status
         } finally {
@@ -95,7 +95,7 @@ public class ClientStream <: net.Conn {
 
     func addSendWindowLocked(inc: Int64): Unit {
         this.sendWindow += inc
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
     }
 
     public func Read(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
@@ -142,7 +142,7 @@ public class ClientStream <: net.Conn {
                         waitMs = left
                     }
                 }
-                sess.mon.wait(sess.cid, timeout: Duration.millisecond * waitMs)
+                sess.cid.wait(timeout: Duration.millisecond * waitMs)
             }
         } finally {
             sess.mon.unlock()
@@ -201,7 +201,7 @@ public class ClientStream <: net.Conn {
                         waitMs = left
                     }
                 }
-                sess.mon.wait(sess.cid, timeout: Duration.millisecond * waitMs)
+                sess.cid.wait(timeout: Duration.millisecond * waitMs)
             }
             let chunk = Array<Byte>(allow, repeat: 0)
             for (i in 0..allow) {
@@ -244,7 +244,7 @@ public class ClientStream <: net.Conn {
             this.errMsg = "use of closed network connection"
         }
         sess.streams.remove(this.sid)
-        sess.mon.notifyAll(sess.cid)
+        sess.cid.notifyAll()
         sess.mon.unlock()
     }
 
@@ -260,21 +260,21 @@ public class ClientStream <: net.Conn {
         this.sess.mon.lock()
         this.readDeadline = t
         this.writeDeadline = t
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
         this.sess.mon.unlock()
     }
 
     public func SetReadDeadline(t: Int64): Unit {
         this.sess.mon.lock()
         this.readDeadline = t
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
         this.sess.mon.unlock()
     }
 
     public func SetWriteDeadline(t: Int64): Unit {
         this.sess.mon.lock()
         this.writeDeadline = t
-        this.sess.mon.notifyAll(this.sess.cid)
+        this.sess.cid.notifyAll()
         this.sess.mon.unlock()
     }
 }
@@ -283,8 +283,8 @@ public class ClientStream <: net.Conn {
 public class H2Session {
     let conn: net.Conn
     let writeMux = Mutex()
-    let mon = MultiConditionMonitor()
-    let cid: ConditionID
+    let mon = Mutex()
+    let cid: Condition
     let streams = HashMap<Int64, ClientStream>()
     // 响应头 CONTINUATION 聚合 + 连接级 HPACK 解码器（解析 :status）
     let headerBlocks = HashMap<Int64, ArrayList<Byte>>()
@@ -301,7 +301,7 @@ public class H2Session {
         })
         this.conn = conn
         this.mon.lock()
-        this.cid = this.mon.newCondition()
+        this.cid = this.mon.condition()
         this.mon.unlock()
     }
 
@@ -334,7 +334,7 @@ public class H2Session {
                 for (sid in this.streams.keys()) {
                     this.streams.get(sid).getOrThrow().addSendWindowLocked(delta)
                 }
-                this.mon.notifyAll(this.cid)
+                this.cid.notifyAll()
                 this.mon.unlock()
             } else if (id == 0x5) {
                 if (val >= 16384 && val <= 16777215) {
@@ -516,7 +516,7 @@ public class H2Session {
                             this.mon.lock()
                             if (f.streamId == 0) {
                                 this.connSendWindow += inc
-                                this.mon.notifyAll(this.cid)
+                                this.cid.notifyAll()
                             } else if (let Some(st) <- this.streams.get(f.streamId)) {
                                 st.addSendWindowLocked(inc)
                             }
@@ -550,7 +550,7 @@ public class H2Session {
             this.streams.get(sid).getOrThrow().failLocked("h2: session closed")
         }
         this.streams.clear()
-        this.mon.notifyAll(this.cid)
+        this.cid.notifyAll()
         this.mon.unlock()
         try {
             this.conn.Close()

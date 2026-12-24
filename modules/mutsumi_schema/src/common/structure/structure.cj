@@ -560,8 +560,7 @@ public class Decoder {
 
     private func decodeOptVal(name: String, data: Any, target: TypeInfo): Any {
         let cti = (target as ClassTypeInfo).getOrThrow()
-        let innerName = trimSpaces(innerOf(target.qualifiedName))
-        let innerTi = typeInfoByName(innerName)
+        let innerTi = cti.getInstanceFunction("get", Array<TypeInfo>()).returnType
         let innerVal = decodeValue(name, data, innerTi)
         let inst = cti.construct(Array<Any>())
         let fn = cti.getInstanceFunction("set", [innerTi])
@@ -593,7 +592,7 @@ public class Decoder {
             }
             return inst
         }
-        let elemTi = typeInfoByName(elemName)
+        let elemTi = cti.getInstanceFunction("[]", [TypeInfo.of<Int64>()]).returnType
         let addFn = cti.getInstanceFunction("add", [elemTi])
         var i: Int64 = 0
         while (i < src.size) {
@@ -627,8 +626,7 @@ public class Decoder {
         }
         let src = (data as ArrayList<Any>).getOrThrow()
         let cti = (target as ClassTypeInfo).getOrThrow()
-        let elemName = trimSpaces(innerOf(target.qualifiedName))
-        let elemTi = typeInfoByName(elemName)
+        let elemTi = setElemTypeOf(cti)
         let inst = cti.construct(Array<Any>())
         let addFn = cti.getInstanceFunction("add", [elemTi])
         var i: Int64 = 0
@@ -645,6 +643,19 @@ public class Decoder {
             i += 1
         }
         return inst
+    }
+
+    private func setElemTypeOf(cti: ClassTypeInfo): TypeInfo {
+        for (f in cti.getInstanceFunctions("contains")) {
+            let ps = f.parameters
+            if (ps.size == 1) {
+                let pt = ps[0].typeInfo
+                if (!pt.qualifiedName.startsWith("std.core.Collection<")) {
+                    return pt
+                }
+            }
+        }
+        throw IllegalArgumentException("cannot resolve set element type from ${cti.qualifiedName}")
     }
 
     private func decodeMapValue(name: String, data: Any, target: TypeInfo): Any {
@@ -670,8 +681,8 @@ public class Decoder {
                 typed.add(k, v)
             }
         } else {
-            let vTi = typeInfoByName(vName)
-            let addFn = cti.getInstanceFunction("add", [typeInfoByName("String"), vTi])
+            let vTi = cti.getInstanceFunction("[]", [TypeInfo.of<String>()]).returnType
+            let addFn = cti.getInstanceFunction("add", [TypeInfo.of<String>(), vTi])
             for ((k, v) in src) {
                 let fieldName = "${name}[${k}]"
                 if (v is JsonNull) {
@@ -702,7 +713,7 @@ public class Decoder {
             let str = (data as String).getOrThrow()
             let inst = cti.construct(Array<Any>())
             try {
-                let fn = cti.getInstanceFunction("UnmarshalText", [typeInfoByName("String")])
+                let fn = cti.getInstanceFunction("UnmarshalText", [TypeInfo.of<String>()])
                 fn.apply(inst, [str])
             } catch (e: Exception) {
                 throw IllegalArgumentException("cannot parse '${name}' as ${cti.name}: ${e.message}")
@@ -853,48 +864,6 @@ private func kindName(data: Any): String {
     return "unknown"
 }
 
-private func typeInfoByName(n: String): TypeInfo {
-    if (n == "Bool") {
-        return TypeInfo.of<Bool>()
-    }
-    if (n == "Int64") {
-        return TypeInfo.of<Int64>()
-    }
-    if (n == "Int32") {
-        return TypeInfo.of<Int32>()
-    }
-    if (n == "Int16") {
-        return TypeInfo.of<Int16>()
-    }
-    if (n == "Int8") {
-        return TypeInfo.of<Int8>()
-    }
-    if (n == "UInt64") {
-        return TypeInfo.of<UInt64>()
-    }
-    if (n == "UInt32") {
-        return TypeInfo.of<UInt32>()
-    }
-    if (n == "UInt16") {
-        return TypeInfo.of<UInt16>()
-    }
-    if (n == "UInt8") {
-        return TypeInfo.of<UInt8>()
-    }
-    if (n == "Float64") {
-        return TypeInfo.of<Float64>()
-    }
-    if (n == "Float32") {
-        return TypeInfo.of<Float32>()
-    }
-    if (n == "Rune") {
-        return TypeInfo.of<Rune>()
-    }
-    if (n == "String") {
-        return TypeInfo.of<String>()
-    }
-    return TypeInfo.get(n)
-}
 
 private func zeroValue(ti: TypeInfo): Any {
     let qn = ti.qualifiedName

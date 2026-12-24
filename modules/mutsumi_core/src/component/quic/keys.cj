@@ -6,6 +6,7 @@ package mutsumi_core.component.quic
 import std.collection.ArrayList
 
 import mutsumi_base.common.crypto.{AES, EvpAead, EvpAeadFamily, hkdfExpand, hkdfExtract, SHA256}
+import mutsumi_base.common.pool.{RawSlab, TinySlabPool, CopyArrayToRaw, CopyRawToArray}
 
 @C
 foreign func AES_set_encrypt_key(key: CPointer<UInt8>, bits: Int32, schedule: CPointer<UInt8>): Int32
@@ -26,7 +27,7 @@ public class PacketKeys {
     // 每密钥只构造一次：EVP 引擎与头保护 AES 块不再按包重建（热路径降分配）。
     let evpOpt: Option<EvpAead>
     let hpBlock: AES
-    let hpSchedule: Array<UInt8>
+    let hpSchedule: Array<Byte>
     let hpNativeReady: Bool
     // 复用 scratch：调用方须按连接锁串行使用同一 PacketKeys（QUIC 客户端/服务端均如此）。
     let nonceScratch: Array<Byte>
@@ -40,15 +41,25 @@ public class PacketKeys {
         this.hp = hp
         this.evpOpt = EvpAead.tryNew(EvpAeadFamily.AesGcm, key)
         this.hpBlock = AES(hp)
-        let sched = Array<UInt8>(256, repeat: 0)
+        let sched = Array<Byte>(256, repeat: 0)
         var ready = false
         if (hp.size == 16) {
-            let hk = unsafe { acquireArrayRawData(hp) }
-            let hs = unsafe { acquireArrayRawData(sched) }
-            let rc = unsafe { AES_set_encrypt_key(hk.pointer, 128, hs.pointer) }
-            unsafe { releaseArrayRawData(hs) }
-            unsafe { releaseArrayRawData(hk) }
-            ready = rc == 0
+            let meta = TinySlabPool.Borrow()
+            try {
+                CopyArrayToRaw(hp, 0, meta.ptr, 16)
+                var i: Int64 = 0
+                while (i < 256) {
+                    unsafe { (meta.ptr + 32 + i).write(UInt8(0)) }
+                    i += 1
+                }
+                let rc = unsafe { AES_set_encrypt_key(meta.ptr, 128, meta.ptr + 32) }
+                if (rc == 0) {
+                    CopyRawToArray(unsafe { meta.ptr + 32 }, sched, 0, 256)
+                    ready = true
+                }
+            } finally {
+                TinySlabPool.Release(meta)
+            }
         }
         this.hpSchedule = sched
         this.hpNativeReady = ready
@@ -81,13 +92,15 @@ func hpMaskInto(keys: PacketKeys, src: Array<Byte>, off: Int64): Unit {
         i += 1
     }
     if (keys.hpNativeReady) {
-        let hin = unsafe { acquireArrayRawData(keys.sampleScratch) }
-        let hout = unsafe { acquireArrayRawData(keys.maskScratch) }
-        let hsc = unsafe { acquireArrayRawData(keys.hpSchedule) }
-        unsafe { AES_encrypt(hin.pointer, hout.pointer, hsc.pointer) }
-        unsafe { releaseArrayRawData(hsc) }
-        unsafe { releaseArrayRawData(hout) }
-        unsafe { releaseArrayRawData(hin) }
+        let meta = TinySlabPool.Borrow()
+        try {
+            CopyArrayToRaw(keys.sampleScratch, 0, meta.ptr, 16)
+            CopyArrayToRaw(keys.hpSchedule, 0, unsafe { meta.ptr + 32 }, 256)
+            unsafe { AES_encrypt(meta.ptr, meta.ptr + 16, meta.ptr + 32) }
+            CopyRawToArray(unsafe { meta.ptr + 16 }, keys.maskScratch, 0, 16)
+        } finally {
+            TinySlabPool.Release(meta)
+        }
     } else {
         keys.hpBlock.encryptBlock(keys.sampleScratch, keys.maskScratch)
     }

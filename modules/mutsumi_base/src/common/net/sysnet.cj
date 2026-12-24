@@ -10,8 +10,7 @@ package mutsumi_base.common.net
 //   - TcpSocket/UdpSocket 读写超时 prop：readTimeout/receiveTimeout 等 Option<Duration>。
 //   - TcpSocket.bindToDevice（UdpSocket 无此成员）；SO_MARK 等经 setSocketOptionIntNative。
 
-import std.net.{TcpSocket, TcpServerSocket, UdpSocket, SocketAddress, IPSocketAddress, IPAddress, SocketTimeoutException}
-import std.sync.Mutex
+import std.net.{TcpSocket, TcpServerSocket, SocketAddress, IPSocketAddress, IPAddress, SocketTimeoutException}
 import std.time.DateTime
 import mutsumi_base.common.netip
 
@@ -147,148 +146,82 @@ public class SysTCPConn <: Conn {
 // ---------------------------------------------------------------------------
 
 public class SysUDPConn <: Conn {
-    public let sock: UdpSocket
+    private let inner: NativeUdp
 
-    public init(sock: UdpSocket) {
-        this.sock = sock
+    public init(inner: NativeUdp) {
+        this.inner = inner
     }
 
     public func Read(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
-        if (length == 0) {
-            return (0, None)
-        }
-        try {
-            var n: Int64 = 0
-            if (offset == 0 && length == buffer.size) {
-                n = sock.receive(buffer)
-            } else {
-                let tmp = Array<Byte>(length, repeat: 0)
-                n = sock.receive(tmp)
-                for (i in 0..n) {
-                    buffer[offset + i] = tmp[i]
-                }
-            }
-            // UDP n==0 是合法的空数据报，不映射 EOF
-            return (n, None)
-        } catch (e: SocketTimeoutException) {
-            return (0, Some(NetTimeoutException(e.message)))
-        } catch (e: Exception) {
-            return (0, Some(e))
-        }
+        return inner.Read(buffer, offset, length)
     }
 
     public func Write(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
-        try {
-            if (offset == 0 && length == buffer.size) {
-                sock.send(buffer)
-            } else {
-                sock.send(buffer[offset..offset + length])
-            }
-            return (length, None)
-        } catch (e: SocketTimeoutException) {
-            return (0, Some(NetTimeoutException(e.message)))
-        } catch (e: Exception) {
-            return (0, Some(e))
-        }
+        return inner.Write(buffer, offset, length)
     }
 
     public func Close(): Unit {
-        sock.close()
+        inner.Close()
     }
 
     public func LocalAddr(): Addr {
-        return UDPAddrFromSys(sock.localAddress)
+        return inner.LocalAddr()
     }
 
     public func RemoteAddr(): Addr {
-        return UDPAddrFromSys(sock.remoteAddress)
+        return inner.RemoteAddr()
     }
 
     public func SetDeadline(t: Int64): Unit {
-        SetReadDeadline(t)
-        SetWriteDeadline(t)
+        inner.SetDeadline(t)
     }
 
     public func SetReadDeadline(t: Int64): Unit {
-        sock.receiveTimeout = sysDeadlineToTimeout(t)
+        inner.SetReadDeadline(t)
     }
 
     public func SetWriteDeadline(t: Int64): Unit {
-        sock.sendTimeout = sysDeadlineToTimeout(t)
+        inner.SetWriteDeadline(t)
     }
 }
 
 // ---------------------------------------------------------------------------
-// UDP 数据报（UdpSocket → PacketConn）
+// UDP 数据报（NativeUdp → PacketConn）
 // ---------------------------------------------------------------------------
 
 public class SysPacketConn <: PacketConn {
-    public let sock: UdpSocket
-    // 并发 sendTo 防护：std.net UdpSocket 共享内部状态，多线程同时发送
-    // 会偶发丢包（高并发 UDP 回包实测 ~25% 丢失）。
-    private let writeMu = Mutex()
+    private let inner: NativeUdp
 
-    public init(sock: UdpSocket) {
-        this.sock = sock
+    public init(inner: NativeUdp) {
+        this.inner = inner
     }
 
     public func ReadFrom(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Addr, Option<Exception>) {
-        if (length == 0) {
-            return (0, UDPAddr(netip.MustParseAddr("0.0.0.0"), 0), None)
-        }
-        try {
-            // 区间下标是零拷贝视图，std.net 收进视图起点并按视图长度截断
-            // （实测：视图前后零污染、300B 数据报收进 100B 视图返回 100），
-            // 省掉每包一块临时数组与逐字节回拷。
-            let (from, n) = sock.receiveFrom(buffer[offset..offset + length])
-            return (n, UDPAddrFromSys(from), None)
-        } catch (e: SocketTimeoutException) {
-            return (0, UDPAddr(netip.MustParseAddr("0.0.0.0"), 0), Some(NetTimeoutException(e.message)))
-        } catch (e: Exception) {
-            return (0, UDPAddr(netip.MustParseAddr("0.0.0.0"), 0), Some(e))
-        }
+        return inner.ReadFrom(buffer, offset, length)
     }
 
     public func WriteTo(buffer: Array<Byte>, offset: Int64, length: Int64, addr: Addr): (Int64, Option<Exception>) {
-        match (addr) {
-            case ua: UDPAddr =>
-                try {
-                    let sa = SysAddrFromUDPAddr(ua)
-                    let payload = buffer[offset..offset + length]
-                    this.writeMu.lock()
-                    try {
-                        sock.sendTo(sa, payload)
-                    } finally {
-                        this.writeMu.unlock()
-                    }
-                    return (length, None)
-                } catch (e: Exception) {
-                    return (0, Some(e))
-                }
-            case _ =>
-                return (0, Some(UnsupportedException("net: unsupported address type ${addr.toString()}")))
-        }
+        return inner.WriteTo(buffer, offset, length, addr)
     }
 
     public func Close(): Unit {
-        sock.close()
+        inner.Close()
     }
 
     public func LocalAddr(): Addr {
-        return UDPAddrFromSys(sock.localAddress)
+        return inner.LocalAddr()
     }
 
     public func SetDeadline(t: Int64): Unit {
-        SetReadDeadline(t)
-        SetWriteDeadline(t)
+        inner.SetDeadline(t)
     }
 
     public func SetReadDeadline(t: Int64): Unit {
-        sock.receiveTimeout = sysDeadlineToTimeout(t)
+        inner.SetReadDeadline(t)
     }
 
     public func SetWriteDeadline(t: Int64): Unit {
-        sock.sendTimeout = sysDeadlineToTimeout(t)
+        inner.SetWriteDeadline(t)
     }
 }
 

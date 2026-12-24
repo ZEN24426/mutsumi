@@ -1,15 +1,15 @@
 package mutsumi_base.common.utils
 
-import std.sync.{MultiConditionMonitor, ConditionID}
+import std.sync.{Mutex, Condition}
 
 public class WaitGroup {
-    private let mon: MultiConditionMonitor = MultiConditionMonitor()
-    private let cid: ConditionID
+    private let mon: Mutex = Mutex()
+    private let cid: Condition
     private var count: Int64 = 0
 
     public init() {
         mon.lock()
-        cid = mon.newCondition()
+        cid = mon.condition()
         mon.unlock()
     }
 
@@ -21,7 +21,7 @@ public class WaitGroup {
             throw IllegalArgumentException("sync: negative WaitGroup counter")
         }
         if (count == 0) {
-            mon.notifyAll(cid)
+            cid.notifyAll()
         }
         mon.unlock()
     }
@@ -37,7 +37,7 @@ public class WaitGroup {
                 mon.unlock()
                 return
             }
-            mon.wait(cid, timeout: Duration.second * 3600)
+            cid.wait(timeout: Duration.second * 3600)
             mon.unlock()
         }
     }

@@ -11,6 +11,7 @@ import std.sync.Mutex
 import std.time.DateTime
 
 import mutsumi_base.common.crypto.{blake2b, cryptoRand}
+import mutsumi_base.common.pool.{LargeSlabPool, CopyRawToArray}
 
 // 纯 ACK 包的最小间隔。RFC 9000 §13.2.1 要求「至少每两个 ack-eliciting 包回一个 ACK」，
 // 且不得晚于 max_ack_delay。我方 LossDelayUs 的下限是 25ms（congestion.cj:47），
@@ -239,48 +240,54 @@ public class QuicServerListener {
 
     private func recvLoop(): Unit {
         let buf = Array<Byte>(65535, repeat: 0)
-        while (running) {
-            lock.lock()
-            let sOpt = sock
-            lock.unlock()
-            if (sOpt.isNone()) {
-                break
-            }
-            match (sOpt.getOrThrow().ReceiveFrom(buf, 200)) {
-                case Some(rec) =>
-                    let (addr, n) = rec
-                    if (n > 0) {
-                        var pkt = buf[0..n]
-                        if (options.obfsPassword.size > 0) {
-                            match (SrvSalamanderOpen(options.obfsPassword, pkt)) {
-                                case Some(opened) => pkt = opened
-                                case None =>
-                                    pkt = Array<Byte>(0, repeat: 0)
-                            }
-                        }
-                        if (pkt.size > 0) {
-                            if (options.obfsType == "gecko" && (pkt[0] & 0x80) != 0) {
-                                let key = addr.toString()
-                                lock.lock()
-                                var asm = geckoAsm.get(key)
-                                if (asm.isNone()) {
-                                    let created = GeckoAssembler()
-                                    geckoAsm.add(key, created)
-                                    asm = Some(created)
+        let slab = LargeSlabPool.Borrow()
+        try {
+            while (running) {
+                lock.lock()
+                let sOpt = sock
+                lock.unlock()
+                if (sOpt.isNone()) {
+                    break
+                }
+                match (sOpt.getOrThrow().ReceiveFromRaw(slab.ptr, 65535, 200)) {
+                    case Some(rec) =>
+                        let (addr, n) = rec
+                        if (n > 0) {
+                            CopyRawToArray(slab.ptr, buf, 0, n)
+                            var pkt = buf[0..n]
+                            if (options.obfsPassword.size > 0) {
+                                match (SrvSalamanderOpen(options.obfsPassword, pkt)) {
+                                    case Some(opened) => pkt = opened
+                                    case None =>
+                                        pkt = Array<Byte>(0, repeat: 0)
                                 }
-                                lock.unlock()
-                                if (let Some(a) <- asm) {
-                                    if (let Some(full) <- a.Accept(pkt, DateTime.now().toUnixTimeStamp().toMilliseconds())) {
-                                        dispatch(full, addr)
+                            }
+                            if (pkt.size > 0) {
+                                if (options.obfsType == "gecko" && (pkt[0] & 0x80) != 0) {
+                                    let key = addr.toString()
+                                    lock.lock()
+                                    var asm = geckoAsm.get(key)
+                                    if (asm.isNone()) {
+                                        let created = GeckoAssembler()
+                                        geckoAsm.add(key, created)
+                                        asm = Some(created)
                                     }
+                                    lock.unlock()
+                                    if (let Some(a) <- asm) {
+                                        if (let Some(full) <- a.Accept(pkt, DateTime.now().toUnixTimeStamp().toMilliseconds())) {
+                                            dispatch(full, addr)
+                                        }
+                                    }
+                                } else {
+                                    dispatch(pkt, addr)
                                 }
-                            } else {
-                                dispatch(pkt, addr)
                             }
                         }
-                    }
-                case None => ()
+                    case None => ()
+                }
             }
+        } finally {
+            LargeSlabPool.Release(slab)
         }
     }
 

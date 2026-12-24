@@ -6,7 +6,7 @@ package mutsumi_base.common.netip
 // 4in6 语义与 Go netip 一致：BitLen 128、与纯 v4 不相等，排序在 v6 空间。
 
 import std.collection.ArrayList
-import std.sort.stableSort
+import std.sort.sort
 
 // === IPRange ===
 
@@ -261,9 +261,9 @@ public class IPSetBuilder {
     // （Go netipx 方法名 IPSet() 与类型同名，Cangjie 不允许，改 Build()）
     public func Build(): IPSet {
         let arr = rr.toArray()
-        stableSort(arr) { a, b =>
+        sort(arr, by: { a, b =>
             orderingFrom(a.From().Compare(b.From()))
-        }
+        }, stable: true)
         let out = ArrayList<IPRange>()
         for (r in arr) {
             if (!r.IsValid()) {

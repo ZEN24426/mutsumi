@@ -3,7 +3,7 @@ package mutsumi_core.dns
 
 import mutsumi_base.common.context
 import mutsumi_base.common.dnsmsg
-import std.sync.{MultiConditionMonitor, ConditionID}
+import std.sync.{Mutex, Condition}
 import std.time.DateTime
 
 // DnsClient 上游客户端接口（对照 Go dnsClient）
@@ -40,14 +40,14 @@ public class ExchangeResult {
 // AsyncResult 单值异步槽（等价 Go 带缓冲 chan + select 超时）：
 // set 恰成功一次；waitTimeout 返回到期前到达的值。
 public class AsyncResult<T> {
-    private let mcm: MultiConditionMonitor = MultiConditionMonitor()
-    private let cid: ConditionID
+    private let mcm: Mutex = Mutex()
+    private let cid: Condition
     private var v: Option<T> = None
     private var done: Bool = false
 
     public init() {
         this.mcm.lock()
-        this.cid = this.mcm.newCondition()
+        this.cid = this.mcm.condition()
         this.mcm.unlock()
     }
 
@@ -56,7 +56,7 @@ public class AsyncResult<T> {
         if (!done) {
             v = Some(x)
             done = true
-            mcm.notifyAll(cid)
+            cid.notifyAll()
         }
         mcm.unlock()
     }
@@ -65,7 +65,7 @@ public class AsyncResult<T> {
     public func close(): Unit {
         mcm.lock()
         done = true
-        mcm.notifyAll(cid)
+        cid.notifyAll()
         mcm.unlock()
     }
 
@@ -73,7 +73,7 @@ public class AsyncResult<T> {
     public func wait(): Option<T> {
         mcm.lock()
         while (!done) {
-            mcm.wait(cid)
+            cid.wait()
         }
         let out = v
         mcm.unlock()
@@ -85,7 +85,7 @@ public class AsyncResult<T> {
     public func waitTimeout(timeout: Duration): (Option<T>, Bool) {
         mcm.lock()
         if (!done) {
-            mcm.wait(cid, timeout: timeout)
+            cid.wait(timeout: timeout)
         }
         let out = v
         let ended = done

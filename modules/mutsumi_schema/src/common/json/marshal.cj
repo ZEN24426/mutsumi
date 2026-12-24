@@ -8,6 +8,7 @@ package mutsumi_schema.common.json
 // - HashMap key 排序输出（对齐 Go json.Marshal 的 map 行为）
 
 import std.collection.ArrayList
+import std.core.Collection
 import std.collection.HashMap
 import std.collection.HashSet
 import std.convert.*
@@ -358,8 +359,16 @@ func marshalClassFields(cti: ClassTypeInfo, inst: Any, sb: StringBuilder, esc: B
 // 因此统一经 ArrayList<E>(elements: Collection<E>) 构造器转换（ArrayList/HashSet/HashMapKeys
 // 均实现 Collection），再以 size prop + [](Int64) 反射逐元素取裸值。
 func jsonCollectionToArrayList(v: Any, elemQn: String): Any {
-    let alCti = (jsonTypeInfoByName("std.collection.ArrayList<${elemQn}>") as ClassTypeInfo).getOrThrow()
-    let colTi = jsonTypeInfoByName("std.core.Collection<${elemQn}>")
+    let alCti = if (elemQn == "String") {
+        (TypeInfo.of<ArrayList<String>>() as ClassTypeInfo).getOrThrow()
+    } else {
+        (jsonTypeInfoByName("std.collection.ArrayList<${elemQn}>") as ClassTypeInfo).getOrThrow()
+    }
+    let colTi = if (elemQn == "String") {
+        TypeInfo.of<Collection<String>>()
+    } else {
+        jsonTypeInfoByName("std.core.Collection<${elemQn}>")
+    }
     let ctor = alCti.getConstructor([colTi])
     return ctor.apply([v])
 }
@@ -432,14 +441,17 @@ func marshalTyped(v: Any, ti: TypeInfo, sb: StringBuilder, esc: Bool): Unit {
     }
     if (qn.startsWith("std.collection.ArrayList<") || qn.startsWith("std.collection.HashSet<")) {
         let elemQn = trimJsonSpaces(jsonInnerOf(qn))
-        let elemTi = jsonTypeInfoByName(elemQn)
-        // 反射限制：迭代器实例（非 public 类）上 hasNext/next 需解包 Option<E> 且无法通用解包。
-        // 改走：ArrayList<E>(elements: Collection<E>) 构造器转换（ArrayList/HashSet 均实现 Collection），
-        // 之后 size prop + [](Int64) 反射逐元素取裸值。
-        let al = jsonCollectionToArrayList(v, elemQn)
+        // 反射限制：迭代器实例（非 public 类）上 hasNext/next 需解包 Option<E> 且无法通用解包；
+        // HashSet 经 ArrayList<E>(Collection<E>) 构造器转换，ArrayList 直接走 size prop + []。
+        let al = if (qn.startsWith("std.collection.ArrayList<")) {
+            v
+        } else {
+            jsonCollectionToArrayList(v, elemQn)
+        }
         let alCti = ClassTypeInfo.of(al)
         let size = (alCti.getInstanceProperty("size").getValue(al) as Int64).getOrThrow()
         let idxFn = alCti.getInstanceFunction("[]", [TypeInfo.of<Int64>()])
+        let elemTi = idxFn.returnType
         sb.append("[")
         var i: Int64 = 0
         while (i < size) {
@@ -454,14 +466,13 @@ func marshalTyped(v: Any, ti: TypeInfo, sb: StringBuilder, esc: Bool): Unit {
     }
     if (qn.startsWith("std.collection.HashMap<")) {
         let inner = trimJsonSpaces(jsonInnerOf(qn))
-        let (kq, vq) = jsonSplitMapInner(inner)
+        let (kq, _) = jsonSplitMapInner(inner)
         let keyQn = trimJsonSpaces(kq)
-        let valQn = trimJsonSpaces(vq)
         if (keyQn != "String") {
             throw IllegalArgumentException("json: map key must be String, got ${keyQn}")
         }
-        let valTi = jsonTypeInfoByName(valQn)
         let cti = ClassTypeInfo.of(v)
+        let valTi = cti.getInstanceFunction("[]", [TypeInfo.of<String>()]).returnType
         let keysFn = cti.getInstanceFunction("keys", Array<TypeInfo>())
         let keysView = keysFn.apply(v, Array<Any>())
         // HashMapKeys <: Collection<String>，同样经构造器转 ArrayList 后 size+[] 取键
@@ -493,7 +504,6 @@ func marshalTyped(v: Any, ti: TypeInfo, sb: StringBuilder, esc: Bool): Unit {
         return
     }
     if (qn.startsWith("mutsumi_schema.common.structure.OptVal<")) {
-        let innerTi = jsonTypeInfoByName(trimJsonSpaces(jsonInnerOf(qn)))
         let cti = ClassTypeInfo.of(v)
         let isSetFn = cti.getInstanceFunction("isSet", Array<TypeInfo>())
         if (!((isSetFn.apply(v, Array<Any>()) as Bool).getOrThrow())) {
@@ -501,6 +511,7 @@ func marshalTyped(v: Any, ti: TypeInfo, sb: StringBuilder, esc: Bool): Unit {
             return
         }
         let getFn = cti.getInstanceFunction("get", Array<TypeInfo>())
+        let innerTi = getFn.returnType
         let inner = getFn.apply(v, Array<Any>())
         marshalTyped(inner, innerTi, sb, esc)
         return

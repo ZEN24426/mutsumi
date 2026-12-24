@@ -4,12 +4,14 @@ package mutsumi_core.rules.provider
 // RuleStrategy/MrsRuleStrategy 接口 + 三策略 + NewStrategy 工厂。
 
 import std.collection.{ArrayList, HashMap}
-import std.sort.stableSort
+import std.sort.sort
 
 import mutsumi_base.common.io
+import mutsumi_base.common.mmap.MMapRegion
 import mutsumi_base.common.utils.ToLower
 import mutsumi_core.component.cidr
 import mutsumi_core.component.trie.{DomainSet, DomainSetBuilder, ReadDomainSetBin}
+import mutsumi_core.rules.mrule.{MRuleImage, RegionBacked}
 import mutsumi_contract.constant
 import mutsumi_contract.constant.provider as P
 import mutsumi_log.log.Warnln
@@ -111,9 +113,9 @@ public class DomainStrategy <: MrsRuleStrategy {
             })
 
             let arr = keys.toArray()
-            stableSort(arr, { l, r =>
+            sort(arr, by: { l, r =>
                 compareStr(trimPrefixStr(l, "."), trimPrefixStr(r, "."))
-            })
+            }, stable: true)
             var index: Int64 = 0
             while (index + 1 < arr.size) {
                 let domain = trimPrefixStr(arr[index], ".")
@@ -133,7 +135,7 @@ public class DomainStrategy <: MrsRuleStrategy {
             }
             // 含通配前缀的完整文本排序
             let arr2 = out.toArray()
-            stableSort(arr2, { l, r => compareStr(l, r) })
+            sort(arr2, by: { l, r => compareStr(l, r) }, stable: true)
             for (key in arr2) {
                 if (!f(key)) {
                     return
@@ -199,6 +201,10 @@ public class IPCidrStrategy <: MrsRuleStrategy {
         if (err.isSome()) {
             throw err.getOrThrow()
         }
+        let mergeErr = cs.Merge()
+        if (mergeErr.isSome()) {
+            throw mergeErr.getOrThrow()
+        }
         countV = count
         cidrSetV = Some(cs)
     }
@@ -219,6 +225,77 @@ public class IPCidrStrategy <: MrsRuleStrategy {
                 f(prefix.toString())
             })
         }
+    }
+}
+
+// === 镜像后端策略（.mrule mmap 零 GC 只读视图） ===
+
+public class DomainImageStrategy <: RuleStrategy & RegionBacked {
+    private let imageV: MRuleImage
+
+    public init(image: MRuleImage) {
+        this.imageV = image
+    }
+
+    public func Behavior(): P.RuleBehavior {
+        return P.RuleBehavior.Domain
+    }
+
+    public func Match(metadata: constant.Metadata, _: constant.RuleMatchHelper): Bool {
+        return imageV.DomainContains(ToLower(metadata.RuleHost()))
+    }
+
+    public func Count(): Int64 {
+        return imageV.ruleCount
+    }
+
+    public func Reset(): Unit {
+    }
+
+    public func Insert(_: String): Unit {
+    }
+
+    public func FinishInsert(): Unit {
+    }
+
+    public func ImageRegion(): Option<MMapRegion> {
+        return Some(imageV.region)
+    }
+}
+
+public class IPCidrImageStrategy <: RuleStrategy & RegionBacked {
+    private let imageV: MRuleImage
+
+    public init(image: MRuleImage) {
+        this.imageV = image
+    }
+
+    public func Behavior(): P.RuleBehavior {
+        return P.RuleBehavior.IPCIDR
+    }
+
+    public func Match(metadata: constant.Metadata, helper: constant.RuleMatchHelper): Bool {
+        if (helper.ResolveIP.isSome()) {
+            helper.ResolveIP.getOrThrow()()
+        }
+        return imageV.IpContains(metadata.DstIP)
+    }
+
+    public func Count(): Int64 {
+        return imageV.ruleCount
+    }
+
+    public func Reset(): Unit {
+    }
+
+    public func Insert(_: String): Unit {
+    }
+
+    public func FinishInsert(): Unit {
+    }
+
+    public func ImageRegion(): Option<MMapRegion> {
+        return Some(imageV.region)
     }
 }
 

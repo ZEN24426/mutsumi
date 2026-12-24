@@ -25,6 +25,7 @@ import std.sync.Mutex
 import mutsumi_outbound.adapter
 import mutsumi_inbound.adapter.inbound
 import mutsumi_outbound.adapter.outboundgroup
+import mutsumi_base.common.mmap.MRuleRegistry
 import mutsumi_base.common.netip
 import mutsumi_base.common.utils
 import mutsumi_core.component.auth
@@ -635,4 +636,19 @@ public func Shutdown(): Unit {
     cleanupTProxyIPTables()
     resolver.StoreFakePoolState()
     log.Warnln("Mihomo shutting down")
+}
+
+// ShutdownRules 释放全部规则 provider 与 .mrule mmap 映射，返回超时后仍存活的映射数。
+public func ShutdownRules(): Int64 {
+    let old = tunnel.RuleProviders()
+    RP.SetRuleProviders(HashMap<String, P.RuleProvider>())
+    tunnel.ClearRuleProviders()
+    for ((name, pv) in old) {
+        try {
+            pv.Close()
+        } catch (e: Exception) {
+            log.Errorln("close rule provider ${name} failed: ${e.message}")
+        }
+    }
+    return MRuleRegistry.DrainAll(2000)
 }
