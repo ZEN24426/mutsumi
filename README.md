@@ -48,7 +48,9 @@ flock /tmp/cjpm-build.lock cjpm test -j 4 --no-color --no-progress
 链接宿主可执行工程时还需要：
 
 - **QuicTLS bridge**：编译 `third_party/quictls/quic_tls_bridge.c` 并链接 `libquictlsbridge.so`；
-- **OpenSSL 运行时库**：Linux 下直链 `libssl` / `libcrypto`（本机实测 `-l:libssl.so.4 -l:libcrypto.so.4`），并在 `[target.x86_64-unknown-linux-gnu]` 配置 `link-option` 与 rpath / `LD_LIBRARY_PATH`。
+- **OpenSSL 运行时库**：Linux 下直链 `libssl` / `libcrypto`（本机实测 `-l:libssl.so.4 -l:libcrypto.so.4`），并在 `[target.x86_64-unknown-linux-gnu]` 配置 `link-option` 与 rpath / `LD_LIBRARY_PATH`；
+- **瘦身构建参数**：模块默认 `compile-option = "-O2 --lto=thin -s"`，`link-option` 带 `--gc-sections`；宿主可执行工程需同步使用相同的 `-O2 --lto=thin -s` 与 `--gc-sections`（Cangjie 1.2.1 中 `-Os/-Oz` 与 LTO 互斥）；
+- **lean OpenSSL**：`scripts/build-lean-openssl.sh` 可在隔离目录构建不带 zlib/brotli/zstd 的同 SONAME（`.so.4`）库，通过 `LD_LIBRARY_PATH`/rpath 接入，不覆盖系统库、不提交 `.so`。
 
 ## 运行方式
 

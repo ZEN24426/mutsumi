@@ -4,10 +4,10 @@ name = "mutsumi_base"
 description = "mutsumi microkernel module mutsumi_base"
 version = "1.0.0"
 output-type = "static"
-compile-option = "-O2"
+compile-option = "-O2 --lto=thin -s"
 
 [dependencies]
 
 
 [target.x86_64-unknown-linux-gnu]
-link-option = "-l:libssl.so.4 -l:libcrypto.so.4"
+link-option = "-l:libssl.so.4 -l:libcrypto.so.4 --gc-sections"

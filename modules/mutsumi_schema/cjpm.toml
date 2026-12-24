@@ -4,11 +4,11 @@ name = "mutsumi_schema"
 description = "mutsumi microkernel module mutsumi_schema"
 version = "1.0.0"
 output-type = "static"
-compile-option = "-O2"
+compile-option = "-O2 --lto=thin -s"
 
 [dependencies]
 mutsumi_base = { path = "../mutsumi_base" }
 mutsumi_log = { path = "../mutsumi_log" }
 
 [target.x86_64-unknown-linux-gnu]
-link-option = "-l:libssl.so.4 -l:libcrypto.so.4 -L/home/zen/MiaoMeng/third_party/quictls -l:libquictlsbridge.so -rpath=/home/zen/MiaoMeng/third_party/quictls"
+link-option = "-l:libssl.so.4 -l:libcrypto.so.4 -L/home/zen/MiaoMeng/third_party/quictls -l:libquictlsbridge.so -rpath=/home/zen/MiaoMeng/third_party/quictls --gc-sections"
