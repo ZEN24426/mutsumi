@@ -26,6 +26,8 @@ import std.time.DateTime
 import mutsumi_base.common.crypto.SHA256
 import mutsumi_base.common.io
 import mutsumi_base.common.net
+import mutsumi_base.common.pool.{TinySlabPool, SmallSlabPool, LargeSlabPool, SmallSlabSize,
+    LargeSlabSize, CopyArrayToRaw, CopyRawToArray}
 
 // TLSConfig：对照 vmess.TLSConfig.ToStdConfig 的 std 三要素 + 服务端证书对。
 public class TLSConfig {
@@ -81,6 +83,20 @@ public class TLSConfig {
     }
 }
 
+
+func tlsSlabCall<R>(n: Int64, body: (CPointer<UInt8>) -> R): R {
+    if (n > LargeSlabSize) {
+        throw Exception("tls: pinned buffer too large")
+    }
+    let small = n <= SmallSlabSize
+    let slab = if (small) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
+    try {
+        return body(slab.ptr)
+    } finally {
+        if (small) { SmallSlabPool.Release(slab) } else { LargeSlabPool.Release(slab) }
+    }
+}
+
 // TlsConn：TLS 包装后的 net.Conn（对照 Go tls.Conn）。
 public class TlsConn <: net.Conn {
     private let ctx: CPointer<Unit>
@@ -132,23 +148,25 @@ public class TlsConn <: net.Conn {
     }
 
     // ALPN 协商结果（未协商为 ""；对照 Go ConnectionState.NegotiatedProtocol）。
-    // out 参数经数组钉住（CPointer 无参构造 = NULL；probe-byte 实证）。
     public func NegotiatedProtocol(): String {
-        let dataArr = Array<CPointer<UInt8>>(1, repeat: CPointer<UInt8>())
-        let lenArr = Array<UInt32>(1, repeat: UInt32(0))
-        pinned(dataArr, { dp =>
-            pinned(lenArr, { lp =>
-                unsafe {
-                    SSL_get0_alpn_selected(ssl, dp, lp)
-                }
-            })
-        })
-        let data = dataArr[0]
-        let l = lenArr[0]
-        if (data.isNull() || l == 0) {
-            return ""
+        let slab = TinySlabPool.Borrow()
+        try {
+            let pData = CPointer<CPointer<UInt8>>(slab.ptr)
+            let pLen = unsafe { CPointer<UInt32>(slab.ptr + 8) }
+            unsafe {
+                pData.write(CPointer<UInt8>())
+                pLen.write(UInt32(0))
+                SSL_get0_alpn_selected(ssl, pData, pLen)
+            }
+            let data = unsafe { pData.read() }
+            let l = unsafe { pLen.read() }
+            if (data.isNull() || l == 0) {
+                return ""
+            }
+            return cptrToString(data, Int64(l))
+        } finally {
+            TinySlabPool.Release(slab)
         }
-        return cptrToString(data, Int64(l))
     }
 
     // 握手后把 TLS 层"已读进内存但没解析"的字节交还给调用方：shadow-tls 这类
@@ -167,8 +185,12 @@ public class TlsConn <: net.Conn {
                 let tmp = Array<Byte>(4096, repeat: 0)
                 sslMu.lock()
                 let n = try {
-                    pinned(tmp, { p =>
-                        unsafe { BIO_read(rbio, p, Int32(tmp.size)) }
+                    tlsSlabCall(Int64(tmp.size), { p =>
+                        let r = unsafe { BIO_read(rbio, p, Int32(tmp.size)) }
+                        if (r > 0) {
+                            CopyRawToArray(p, tmp, 0, Int64(r))
+                        }
+                        r
                     })
                 } finally {
                     sslMu.unlock()
@@ -208,7 +230,7 @@ public class TlsConn <: net.Conn {
                 let tmp = Array<Byte>(4096, repeat: 0)
                 sslMu.lock()
                 let rc = try {
-                    pinned(tmp, { p =>
+                    tlsSlabCall(Int64(tmp.size), { p =>
                         unsafe { SSL_read(ssl, p, Int32(tmp.size)) }
                     })
                 } finally {
@@ -253,8 +275,12 @@ public class TlsConn <: net.Conn {
                 var err: Int32 = 0
                 sslMu.lock()
                 try {
-                    rc = pinned(buffer, { p =>
-                        unsafe { SSL_read(ssl, p + offset, Int32(length)) }
+                    rc = tlsSlabCall(length, { p =>
+                        let r = unsafe { SSL_read(ssl, p, Int32(length)) }
+                        if (r > 0) {
+                            CopyRawToArray(p, buffer, offset, Int64(r))
+                        }
+                        r
                     })
                     err = unsafe { SSL_get_error(ssl, rc) }
                 } finally {
@@ -309,8 +335,9 @@ public class TlsConn <: net.Conn {
             var werr: Int32 = 0
             sslMu.lock()
             try {
-                rc = pinned(buffer, { p =>
-                    unsafe { SSL_write(ssl, p + offset, Int32(length)) }
+                rc = tlsSlabCall(length, { p =>
+                    CopyArrayToRaw(buffer, offset, p, length)
+                    unsafe { SSL_write(ssl, p, Int32(length)) }
                 })
                 if (rc <= 0) {
                     werr = unsafe { SSL_get_error(ssl, rc) }
@@ -412,7 +439,8 @@ public class TlsConn <: net.Conn {
         }
         sslMu.lock()
         let rc = try {
-            pinned(inBuf, { p =>
+            tlsSlabCall(n, { p =>
+                CopyArrayToRaw(inBuf, 0, p, n)
                 unsafe { BIO_write(rbio, p, Int32(n)) }
             })
         } finally {
@@ -430,8 +458,12 @@ public class TlsConn <: net.Conn {
         while (true) {
             sslMu.lock()
             let n = try {
-                pinned(pumpBuf, { p =>
-                    unsafe { BIO_read(wbio, p, Int32(pumpBuf.size)) }
+                tlsSlabCall(Int64(pumpBuf.size), { p =>
+                    let r = unsafe { BIO_read(wbio, p, Int32(pumpBuf.size)) }
+                    if (r > 0) {
+                        CopyRawToArray(p, pumpBuf, 0, Int64(r))
+                    }
+                    r
                 })
             } finally {
                 sslMu.unlock()
@@ -708,16 +740,21 @@ func bytesEqual(a: Array<Byte>, b: Array<Byte>): Bool {
 
 // certSha256：X509 DER（i2d）→ SHA-256。
 func certSha256(x509: CPointer<Unit>): Array<Byte> {
-    let box = Array<CPointer<UInt8>>(1, { _ => CPointer<UInt8>() })
-    let h = unsafe { acquireArrayRawData(box) }
-    let n = unsafe { i2d_X509(x509, h.pointer) }
+    let slab = TinySlabPool.Borrow()
     var der = Array<Byte>(0, repeat: 0)
-    if (n > 0 && box[0].isNotNull()) {
-        let len = Int64(n)
-        der = Array<Byte>(len, { i => unsafe { box[0].read(i) } })
-        unsafe { CRYPTO_free(box[0], CPointer<Unit>(), 0) }
+    try {
+        let pbox = CPointer<CPointer<UInt8>>(slab.ptr)
+        unsafe { pbox.write(CPointer<UInt8>()) }
+        let n = unsafe { i2d_X509(x509, pbox) }
+        let p = unsafe { pbox.read() }
+        if (n > 0 && p.isNotNull()) {
+            let len = Int64(n)
+            der = Array<Byte>(len, { i => unsafe { p.read(i) } })
+            unsafe { CRYPTO_free(p, CPointer<Unit>(), 0) }
+        }
+    } finally {
+        TinySlabPool.Release(slab)
     }
-    unsafe { releaseArrayRawData(h) }
     if (der.size == 0) {
         return der
     }

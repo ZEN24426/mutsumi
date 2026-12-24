@@ -17,6 +17,7 @@ import std.fs
 import std.sort.sort
 
 import mutsumi_base.common.netip
+import mutsumi_base.common.pool.{SmallSlabPool}
 import mutsumi_base.common.utils
 import mutsumi_contract.constant
 
@@ -77,22 +78,24 @@ public func FindProcessName(network: String, srcIP: netip.Addr, srcPort: Int64):
 
 // readLink：readlink(2)。失败返回 ("", false)。
 func readLink(path: String): (String, Bool) {
-    let buf = Array<UInt8>(4096, { _ => UInt8(0) })
+    let slab = SmallSlabPool.Borrow()
     let cs = unsafe { LibC.mallocCString(path) }
-    let h = unsafe { acquireArrayRawData(buf) }
-    let n = unsafe { readlink(cs, h.pointer, 4096) }
-    var out = ""
-    if (n > 0) {
-        let len = Int64(n)
-        let raw = Array<UInt8>(len, { _ => UInt8(0) })
-        for (i in 0..len) {
-            raw[i] = unsafe { h.pointer.read(i) }
+    try {
+        let n = unsafe { readlink(cs, slab.ptr, 4096) }
+        var out = ""
+        if (n > 0) {
+            let len = Int64(n)
+            let raw = Array<UInt8>(len, { _ => UInt8(0) })
+            for (i in 0..len) {
+                raw[i] = unsafe { slab.ptr.read(i) }
+            }
+            out = String.fromUtf8(raw)
         }
-        out = String.fromUtf8(raw)
+        return (out, n > 0)
+    } finally {
+        unsafe { free(cs) }
+        SmallSlabPool.Release(slab)
     }
-    unsafe { releaseArrayRawData(h) }
-    unsafe { free(cs) }
-    return (out, n > 0)
 }
 
 // listProcDir：列目录名。ok=false 表示不可读（EACCES/ENOENT）——上游 continue 语义。

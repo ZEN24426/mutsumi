@@ -287,7 +287,7 @@ public class TuicServerSession {
                 defrag.DropOld()
             }
             if (!progressed) {
-                sleep(Duration.millisecond * 2)
+                conn.WaitRecv(Duration.millisecond * 2)
             }
         }
     }
@@ -311,7 +311,7 @@ public class TuicServerSession {
             } else if (conn.StreamFin(id)) {
                 break
             } else {
-                sleep(Duration.millisecond * 2)
+                conn.WaitRecv(Duration.millisecond * 2)
             }
         }
         return buf.toArray()
@@ -381,7 +381,7 @@ public class TuicServerSession {
         while (DateTime.now().toUnixTimeStamp().toMilliseconds() < deadline) {
             if (IsAuthenticated()) { return true }
             if (conn.IsClosed()) { return false }
-            sleep(Duration.millisecond * 2)
+            conn.WaitRecv(Duration.millisecond * 2)
         }
         return false
     }
@@ -415,7 +415,7 @@ public class TuicServerSession {
             } else if (conn.StreamFin(id)) {
                 break
             } else {
-                sleep(Duration.millisecond * 2)
+                conn.WaitRecv(Duration.millisecond * 2)
             }
         }
         if (!parsed || !waitAuth()) {
@@ -468,7 +468,7 @@ public class TuicServerSession {
             let deadline = DateTime.now().toUnixTimeStamp().toMilliseconds() + 2000
             while (!IsAuthenticated() && !conn.IsClosed() &&
                 DateTime.now().toUnixTimeStamp().toMilliseconds() < deadline) {
-                sleep(Duration.millisecond * 2)
+                conn.WaitRecv(Duration.millisecond * 2)
             }
             if (!IsAuthenticated()) { return }
         }

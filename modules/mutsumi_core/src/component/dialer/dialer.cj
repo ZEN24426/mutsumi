@@ -18,11 +18,11 @@ package mutsumi_core.component.dialer
 
 import std.collection.ArrayList
 import std.convert.*
-import std.net.{UdpSocket, IPSocketAddress, IPAddress}
+import std.net.{IPAddress}
 import std.sync.{AtomicBool, Mutex, Condition}
 import std.time.DateTime
 import mutsumi_base.common.context.{Context, CanceledError}
-import mutsumi_base.common.net.{Conn, PacketConn, Listener, SplitHostPort, JoinHostPort, SysUDPConn, SysPacketConn, NativeTcp, NetTimeoutException}
+import mutsumi_base.common.net.{Conn, PacketConn, Listener, SplitHostPort, JoinHostPort, SysUDPConn, SysPacketConn, NativeUdp, NativeTcp, NetTimeoutException}
 import mutsumi_base.common.netip
 import mutsumi_core.component.resolver
 import mutsumi_core.component.mptcp
@@ -31,9 +31,6 @@ import mutsumi_core.component.mptcp
 // 原先 constant/adapters.cj 反向 import 本包只为取这两个值，是模块图里唯一一处契约→数据面。
 
 let DualStackFallbackTimeoutMs: Int64 = 300
-
-let SOL_SOCKET: Int32 = 1
-let SO_MARK: Int32 = 36
 
 let tcpConcurrent: AtomicBool = AtomicBool(false)
 
@@ -193,40 +190,32 @@ func dialUDP(_: Context, network: String, destination: netip.Addr, port: String,
         case None =>
             return (None, Some(Exception("dial udp: invalid port ${port}")))
     }
-    let remote = IPSocketAddress(IPAddress.parse(destination.toString()), portV)
-    // 接口绑定：UdpSocket 无 bindToDevice（netprobe 实测仅 TCP 有）→
-    // fallbackBind（bind.go fallbackBindIfaceToDialer）绑定接口 IP
+    // 接口绑定：绑定接口 IP（等价 fallbackBind；UDP socket 走 NativeUdp 非阻塞 epoll）
     let ifaceName = resolveInterfaceName(opt.interfaceName, destination)
-    var localIP = IPAddress.parse(if (destination.Is4()) { "0.0.0.0" } else { "::" })
+    var localNet = netip.ParseAddr(if (destination.Is4()) { "0.0.0.0" } else { "::" }).getOrThrow()
     if (ifaceName != "") {
         let (prefixOpt, berr) = LookupLocalPrefixFromIfaceName(ifaceName, network, destination)
         if (berr.isSome()) {
             return (None, Some(Exception("dial udp: bind interface ${ifaceName}: ${berr.getOrThrow().message}")))
         }
-        localIP = IPAddress.parse(prefixOpt.getOrThrow().addr.Unmap().toString())
+        localNet = prefixOpt.getOrThrow().addr.Unmap()
     }
-    let sock = UdpSocket(bindAt: IPSocketAddress(localIP, UInt16(0)))
     // mark（需 CAP_NET_ADMIN）
     var mark = opt.routingMark
     if (mark == 0) {
         mark = DefaultRoutingMark.load()
     }
-    if (mark != 0) {
-        try {
-            sock.setSocketOptionIntNative(SOL_SOCKET, SO_MARK, IntNative(mark))
-        } catch (e: Exception) {
-            sock.close()
-            return (None, Some(e))
-        }
+    let (uOpt, uErr) = NativeUdp.Bind(localNet, UInt16(0), false, mark)
+    if (uErr.isSome()) {
+        return (None, uErr)
     }
-    try {
-        sock.bind()
-        sock.connect(remote)
-    } catch (e: Exception) {
-        sock.close()
-        return (None, Some(e))
+    let u = uOpt.getOrThrow()
+    let cerr = u.Connect(destination, portV)
+    if (cerr.isSome()) {
+        u.Close()
+        return (None, cerr)
     }
-    return (Some(SysUDPConn(sock)), None)
+    return (Some(SysUDPConn(u)), None)
 }
 
 // isTcpNetwork：等价 tcp/tcp4/tcp6 判断；避免 String.contains 在数据面
@@ -634,26 +623,16 @@ public func ListenPacket(_: Context, network: String, address: String, rAddrPort
         mark = DefaultRoutingMark.load()
     }
 
-    let sock = UdpSocket(bindAt: IPSocketAddress(bindIP, portV))
-    if (opt.addrReuse) {
-        // 对照 reuse.go addrReuseToListenConfig → SO_REUSEADDR
-        sock.reuseAddress = true
+    let bindNetOpt = netip.ParseAddr(bindIP.toString())
+    let bindNet = match (bindNetOpt) {
+        case Some(a) => a
+        case None => return (None, Some(Exception("listen: invalid bind ip ${bindIP}")))
     }
-    if (mark != 0) {
-        try {
-            sock.setSocketOptionIntNative(SOL_SOCKET, SO_MARK, IntNative(mark))
-        } catch (e: Exception) {
-            sock.close()
-            return (None, Some(e))
-        }
+    let (uOpt, uErr) = NativeUdp.Bind(bindNet, portV, opt.addrReuse, mark)
+    if (uErr.isSome()) {
+        return (None, uErr)
     }
-    try {
-        sock.bind()
-    } catch (e: Exception) {
-        sock.close()
-        return (None, Some(e))
-    }
-    return (Some(SysPacketConn(sock)), None)
+    return (Some(SysPacketConn(uOpt.getOrThrow())), None)
 }
 
 // Listen：TCP 监听（对照 Go dialer.Listen）

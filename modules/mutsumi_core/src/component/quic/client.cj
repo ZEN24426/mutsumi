@@ -12,24 +12,13 @@ import std.sync.Mutex
 import std.time.DateTime
 
 import mutsumi_base.common.crypto.{blake2b, cryptoRand}
-
-func allocRecvSlots(): ArrayList<Array<Byte>> {
-    let slots = ArrayList<Array<Byte>>()
-    var i: Int64 = 0
-    while (i < 512) {
-        slots.add(Array<Byte>(4096, repeat: 0))
-        i += 1
-    }
-    return slots
-}
+import mutsumi_base.common.pool.{LargeSlabPool, CopyRawToArray}
 
 // 与 TransportParams 中通告的初始窗口一致（QUIC 流量控制上限）。
 let AppStreamWindow: Int64 = 4 * 1024 * 1024
 let AppConnWindow: Int64 = 8 * 1024 * 1024
-// 一轮 Poll 最多收 512 个数据报（与旧的 drain 上限同），但处理时每 32 个放一次状态锁，
-// 免得整轮解密/发送压在一个临界区里（实测旧形态平均持锁 11.8ms、峰值 457ms）。
+// 一轮 Poll 最多收 512 个数据报（与旧的 drain 上限同），逐包处理时每包放一次状态锁。
 let PollQuicDrain: Int64 = 512
-let PollQuicChunk: Int64 = 32
 // 一个 QUIC 包内的帧明文字节预算（加头 + AEAD tag 后约 1240B，不超 1280 的链路 MTU 下限），
 // 以及 WriteStream 单帧的切分粒度。旧形态没有这两个上限：整块用户数据编码成一个帧、
 // 所有待发帧再拼成一个包，拼出来的"包"实测到 16KB~200KB。
@@ -133,11 +122,8 @@ public class QuicClient {
     // 对端（服务端）通告的 max_datagram_frame_size；0＝对端没带这个参数。
     private var peerDatagramMax: Int64 = 0
     private let newUni: ArrayList<Int64> = ArrayList<Int64>()
-    // 复用接收缓冲池：一轮最多 512 个数据报，按槽位收包后整批处理完再复用，
-    // 避免每个 UDP 数据报复制出一份新数组（8 流下行实测这是最大的分配源）。
-    private let recvSlots: ArrayList<Array<Byte>> = allocRecvSlots()
-    private let recvBatch: ArrayList<Array<Byte>> = ArrayList<Array<Byte>>()
-    private let recvLens: ArrayList<Int64> = ArrayList<Int64>()
+    // 单个复用接收缓冲：UDP 数据报先收到堆外 LargeSlab，再宽拷贝进这里处理。
+    private let recvScratch: Array<Byte> = Array<Byte>(65535, repeat: 0)
     // 复用短包解密明文缓冲：handlePacket 内必须把帧数据拷入自有队列后才能复用。
     private let decPlain: Array<Byte> = Array<Byte>(65535, repeat: 0)
     private let shortScratch: ShortPacket = ShortPacket()
@@ -513,64 +499,17 @@ public class QuicClient {
         }
     }
 
-    // Cangjie 的 arr[a..b] 是别名视图而非复制（实测改 a[0] 后 s[0] 同步变）。
-    // 收包侧所有数据报共用 recvBuf，所以入 batch 前必须逐字节复制，否则后一次
-    // receiveFrom 会覆写前面已收的数据报。
-
-    // 收包阶段：UDP 收取 + obfs 解封 + gecko 重组，把完整 QUIC 数据报塞进 batch。
-    // 调用方必须已持 recvMux（recvBuf / Salamander / geckoAssembler 都由这份锁保护），
-    // 但不得持状态锁——这段会阻塞到 receiveTimeout。
-    // 返回收到的 UDP 数据报个数（含解封失败、gecko 未组齐的包）：旧 Poll 的 drained 就是这个口径，
-    // 且 lastRecvMs 也要由「收到包」而非「组出完整数据报」驱动，否则 gecko 分片期会被误判空闲。
-    private func receiveLocked(batch: ArrayList<Array<Byte>>, lens: ArrayList<Int64>,
-        limit: Int64, firstTimeoutMs: Int64): Int64 {
-        var recv: Int64 = 0
-        let so = peekSock()
-        if (let Some(s) <- so) {
-            var slotIdx: Int64 = 0
-            var waitMs = firstTimeoutMs
-            while (Int64(batch.size) < limit) {
-                let slot = recvSlots[slotIdx]
-                slotIdx += 1
-                if (let Some(n) <- s.Receive(slot, waitMs)) {
-                    if (n <= 0) {
-                        return recv
-                    }
-                    waitMs = 0
-                    recv += 1
-                    if (options.obfsPassword.size > 0) {
-                        let raw = slot[0..n]
-                        if (let Some(opened) <- SalamanderOpen(options.obfsPassword, raw)) {
-                            if (options.obfsType == "gecko" && opened.size > 0 && (opened[0] & 0x80) != 0) {
-                                let now = DateTime.now().toUnixTimeStamp().toMilliseconds()
-                                if (let Some(full) <- geckoAssembler.Accept(opened, now)) {
-                                    batch.add(full)
-                                    lens.add(Int64(full.size))
-                                }
-                            } else {
-                                batch.add(opened)
-                                lens.add(Int64(opened.size))
-                            }
-                        }
-                        continue
-                    }
-                    if (options.obfsType == "gecko" && n > 0 && (slot[0] & 0x80) != 0) {
-                        let raw = slot[0..n]
-                        let now = DateTime.now().toUnixTimeStamp().toMilliseconds()
-                        if (let Some(full) <- geckoAssembler.Accept(raw, now)) {
-                            batch.add(full)
-                            lens.add(Int64(full.size))
-                        }
-                        continue
-                    }
-                    batch.add(slot)
-                    lens.add(n)
-                } else {
-                    return recv
-                }
+    // Cangjie 的 arr[a..b] 是别名视图而非复制；recvScratch 被下一条数据报复用前，
+    // 必须先把当前数据报完整处理完（processDatagram 内部只读）。
+    private func processOneUnderLock(data: Array<Byte>, payloadSize: Int64): Unit {
+        lock.lock()
+        try {
+            if (!closed) {
+                processDatagram(data, payloadSize)
             }
+        } finally {
+            lock.unlock()
         }
-        return recv
     }
 
     // 解析一个 UDP 数据报内可能合并的多个 QUIC 包。
@@ -1437,30 +1376,6 @@ public class QuicClient {
         }
     }
 
-    // 处理阶段：持状态锁，但每 PollQuicChunk 个数据报放一次锁，给出站线程插队的机会。
-    private func processChunks(batch: ArrayList<Array<Byte>>, lens: ArrayList<Int64>): Int64 {
-        var done: Int64 = 0
-        let total = Int64(batch.size)
-        while (done < total) {
-            let take = if (total - done < PollQuicChunk) { total - done } else { PollQuicChunk }
-            lock.lock()
-            try {
-                if (closed) {
-                    return done
-                }
-                var k: Int64 = 0
-                while (k < take) {
-                    processDatagram(batch[done + k], lens[done + k])
-                    k += 1
-                }
-            } finally {
-                lock.unlock()
-            }
-            done += take
-        }
-        return done
-    }
-
     private func advance(drained: Int64, alive: Bool): Unit {
         lock.lock()
         try {
@@ -1500,10 +1415,53 @@ public class QuicClient {
         // recvMux 全程持有：收与处理必须同序，否则两个 poller 各持一批交错解密，
         // 旧包会被 largestReceived 判成非法包号而丢弃（V1 实测 A 组少收约 16KB 流数据）。
         try {
-            recvBatch.clear()
-            recvLens.clear()
-            let drained = receiveLocked(recvBatch, recvLens, limit, timeoutMs)
-            processChunks(recvBatch, recvLens)
+            let slab = LargeSlabPool.Borrow()
+            var drained: Int64 = 0
+            try {
+                let so = peekSock()
+                if (let Some(s) <- so) {
+                    var waitMs = timeoutMs
+                    var running = true
+                    while (drained < limit && running) {
+                        match (s.ReceiveRaw(slab.ptr, 65535, waitMs)) {
+                            case Some(n) =>
+                                if (n <= 0) {
+                                    running = false
+                                } else {
+                                    waitMs = 0
+                                    drained += 1
+                                    CopyRawToArray(slab.ptr, recvScratch, 0, n)
+                                    if (options.obfsPassword.size > 0) {
+                                        let raw = recvScratch[0..n]
+                                        if (let Some(opened) <- SalamanderOpen(options.obfsPassword, raw)) {
+                                            if (options.obfsType == "gecko" && opened.size > 0 &&
+                                                (opened[0] & 0x80) != 0) {
+                                                let now = DateTime.now().toUnixTimeStamp().toMilliseconds()
+                                                if (let Some(full) <- geckoAssembler.Accept(opened, now)) {
+                                                    processOneUnderLock(full, Int64(full.size))
+                                                }
+                                            } else {
+                                                processOneUnderLock(opened, Int64(opened.size))
+                                            }
+                                        }
+                                    } else if (options.obfsType == "gecko" && n > 0 &&
+                                        (recvScratch[0] & 0x80) != 0) {
+                                        let raw = recvScratch[0..n]
+                                        let now = DateTime.now().toUnixTimeStamp().toMilliseconds()
+                                        if (let Some(full) <- geckoAssembler.Accept(raw, now)) {
+                                            processOneUnderLock(full, Int64(full.size))
+                                        }
+                                    } else {
+                                        processOneUnderLock(recvScratch, n)
+                                    }
+                                }
+                            case None => running = false
+                        }
+                    }
+                }
+            } finally {
+                LargeSlabPool.Release(slab)
+            }
             advance(drained, drained > 0)
         } finally {
             recvMux.unlock()

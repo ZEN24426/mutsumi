@@ -23,6 +23,7 @@ import std.math.countOnes
 
 import mutsumi_base.common.netip
 import mutsumi_base.common.singledo
+import mutsumi_base.common.pool.TinySlabPool
 
 // ===== FFI getifaddrs =====
 
@@ -156,17 +157,18 @@ func maskBits(p: CPointer<UInt8>, off: Int64, len: Int64): Int64 {
 
 // listIfaddrs：getifaddrs 链表遍历 → 记录数组（释放链表后返回纯 Cangjie 数据）。
 func listIfaddrs(): (Array<rawIfEntry>, Option<Exception>) {
-    // 二级指针存储：Array<CPointer<ifaddrsRec>> 原生数据指针 = CPointer<CPointer<ifaddrsRec>>
-    let box = Array<CPointer<ifaddrsRec>>(1, { _ => CPointer<ifaddrsRec>() })
-    let handle = unsafe { acquireArrayRawData(box) }
-    let rc = unsafe {
-        getifaddrs(handle.pointer)
-    }
-    if (rc != 0) {
-        return (Array<rawIfEntry>(0, { _ => rawIfEntry("", 0, None) }), Some(Exception("getifaddrs failed: ${rc}")))
-    }
-    let out = ArrayList<rawIfEntry>(0)
-    var ifa = box[0]
+    // 二级指针存储放在堆外 TinySlab（不再钉住托管数组）。
+    let slab = TinySlabPool.Borrow()
+    try {
+        let pOut = unsafe { CPointer<CPointer<ifaddrsRec>>(slab.ptr) }
+        unsafe { pOut.write(CPointer<ifaddrsRec>()) }
+        let rc = unsafe { getifaddrs(pOut) }
+        if (rc != 0) {
+            return (Array<rawIfEntry>(0, { _ => rawIfEntry("", 0, None) }), Some(Exception("getifaddrs failed: ${rc}")))
+        }
+        let head = unsafe { pOut.read() }
+        let out = ArrayList<rawIfEntry>(0)
+        var ifa = head
     while (ifa.isNotNull()) {
         let rec = unsafe { ifa.read() } // struct 值拷贝，释放链表前完成所有读取
         let name = unsafe { rec.ifa_name.toString() }
@@ -193,9 +195,12 @@ func listIfaddrs(): (Array<rawIfEntry>, Option<Exception>) {
         }
         out.add(rawIfEntry(name, rec.ifa_flags, prefix))
         ifa = rec.ifa_next
+        }
+        unsafe { freeifaddrs(head) }
+        return (out.toArray(), None)
+    } finally {
+        TinySlabPool.Release(slab)
     }
-    unsafe { freeifaddrs(box[0]) }
-    return (out.toArray(), None)
 }
 
 // readSysNetFile：读 /sys/class/net/<name>/<leaf>（trim；失败返回 ""）。

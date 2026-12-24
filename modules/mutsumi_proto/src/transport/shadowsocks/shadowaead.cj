@@ -25,6 +25,8 @@ import mutsumi_base.common.crypto.cryptoRand
 import mutsumi_base.common.crypto.hkdfSHA1
 import mutsumi_base.common.io
 import mutsumi_base.common.net
+import mutsumi_base.common.pool.{RawSlab, TinySlabPool, SmallSlabPool, LargeSlabPool,
+    SmallSlabSize, LargeSlabSize, CopyArrayToRaw, CopyRawToArray}
 
 @C
 foreign func EVP_sha1(): CPointer<Unit>
@@ -39,23 +41,31 @@ func hmacSha1Raw(key: Array<Byte>, data: Array<Byte>): Option<Array<Byte>> {
     if (md.isNull()) {
         return None
     }
-    let out = Array<Byte>(20, repeat: 0)
-    let hk = unsafe { acquireArrayRawData(key) }
-    let hd = unsafe { acquireArrayRawData(data) }
-    let ho = unsafe { acquireArrayRawData(out) }
-    let r = unsafe {
-        HMAC(md, hk.pointer, Int32(key.size), hd.pointer, UIntNative(data.size),
-            ho.pointer, CPointer<UInt32>())
-    }
-    unsafe {
-        releaseArrayRawData(ho)
-        releaseArrayRawData(hd)
-        releaseArrayRawData(hk)
-    }
-    if (r.isNull()) {
+    if (Int64(key.size) > 512 || Int64(data.size) > LargeSlabSize) {
         return None
     }
-    return Some(out)
+    let meta = TinySlabPool.Borrow()
+    let smallData = Int64(data.size) <= SmallSlabSize
+    let dataSlab = if (smallData) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
+    try {
+        CopyArrayToRaw(key, 0, meta.ptr, Int64(key.size))
+        if (data.size > 0) {
+            CopyArrayToRaw(data, 0, dataSlab.ptr, Int64(data.size))
+        }
+        let r = unsafe {
+            HMAC(md, meta.ptr, Int32(key.size), dataSlab.ptr, UIntNative(data.size),
+                meta.ptr + 64, CPointer<UInt32>())
+        }
+        if (r.isNull()) {
+            return None
+        }
+        let out = Array<Byte>(20, repeat: 0)
+        CopyRawToArray(unsafe { meta.ptr + 64 }, out, 0, 20)
+        return Some(out)
+    } finally {
+        if (smallData) { SmallSlabPool.Release(dataSlab) } else { LargeSlabPool.Release(dataSlab) }
+        TinySlabPool.Release(meta)
+    }
 }
 
 // HKDF-SHA1 走 libcrypto 一次性 HMAC：UDP 每包都要派生子密钥，纯仓颉

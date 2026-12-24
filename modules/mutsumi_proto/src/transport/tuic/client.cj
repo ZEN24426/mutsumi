@@ -105,7 +105,7 @@ public class TuicTCPConn <: cnet.Conn {
                     }
                     return (n, None)
                 case None =>
-                    sleep(Duration.millisecond * 2)
+                    qc.WaitRecv(Duration.millisecond * 2)
             }
         }
         return (0, None)
@@ -223,6 +223,10 @@ public class TuicUDPConn {
             return None
         }
         return inbox.Pop()
+    }
+
+    public func WaitRecv(timeout: Duration): Unit {
+        client.WaitRecv(timeout)
     }
 
     public func Close(): Unit {
@@ -360,7 +364,7 @@ public class TuicClient {
             if (done || q.IsClosed()) {
                 break
             }
-            q.Poll()
+            q.PollBlocking()
             for (dg in q.TakeDatagrams()) {
                 handleDatagram(dg)
             }
@@ -380,7 +384,6 @@ public class TuicClient {
                 lastHeartbeatMs = now
                 let _ = q.SendDatagram([UInt8(TuicVersion), UInt8(0x04)])
             }
-            sleep(Duration.millisecond * 5)
         }
     }
 
@@ -392,7 +395,7 @@ public class TuicClient {
                 if (d.size == 0) { break }
                 for (b in d) { buf.add(b) }
             } else {
-                sleep(Duration.millisecond * 2)
+                q.WaitRecv(Duration.millisecond * 2)
             }
         }
         if (buf.size >= 2) {
@@ -413,6 +416,15 @@ public class TuicClient {
                     box.Push(p.data)
                 }
             case None => ()
+        }
+    }
+
+    public func WaitRecv(timeout: Duration): Unit {
+        lock.lock()
+        let qOpt = qc
+        lock.unlock()
+        if (let Some(q) <- qOpt) {
+            q.WaitRecv(timeout)
         }
     }
 

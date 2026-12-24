@@ -52,7 +52,7 @@ class TuicPacketConn <: net.PacketConn {
                 return (n, TuicOutAddr(remote), None)
             }
             tries += 1
-            sleep(Duration.millisecond * 10)
+            inner.WaitRecv(Duration.millisecond * 10)
         }
         return (0, local, Some(net.NetTimeoutException("tuic udp timeout")))
     }

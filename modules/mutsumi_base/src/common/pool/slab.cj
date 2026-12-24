@@ -178,3 +178,15 @@ public class ShardedSlabPool {
 
 // 中继专用堆外池（32KB 块 / 32 分片）
 public let RelaySlabPool: ShardedSlabPool = ShardedSlabPool(RawSlabSize, 32)
+
+// FFI 边界小缓冲池（密钥/nonce/长度槽/短地址结构），分片避免热路径争锁。
+public let TinySlabSize: Int64 = 1024
+public let TinySlabPool: ShardedSlabPool = ShardedSlabPool(TinySlabSize, 32)
+
+// 小包收发/AEAD 暂存池（QUIC/UDP 小包）。
+public let SmallSlabSize: Int64 = 4096
+public let SmallSlabPool: ShardedSlabPool = ShardedSlabPool(SmallSlabSize, 32)
+
+// 大块暂存池（最大 UDP 数据报与非 MTU 分片）。
+public let LargeSlabSize: Int64 = 96 * 1024
+public let LargeSlabPool: ShardedSlabPool = ShardedSlabPool(LargeSlabSize, 16)

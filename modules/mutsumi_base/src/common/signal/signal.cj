@@ -1,5 +1,7 @@
 package mutsumi_base.common.signal
 
+import mutsumi_base.common.pool.{TinySlabPool, CopyArrayToRaw, CopyRawToArray}
+
 // 信号处理（对齐上游 main.go:237-252 的 signal.Notify 语义）。
 //
 // std.posix 只暴露信号常量与 kill()，没有注册处理函数的 API，所以这里走 libc FFI：
@@ -176,15 +178,10 @@ public let SIGTERM: Int64 = 15
 // glibc sigset_t 是 128 字节（_NSIG=64 + 内部冗余），bionic 只需 16 字节；
 // 按最大的 glibc 尺寸分配，多出来的部分 libc 不会碰。
 let SIGSET_WORDS: Int64 = 16
-// siginfo_t（si_signo/si_errno + 联合体）在两个 libc 上都不超过 128 字节。
-let SIGINFO_WORDS: Int64 = 16
 
 public class SignalSet {
     let sigs: Array<Int64>
-    let words: Array<UInt64>
-    let info: Array<UInt64>
-    // 只用来回读"当前线程的真实掩码"（pthread_sigmask(set=NULL, old)）
-    let probe: Array<UInt64>
+    let words: Array<Byte>
     public let valid: Bool
     public let count: Int64
     // 是否处于"应当屏蔽"状态：Block() 置真、Unblock() 置假；Wait() 只在这个前提下自愈
@@ -202,23 +199,26 @@ public class SignalSet {
 
     public init(sigs: Array<Int64>) {
         this.sigs = sigs
-        this.words = Array<UInt64>(SIGSET_WORDS, repeat: UInt64(0))
-        this.info = Array<UInt64>(SIGINFO_WORDS, repeat: UInt64(0))
-        this.probe = Array<UInt64>(SIGSET_WORDS, repeat: UInt64(0))
+        this.words = Array<Byte>(SIGSET_WORDS * 8, repeat: 0)
         var ok = false
         var n: Int64 = 0
-        let h = unsafe { acquireArrayRawData(this.words) }
-        if (unsafe { sigemptyset(h.pointer) } == 0) {
-            ok = true
-            for (s in sigs) {
-                if (unsafe { sigaddset(h.pointer, Int32(s)) } != 0) {
-                    ok = false
-                } else {
-                    n = n + 1
+        let slab = TinySlabPool.Borrow()
+        try {
+            let sp = unsafe { CPointer<UInt64>(slab.ptr) }
+            if (unsafe { sigemptyset(sp) } == 0) {
+                ok = true
+                for (s in sigs) {
+                    if (unsafe { sigaddset(sp, Int32(s)) } != 0) {
+                        ok = false
+                    } else {
+                        n = n + 1
+                    }
                 }
             }
+            CopyRawToArray(slab.ptr, this.words, 0, SIGSET_WORDS * 8)
+        } finally {
+            TinySlabPool.Release(slab)
         }
-        unsafe { releaseArrayRawData(h) }
         this.valid = ok && n > 0
         this.count = n
     }
@@ -228,10 +228,14 @@ public class SignalSet {
         if (!this.valid) {
             return false
         }
-        let h = unsafe { acquireArrayRawData(this.words) }
-        let r = unsafe { sigismember(h.pointer, Int32(sig)) }
-        unsafe { releaseArrayRawData(h) }
-        r == 1
+        let slab = TinySlabPool.Borrow()
+        try {
+            CopyArrayToRaw(this.words, 0, slab.ptr, SIGSET_WORDS * 8)
+            let sp = unsafe { CPointer<UInt64>(slab.ptr) }
+            return unsafe { sigismember(sp, Int32(sig)) } == 1
+        } finally {
+            TinySlabPool.Release(slab)
+        }
     }
 
     /// 屏蔽：此后本线程（以及本线程 clone 出的线程）收到的这些信号不会触发默认动作，
@@ -281,10 +285,14 @@ public class SignalSet {
         if (!this.valid) {
             return UInt64(0)
         }
-        let hp = unsafe { acquireArrayRawData(this.probe) }
-        unsafe { pthread_sigmask(SIG_BLOCK, CPointer<UInt64>(), hp.pointer) }
-        unsafe { releaseArrayRawData(hp) }
-        this.probe[0]
+        let slab = TinySlabPool.Borrow()
+        try {
+            let sp = unsafe { CPointer<UInt64>(slab.ptr) }
+            unsafe { pthread_sigmask(SIG_BLOCK, CPointer<UInt64>(), sp) }
+            return unsafe { CPointer<UInt64>(slab.ptr).read() }
+        } finally {
+            TinySlabPool.Release(slab)
+        }
     }
 
     /// 集合里的每个信号是否都屏蔽在"当前 OS 线程"上（判定走内核真实掩码）。
@@ -350,17 +358,31 @@ public class SignalSet {
         if (!this.valid) {
             return false
         }
-        let act = Array<UInt64>(SIGACTION_WORDS, repeat: UInt64(0))
-        act[0] = UInt64(handler)
-        let h = unsafe { acquireArrayRawData(act) }
+        let slab = TinySlabPool.Borrow()
         var ok = true
-        for (s in this.sigs) {
-            // 只处理真正进了集合的那些（sigaddset 失败的不必、也不该改处置）
-            if (this.Has(s) && unsafe { sigaction(Int32(s), h.pointer, CPointer<UInt64>()) } != 0) {
-                ok = false
+        try {
+            var z: Int64 = 0
+            while (z < SIGACTION_WORDS * 8) {
+                unsafe { (slab.ptr + z).write(UInt8(0)) }
+                z += 1
             }
+            var hb = handler
+            var k: Int64 = 0
+            while (k < 8) {
+                unsafe { (slab.ptr + k).write(UInt8(hb & 0xff)) }
+                hb = hb >> 8
+                k += 1
+            }
+            let ap = unsafe { CPointer<UInt64>(slab.ptr) }
+            for (s in this.sigs) {
+                // 只处理真正进了集合的那些（sigaddset 失败的不必、也不该改处置）
+                if (this.Has(s) && unsafe { sigaction(Int32(s), ap, CPointer<UInt64>()) } != 0) {
+                    ok = false
+                }
+            }
+        } finally {
+            TinySlabPool.Release(slab)
         }
-        unsafe { releaseArrayRawData(h) }
         ok
     }
 
@@ -368,10 +390,15 @@ public class SignalSet {
         if (!this.valid) {
             return false
         }
-        let h = unsafe { acquireArrayRawData(this.words) }
-        let r = unsafe { pthread_sigmask(how, h.pointer, CPointer<UInt64>()) }
-        unsafe { releaseArrayRawData(h) }
-        r == 0
+        let slab = TinySlabPool.Borrow()
+        try {
+            CopyArrayToRaw(this.words, 0, slab.ptr, SIGSET_WORDS * 8)
+            let sp = unsafe { CPointer<UInt64>(slab.ptr) }
+            let r = unsafe { pthread_sigmask(how, sp, CPointer<UInt64>()) }
+            return r == 0
+        } finally {
+            TinySlabPool.Release(slab)
+        }
     }
 
     /// 同步等待集合内的信号。timeoutNs<=0 表示无限等待；只有"到点没信号"才返回 None。
@@ -397,66 +424,71 @@ public class SignalSet {
         } else {
             Int64(0)
         }
-        let h = unsafe { acquireArrayRawData(this.words) }
-        let hi = unsafe { acquireArrayRawData(this.info) }
+        let sw = TinySlabPool.Borrow()
+        let si = TinySlabPool.Borrow()
+        let sp = TinySlabPool.Borrow()
+        let st = TinySlabPool.Borrow()
         var result: Option<Int64> = None
         var healed = false
         var tries: Int64 = 0
         var keepGoing = true
-        while (keepGoing) {
-            if (this.masking) {
-                let hp = unsafe { acquireArrayRawData(this.probe) }
-                let read = unsafe { pthread_sigmask(SIG_BLOCK, CPointer<UInt64>(), hp.pointer) } == 0
-                var masked = read
-                if (masked) {
-                    // 就地用 sigismember 判（不回读数组元素：那要先结束借用，中间可能又让位）
-                    for (s in this.sigs) {
-                        if (unsafe { sigismember(hp.pointer, Int32(s)) } != 1) {
-                            masked = false
+        try {
+            CopyArrayToRaw(this.words, 0, sw.ptr, SIGSET_WORDS * 8)
+            let swp = unsafe { CPointer<UInt64>(sw.ptr) }
+            let sip = unsafe { CPointer<UInt64>(si.ptr) }
+            let spp = unsafe { CPointer<UInt64>(sp.ptr) }
+            while (keepGoing) {
+                if (this.masking) {
+                    let read = unsafe { pthread_sigmask(SIG_BLOCK, CPointer<UInt64>(), spp) } == 0
+                    var masked = read
+                    if (masked) {
+                        // 就地用 sigismember 判（不回读数组元素：那要先结束借用，中间可能又让位）
+                        for (s in this.sigs) {
+                            if (unsafe { sigismember(spp, Int32(s)) } != 1) {
+                                masked = false
+                            }
                         }
                     }
+                    if (!masked) {
+                        healed = unsafe { pthread_sigmask(SIG_BLOCK, swp, CPointer<UInt64>()) } == 0
+                    }
                 }
-                unsafe { releaseArrayRawData(hp) }
-                if (!masked) {
-                    healed = unsafe { pthread_sigmask(SIG_BLOCK, h.pointer, CPointer<UInt64>()) } == 0
-                }
-            }
-            var r: Int32 = -1
-            var e: Int32 = 0
-            if (timeoutNs <= 0) {
-                // 取值紧贴 sig*wait：这中间只有裸 FFI 和局部赋值，没有让位点，
-                // 所以记下来的就是"真的挂上去等信号的那条线程"（见 ParkThread）。
-                this.parkThread = unsafe { pthread_self() }
-                r = unsafe { sigwaitinfo(h.pointer, hi.pointer) }
-                e = unsafe { ErrnoNow() }
-            } else {
-                let left = deadline - MonotonicNs()
-                if (left <= 0) {
-                    keepGoing = false
-                } else {
-                    let ts = Array<Int64>(2, repeat: Int64(0))
-                    ts[0] = left / 1000000000
-                    ts[1] = left % 1000000000
-                    let ht = unsafe { acquireArrayRawData(ts) }
+                var r: Int32 = -1
+                var e: Int32 = 0
+                if (timeoutNs <= 0) {
+                    // 取值紧贴 sig*wait：这中间只有裸 FFI 和局部赋值，没有让位点，
+                    // 所以记下来的就是"真的挂上去等信号的那条线程"（见 ParkThread）。
                     this.parkThread = unsafe { pthread_self() }
-                    r = unsafe { sigtimedwait(h.pointer, hi.pointer, ht.pointer) }
+                    r = unsafe { sigwaitinfo(swp, sip) }
                     e = unsafe { ErrnoNow() }
-                    unsafe { releaseArrayRawData(ht) }
+                } else {
+                    let left = deadline - nowNsInto(st.ptr)
+                    if (left <= 0) {
+                        keepGoing = false
+                    } else {
+                        let tptr = unsafe { CPointer<Int64>(st.ptr) }
+                        unsafe { tptr.write(left / 1000000000) }
+                        unsafe { (tptr + 1).write(left % 1000000000) }
+                        this.parkThread = unsafe { pthread_self() }
+                        r = unsafe { sigtimedwait(swp, sip, tptr) }
+                        e = unsafe { ErrnoNow() }
+                    }
+                }
+                if (r > 0) {
+                    result = Some(Int64(r))
+                    keepGoing = false
+                } else if (e == EINTR && tries < WaitRetries) {
+                    tries = tries + 1
+                    this.interrupts = this.interrupts + 1
+                } else {
+                    keepGoing = false
                 }
             }
-            if (r > 0) {
-                result = Some(Int64(r))
-                keepGoing = false
-            } else if (e == EINTR && tries < WaitRetries) {
-                tries = tries + 1
-                this.interrupts = this.interrupts + 1
-            } else {
-                keepGoing = false
-            }
-        }
-        unsafe {
-            releaseArrayRawData(hi)
-            releaseArrayRawData(h)
+        } finally {
+            TinySlabPool.Release(st)
+            TinySlabPool.Release(sp)
+            TinySlabPool.Release(si)
+            TinySlabPool.Release(sw)
         }
         if (healed) {
             this.strands = this.strands + 1
@@ -474,15 +506,22 @@ func ErrnoNow(): Int32 {
     unsafe { __errno_location().read() }
 }
 
+func nowNsInto(p: CPointer<UInt8>): Int64 {
+    let tp = unsafe { CPointer<Int64>(p) }
+    let _ = unsafe { clock_gettime(CLOCK_MONOTONIC, tp) }
+    let s = unsafe { tp.read() }
+    let n = unsafe { (tp + 1).read() }
+    return s * 1000000000 + n
+}
+
 /// 单调时钟（纳秒）。只用于给 Wait 划绝对截止点，不受挂钟调整影响。
 public func MonotonicNs(): Int64 {
-    let ts = Array<Int64>(2, repeat: Int64(0))
-    let h = unsafe { acquireArrayRawData(ts) }
-    unsafe {
-        clock_gettime(CLOCK_MONOTONIC, h.pointer)
-        releaseArrayRawData(h)
+    let slab = TinySlabPool.Borrow()
+    try {
+        return nowNsInto(slab.ptr)
+    } finally {
+        TinySlabPool.Release(slab)
     }
-    ts[0] * 1000000000 + ts[1]
 }
 
 /// 给本进程发信号（等价 Go 测试里的 syscall.Kill(os.Getpid(), ...)）。

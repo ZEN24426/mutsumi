@@ -429,14 +429,8 @@ public class SshClient <: SshSession {
                 prefix[3] = UInt8(len & 0xff)
                 let sealed = g.Seal(outIV, plain, prefix)
                 bumpIV(outIV)
-                let h1 = unsafe { acquireArrayRawData(prefix) }
-                let h2 = unsafe { acquireArrayRawData(sealed) }
                 let _ = conn.Write(prefix, 0, 4)
                 let (_, we) = writeAll(conn, sealed, 0, sealed.size)
-                unsafe {
-                    releaseArrayRawData(h2)
-                    releaseArrayRawData(h1)
-                }
                 return we
             }
             var pad = 8 - ((4 + 1 + payload.size) % 8)

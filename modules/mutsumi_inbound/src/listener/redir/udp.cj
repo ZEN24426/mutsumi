@@ -14,6 +14,7 @@ import std.sync.Mutex
 import mutsumi_inbound.adapter.inbound
 import mutsumi_base.common.net
 import mutsumi_base.common.netip
+import mutsumi_base.common.pool.{TinySlabPool, SmallSlabPool, LargeSlabPool, SmallSlabSize, CopyArrayToRaw, CopyRawToArray}
 import mutsumi_contract.constant
 
 // ===== libc FFI =====
@@ -69,10 +70,18 @@ foreign func sendto(fd: Int32, buf: CPointer<UInt8>, len: UIntNative, flags: Int
 @C
 foreign func close(fd: Int32): Int32
 
+@C
+foreign func __errno_location(): CPointer<Int32>
+
 // ===== 常量 =====
 
 let afInet: Int32 = 2
 let sockDgram: Int32 = 2
+let sockNonBlock: Int32 = 0x800
+let sockCloexec: Int32 = 0x80000
+let msgDontWait: Int32 = 0x40
+let errEINTR: Int32 = 4
+let errEAGAIN: Int32 = 11
 let solSocket: Int32 = 1
 let soReuseaddr: Int32 = 2
 let soRcvbuf: Int32 = 8
@@ -128,32 +137,90 @@ func ipText(ip: Array<UInt8>): String {
     return "${Int64(ip[0])}.${Int64(ip[1])}.${Int64(ip[2])}.${Int64(ip[3])}"
 }
 
-func readU64LE(buf: Array<UInt8>, off: Int64): Int64 {
+func redirErrno(): Int32 {
+    return unsafe { __errno_location().read() }
+}
+
+func readU32LERaw(p: CPointer<UInt8>, off: Int64): Int64 {
+    let b0 = Int64(unsafe { (p + off).read() })
+    let b1 = Int64(unsafe { (p + off + 1).read() })
+    let b2 = Int64(unsafe { (p + off + 2).read() })
+    let b3 = Int64(unsafe { (p + off + 3).read() })
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+func readU64LERaw(p: CPointer<UInt8>, off: Int64, total: Int64): Int64 {
     var v: Int64 = 0
     var i: Int64 = 0
-    while (i < 8 && off + i < buf.size) {
-        v = v | (Int64(buf[off + i]) << (i * 8))
+    while (i < 8 && off + i < total) {
+        v = v | (Int64(unsafe { (p + off + i).read() }) << (i * 8))
         i += 1
     }
     return v
 }
 
-// 从 cmsg 控制缓冲区解析 IP_ORIGDSTADDR（IPv4）。
-func parseOrigDst(ctrl: Array<UInt8>, len: Int64): Option<(Array<UInt8>, Int64)> {
+func writeU32LERaw(p: CPointer<UInt8>, off: Int64, v: Int64): Unit {
+    unsafe {
+        (p + off).write(UInt8(v & 0xff))
+        (p + off + 1).write(UInt8((v >> 8) & 0xff))
+        (p + off + 2).write(UInt8((v >> 16) & 0xff))
+        (p + off + 3).write(UInt8((v >> 24) & 0xff))
+    }
+}
+
+func writeSockaddrV4Raw(ip: Array<UInt8>, port: Int64, out: CPointer<UInt8>): Unit {
+    var i: Int64 = 0
+    while (i < 16) {
+        unsafe { (out + i).write(UInt8(0)) }
+        i += 1
+    }
+    unsafe {
+        (out + 0).write(UInt8(afInet & 0xff))
+        (out + 1).write(UInt8((afInet >> 8) & 0xff))
+        (out + 2).write(UInt8((port >> 8) & 0xff))
+        (out + 3).write(UInt8(port & 0xff))
+    }
+    var k: Int64 = 0
+    while (k < 4) {
+        if (k < ip.size) {
+            unsafe { (out + 4 + k).write(UInt8(ip[k])) }
+        }
+        k += 1
+    }
+}
+
+func saIpRaw(p: CPointer<UInt8>): Array<UInt8> {
+    let ip = Array<UInt8>(4, repeat: 0)
+    var i: Int64 = 0
+    while (i < 4) {
+        ip[i] = unsafe { (p + 4 + i).read() }
+        i += 1
+    }
+    return ip
+}
+
+func saPortRaw(p: CPointer<UInt8>): Int64 {
+    let hi = Int64(unsafe { (p + 2).read() })
+    let lo = Int64(unsafe { (p + 3).read() })
+    return (hi << 8) | lo
+}
+
+// 从 cmsg 控制缓冲区解析 IP_ORIGDSTADDR（IPv4），直接读堆外指针。
+func parseOrigDstRaw(ctrl: CPointer<UInt8>, len: Int64): Option<(Array<UInt8>, Int64)> {
     var off: Int64 = 0
     while (off + 16 <= len) {
-        let clen = readU64LE(ctrl, off)
+        let clen = readU64LERaw(ctrl, off, len)
         if (clen < 16 || off + clen > len) {
             break
         }
-        let level = Int64(ctrl[off + 8]) | (Int64(ctrl[off + 9]) << 8) |
-            (Int64(ctrl[off + 10]) << 16) | (Int64(ctrl[off + 11]) << 24)
-        let typ = Int64(ctrl[off + 12]) | (Int64(ctrl[off + 13]) << 8) |
-            (Int64(ctrl[off + 14]) << 16) | (Int64(ctrl[off + 15]) << 24)
+        let level = readU32LERaw(ctrl, off + 8)
+        let typ = readU32LERaw(ctrl, off + 12)
         if (level == Int64(solIp) && typ == Int64(ipOrigDstAddr) && clen >= 32) {
             let sa = Array<UInt8>(16, repeat: 0)
-            for (i in 0..16) {
-                sa[i] = ctrl[off + 16 + i]
+            var i: Int64 = 0
+            while (i < 16) {
+                sa[i] = unsafe { (ctrl + off + 16 + i).read() }
+                i += 1
             }
             return Some((saIp(sa), saPort(sa)))
         }
@@ -203,44 +270,46 @@ public class UdpListener <: constant.Listener {
     private let replyFds: HashMap<String, Int32> = HashMap<String, Int32>()
     private var fd: Int32 = -1
     private var running: Bool = true
+    private var epSlot: Option<net.EpollSlot> = None
 
     init(listen: String, host: String, port: Int64, tunnel: constant.Tunnel,
         additions: Array<inbound.Addition>) {
         this.bindText = listen
         this.tunnel = tunnel
         this.additions = additions
-        let s = unsafe { socket(afInet, sockDgram, 0) }
+        let s = unsafe { socket(afInet, sockDgram | sockNonBlock | sockCloexec, 0) }
         if (s < 0) {
             throw Exception("tproxy udp: socket() failed")
         }
         this.fd = s
-        let one = Array<UInt8>(4, repeat: 0)
-        one[0] = 1
-        let hOne = unsafe { acquireArrayRawData(one) }
-        let _ = unsafe { setsockopt(s, solSocket, soReuseaddr, hOne.pointer, 4) }
-        let _ = unsafe { setsockopt(s, solIp, ipTransparent, hOne.pointer, 4) }
-        let _ = unsafe { setsockopt(s, solIp, ipRecvOrigDstAddr, hOne.pointer, 4) }
-        let rcv = Array<UInt8>(4, repeat: 0)
-        let rv: Int64 = 4 * 1024 * 1024
-        rcv[0] = UInt8(rv & 0xff)
-        rcv[1] = UInt8((rv >> 8) & 0xff)
-        rcv[2] = UInt8((rv >> 16) & 0xff)
-        rcv[3] = UInt8((rv >> 24) & 0xff)
-        let hRcv = unsafe { acquireArrayRawData(rcv) }
-        let _ = unsafe { setsockopt(s, solSocket, soRcvbuf, hRcv.pointer, 4) }
-        unsafe {
-            releaseArrayRawData(hRcv)
-            releaseArrayRawData(hOne)
+        let meta = TinySlabPool.Borrow()
+        var br: Int32 = -1
+        try {
+            writeU32LERaw(meta.ptr, 0, 1)
+            let _ = unsafe { setsockopt(s, solSocket, soReuseaddr, meta.ptr, 4) }
+            let _ = unsafe { setsockopt(s, solIp, ipTransparent, meta.ptr, 4) }
+            let _ = unsafe { setsockopt(s, solIp, ipRecvOrigDstAddr, meta.ptr, 4) }
+            writeU32LERaw(meta.ptr, 16, 4 * 1024 * 1024)
+            let rcvPtr = unsafe { meta.ptr + 16 }
+            let _ = unsafe { setsockopt(s, solSocket, soRcvbuf, rcvPtr, 4) }
+            let saPtr = unsafe { meta.ptr + 32 }
+            writeSockaddrV4Raw(ipv4Bytes(host), port, saPtr)
+            br = unsafe { bind(s, saPtr, 16) }
+        } finally {
+            TinySlabPool.Release(meta)
         }
-        let sa = sockaddrV4(ipv4Bytes(host), port)
-        let hSa = unsafe { acquireArrayRawData(sa) }
-        let br = unsafe { bind(s, hSa.pointer, 16) }
-        unsafe { releaseArrayRawData(hSa) }
         if (br != 0) {
             let _ = unsafe { close(s) }
             this.fd = -1
             throw Exception("tproxy udp: bind ${listen} failed")
         }
+        let (slotOpt, _) = net.EpollReactor.shared.Register(s)
+        if (slotOpt.isNone()) {
+            let _ = unsafe { close(s) }
+            this.fd = -1
+            throw Exception("tproxy udp: epoll register failed")
+        }
+        this.epSlot = Some(slotOpt.getOrThrow())
     }
 
     public func Start(): Unit {
@@ -260,8 +329,13 @@ public class UdpListener <: constant.Listener {
         try {
             running = false
             if (fd >= 0) {
-                let _ = unsafe { close(fd) }
+                let curFd = fd
                 fd = -1
+                if (let Some(sl) <- epSlot) {
+                    net.EpollReactor.shared.Unregister(curFd, sl)
+                    epSlot = None
+                }
+                let _ = unsafe { close(curFd) }
             }
         } finally {
             lock.unlock()
@@ -287,15 +361,17 @@ public class UdpListener <: constant.Listener {
             if (s < 0) {
                 return -1
             }
-            let one = Array<UInt8>(4, repeat: 0)
-            one[0] = 1
-            let hOne = unsafe { acquireArrayRawData(one) }
-            let _ = unsafe { setsockopt(s, solIp, ipTransparent, hOne.pointer, 4) }
-            unsafe { releaseArrayRawData(hOne) }
-            let sa = sockaddrV4(dstIp, dstPort)
-            let hSa = unsafe { acquireArrayRawData(sa) }
-            let br = unsafe { bind(s, hSa.pointer, 16) }
-            unsafe { releaseArrayRawData(hSa) }
+            let meta = TinySlabPool.Borrow()
+            var br: Int32 = -1
+            try {
+                writeU32LERaw(meta.ptr, 0, 1)
+                let _ = unsafe { setsockopt(s, solIp, ipTransparent, meta.ptr, 4) }
+                let saPtr = unsafe { meta.ptr + 32 }
+                writeSockaddrV4Raw(dstIp, dstPort, saPtr)
+                br = unsafe { bind(s, saPtr, 16) }
+            } finally {
+                TinySlabPool.Release(meta)
+            }
             if (br != 0) {
                 let _ = unsafe { close(s) }
                 return -1
@@ -322,92 +398,115 @@ public class UdpListener <: constant.Listener {
     }
 
     private func recvLoop(): Unit {
-        let data = Array<UInt8>(65535, repeat: 0)
-        let name = Array<UInt8>(16, repeat: 0)
-        let ctrl = Array<UInt8>(256, repeat: 0)
-        let iovArr = Array<IovecRec>(1, { _ => IovecRec() })
-        let msgArr = Array<MsgHdrRec>(1, { _ => MsgHdrRec() })
-        let hData = unsafe { acquireArrayRawData(data) }
-        let hName = unsafe { acquireArrayRawData(name) }
-        let hCtrl = unsafe { acquireArrayRawData(ctrl) }
-        let hIov = unsafe { acquireArrayRawData(iovArr) }
-        let hMsg = unsafe { acquireArrayRawData(msgArr) }
-        var iv = unsafe { hIov.pointer.read() }
-        iv.base = hData.pointer
-        iv.len = UIntNative(data.size)
-        unsafe { hIov.pointer.write(iv) }
-        while (true) {
-            lock.lock()
-            let alive = running
-            let curFd = fd
-            lock.unlock()
-            if (!alive || curFd < 0) {
-                break
-            }
-            var m = unsafe { hMsg.pointer.read() }
-            m.name = hName.pointer
-            m.namelen = UInt32(16)
-            m.iov = hIov.pointer
-            m.iovlen = UIntNative(1)
-            m.control = hCtrl.pointer
-            m.controllen = UIntNative(ctrl.size)
-            m.flags = 0
-            unsafe { hMsg.pointer.write(m) }
-            let n = unsafe { recvmsg(curFd, hMsg.pointer, 0) }
-            if (n <= 0) {
-                continue
-            }
-            let got = unsafe { hMsg.pointer.read() }
-            let clen = Int64(got.controllen)
-            let dstOpt = parseOrigDst(ctrl, clen)
-            if (dstOpt.isNone()) {
-                continue
-            }
-            let (dstIp, dstPort) = dstOpt.getOrThrow()
-            let clientIp = saIp(name)
-            let clientPort = saPort(name)
-            let _ = "${ipText(clientIp)}:${clientPort}"
-            let dstKey = "${ipText(dstIp)}:${dstPort}"
-            let size = Int64(n)
-            let payload = Array<Byte>(size, repeat: 0)
-            for (i in 0..size) {
-                payload[i] = data[i]
-            }
-            let clientSa = sockaddrV4(clientIp, clientPort)
-            let dIp = dstIp
-            let dPort = dstPort
-            let dKey = dstKey
-            let self = this
-            let reply = { b: Array<Byte> =>
-                let f = self.replyFd(dKey, dIp, dPort)
-                if (f < 0 || b.size == 0) {
-                    return
+        let dataSlab = LargeSlabPool.Borrow()
+        let meta = TinySlabPool.Borrow()
+        try {
+            let namePtr = meta.ptr
+            let ctrlPtr = unsafe { meta.ptr + 32 }
+            let iovPtr = unsafe { CPointer<IovecRec>(meta.ptr + 320) }
+            let msgPtr = unsafe { CPointer<MsgHdrRec>(meta.ptr + 352) }
+            var iv = IovecRec()
+            iv.base = dataSlab.ptr
+            iv.len = UIntNative(65535)
+            unsafe { iovPtr.write(iv) }
+            while (true) {
+                lock.lock()
+                let alive = running
+                let curFd = fd
+                if (!alive || curFd < 0) {
+                    lock.unlock()
+                    break
                 }
-                let hb = unsafe { acquireArrayRawData(b) }
-                let hsa = unsafe { acquireArrayRawData(clientSa) }
-                let _ = unsafe { sendto(f, hb.pointer, UIntNative(b.size),
-                    0, hsa.pointer, 16) }
-                unsafe {
-                    releaseArrayRawData(hsa)
-                    releaseArrayRawData(hb)
+                let slOpt = epSlot
+                var m = MsgHdrRec()
+                m.name = namePtr
+                m.namelen = UInt32(16)
+                m.iov = iovPtr
+                m.iovlen = UIntNative(1)
+                m.control = ctrlPtr
+                m.controllen = UIntNative(256)
+                m.flags = 0
+                unsafe { msgPtr.write(m) }
+                let gen = if (let Some(sl) <- slOpt) { sl.ReadGen() } else { Int64(0) }
+                let n = unsafe { recvmsg(curFd, msgPtr, msgDontWait) }
+                lock.unlock()
+                if (n < 0) {
+                    let eno = redirErrno()
+                    if (eno == errEINTR) {
+                        continue
+                    }
+                    if (eno == errEAGAIN) {
+                        if (let Some(sl) <- slOpt) {
+                            let werr = net.EpollWaitChange(sl, gen, false, 0)
+                            if (werr.isSome()) {
+                                break
+                            }
+                        } else {
+                            break
+                        }
+                        continue
+                    }
+                    continue
                 }
+                if (n <= 0) {
+                    continue
+                }
+                let got = unsafe { msgPtr.read() }
+                let clen = Int64(got.controllen)
+                let dstOpt = parseOrigDstRaw(ctrlPtr, clen)
+                if (dstOpt.isNone()) {
+                    continue
+                }
+                let (dstIp, dstPort) = dstOpt.getOrThrow()
+                let clientIp = saIpRaw(namePtr)
+                let clientPort = saPortRaw(namePtr)
+                let dstKey = "${ipText(dstIp)}:${dstPort}"
+                let size = Int64(n)
+                let payload = Array<Byte>(size, repeat: 0)
+                CopyRawToArray(dataSlab.ptr, payload, 0, size)
+                let clientSa = sockaddrV4(clientIp, clientPort)
+                let dIp = dstIp
+                let dPort = dstPort
+                let dKey = dstKey
+                let self = this
+                let reply = { b: Array<Byte> =>
+                    let f = self.replyFd(dKey, dIp, dPort)
+                    if (f < 0 || b.size == 0) {
+                        return
+                    }
+                    let bSmall = Int64(b.size) <= SmallSlabSize
+                    let bSlab = if (bSmall) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
+                    let t = TinySlabPool.Borrow()
+                    try {
+                        CopyArrayToRaw(b, 0, bSlab.ptr, Int64(b.size))
+                        var i: Int64 = 0
+                        while (i < 16) {
+                            if (i < clientSa.size) {
+                                unsafe { (t.ptr + i).write(UInt8(clientSa[i])) }
+                            } else {
+                                unsafe { (t.ptr + i).write(UInt8(0)) }
+                            }
+                            i += 1
+                        }
+                        let _ = unsafe { sendto(f, bSlab.ptr, UIntNative(b.size), 0, t.ptr, 16) }
+                    } finally {
+                        TinySlabPool.Release(t)
+                        if (bSmall) { SmallSlabPool.Release(bSlab) } else { LargeSlabPool.Release(bSlab) }
+                    }
+                }
+                let clientAddr = net.UDPAddr(netip.AddrFromSlice(clientIp).getOrThrow(), UInt16(clientPort))
+                let pkt = TproxyUdpPacket(payload, reply, clientAddr)
+                let md = constant.Metadata()
+                md.NetWork = constant.NetWork.UDP
+                md.Type = constant.Type.TPROXY
+                md.SetRemoteAddress(dstKey)
+                inbound.ApplyAdditions(md, this.additions)
+                inbound.ApplyAdditions(md, [inbound.WithSrcAddr(clientAddr)])
+                this.tunnel.HandleUDPPacket(pkt, md)
             }
-            let clientAddr = net.UDPAddr(netip.AddrFromSlice(clientIp).getOrThrow(), UInt16(clientPort))
-            let pkt = TproxyUdpPacket(payload, reply, clientAddr)
-            let md = constant.Metadata()
-            md.NetWork = constant.NetWork.UDP
-            md.Type = constant.Type.TPROXY
-            md.SetRemoteAddress(dstKey)
-            inbound.ApplyAdditions(md, this.additions)
-            inbound.ApplyAdditions(md, [inbound.WithSrcAddr(clientAddr)])
-            this.tunnel.HandleUDPPacket(pkt, md)
-        }
-        unsafe {
-            releaseArrayRawData(hMsg)
-            releaseArrayRawData(hIov)
-            releaseArrayRawData(hCtrl)
-            releaseArrayRawData(hName)
-            releaseArrayRawData(hData)
+        } finally {
+            TinySlabPool.Release(meta)
+            LargeSlabPool.Release(dataSlab)
         }
     }
 }
