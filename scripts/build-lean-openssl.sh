@@ -2,6 +2,16 @@
 # Build a lean OpenSSL 4.x (SONAME libcrypto.so.4 / libssl.so.4) without
 # zlib/brotli/zstd compression dependencies, in an isolated directory.
 #
+# Scope and caveats (verified against OpenSSL 4.0.0 sources; the Linux host
+# build still links the system OpenSSL 4.1.1 by default):
+#   - Removes the zlib/brotli/zstd dependency closure (5 shared libraries).
+#   - Optional runtime variant via LD_LIBRARY_PATH/rpath only; never overwrites
+#     system libraries and never commits .so files into this repository.
+#   - Cangjie's --disable-reflection is NOT enabled (on Cangjie 1.2.1 it empties
+#     TypeInfo metadata and breaks real YAML config parsing / boot).
+#   - Not a guaranteed RSS win: smaps_rollup differs between tmpfs and btrfs,
+#     and the rebuilt 4.0.0 library is larger than the system 4.1.1 on this host.
+#
 # Usage:
 #   OPENSSL_SRC=/path/to/openssl-4.x OUT_DIR=/tmp/mutsumi-lean-openssl \
 #     scripts/build-lean-openssl.sh

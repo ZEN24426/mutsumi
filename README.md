@@ -8,7 +8,7 @@
 
 - **静态库微内核**：9 个 `cjpm` 模块，依赖无环；本仓库不包含 `main()`，由宿主工程按 `path` 依赖接入。
 - **数据面/控制面分离**：`mutsumi_*` 提供传输、规则、DNS、TUN 与生命周期能力；`mortis_ctl` 提供配置解析、REST/WS 控制面、信号泵与 TProxy 配置面。
-- **规模**：当前 `modules/` 共 507 个 `.cj` 文件、134,046 行（含仓内测试）。
+- **规模**：当前 `modules/` 共 529 个 `.cj` 文件、142,306 行（含仓内测试）。
 
 | 模块 | 主要职责 |
 |---|---|
@@ -43,14 +43,15 @@ flock /tmp/cjpm-build.lock cjpm build
 flock /tmp/cjpm-build.lock cjpm test -j 4 --no-color --no-progress
 ```
 
-仓内单测当前为 **26 个用例 / 0 failed**（`cryptoRand` 与 EVP AEAD、Shadowsocks 密码族、QUIC AES 头保护与帧/令牌桶、`FdTun`、`EmbedController`、TUN/iptables 总闸、监听器异常对端回归），不访问外部网络、不占用固定端口。
+仓内单测当前为 **42 个用例 / 0 failed**（`cryptoRand` 与 EVP AEAD、Shadowsocks 密码族、QUIC AES 头保护与帧/令牌桶、`FdTun`、`EmbedController`、TUN/iptables 总闸、监听器异常对端回归），不访问外部网络、不占用固定端口。
 
 链接宿主可执行工程时还需要：
 
 - **QuicTLS bridge**：编译 `third_party/quictls/quic_tls_bridge.c` 并链接 `libquictlsbridge.so`；
-- **OpenSSL 运行时库**：Linux 下直链 `libssl` / `libcrypto`（本机实测 `-l:libssl.so.4 -l:libcrypto.so.4`），并在 `[target.x86_64-unknown-linux-gnu]` 配置 `link-option` 与 rpath / `LD_LIBRARY_PATH`；
-- **瘦身构建参数**：模块默认 `compile-option = "-O2 --lto=thin -s"`，`link-option` 带 `--gc-sections`；宿主可执行工程需同步使用相同的 `-O2 --lto=thin -s` 与 `--gc-sections`（Cangjie 1.2.1 中 `-Os/-Oz` 与 LTO 互斥）；
-- **lean OpenSSL**：`scripts/build-lean-openssl.sh` 可在隔离目录构建不带 zlib/brotli/zstd 的同 SONAME（`.so.4`）库，通过 `LD_LIBRARY_PATH`/rpath 接入，不覆盖系统库、不提交 `.so`。
+- **OpenSSL 运行时库**：Linux 宿主默认直链系统 OpenSSL 4.1.1 的 `libssl` / `libcrypto`（本机实测 `-l:libssl.so.4 -l:libcrypto.so.4`），并在 `[target.x86_64-unknown-linux-gnu]` 配置 `link-option` 与 rpath / `LD_LIBRARY_PATH`；
+- **瘦身构建参数**：模块默认 `compile-option = "-O2 --lto=thin -s"`，`link-option` 带 `--gc-sections`；宿主可执行工程需同步使用相同的 `-O2 --lto=thin -s` 与 `--gc-sections`（Cangjie 1.2.1 中 `-Os/-Oz` 与 LTO 互斥）。`.cjmetadata -22.71%` 来自 `thin LTO + --gc-sections`；**`--disable-reflection` 未启用**——在 Cangjie 1.2.1 下它会清空 `TypeInfo` 元数据，导致真实 YAML 配置解析字段全空、启动挂起；
+- **lean OpenSSL**：`scripts/build-lean-openssl.sh` 基于 OpenSSL 4.0.0 源码验证可移除 zlib/brotli/zstd 共 5 个压缩库依赖，在隔离目录构建同 SONAME（`.so.4`）库，通过 `LD_LIBRARY_PATH`/rpath 接入，不覆盖系统库、不提交 `.so`；Linux 宿主默认仍链接系统 OpenSSL 4.1.1，lean 产物不保证更低 RSS；
+- **端到端烟测**：`MIAOMENGCLI_BIN=<release miaomengcli> scripts/smoke-config-boot.sh` 用真实 YAML 配置启动，校验 http/socks5 环回请求、控制面鉴权与 `/rules`、以及 SIGTERM 优雅退出，避免仅靠单测空转的假绿。
 
 ## 运行方式
 
@@ -78,7 +79,7 @@ main(argv: Array<String>): Int64 {
 
 ## 性能基准（v1.0.0 vs mihomo v1.19.35）
 
-测试平台：AMD Ryzen Z1 Extreme（8C16T），Arch Linux，Linux `7.3.8-arch1-1`，`cjHeapSize=2gb`，全回路 `127.0.0.1`。绑核口径：入站侧 A = `4-7`，出站侧 B = `8-11`，压测客户端 C = `2-3,14-15`，靶机 T = `0-1,12-13`；TCP 每档 3 轮取中位。数据实读自 `/tmp/mm-bench/out-wave4-final/compare.md`（Wave4 即 v1.0.0）。
+测试平台：AMD Ryzen Z1 Extreme（8C16T），Arch Linux，Linux `7.3.8-arch1-1`，`cjHeapSize=2gb`，全回路 `127.0.0.1`。绑核口径：入站侧 A = `4-7`，出站侧 B = `8-11`，压测客户端 C = `2-3,14-15`，靶机 T = `0-1,12-13`；TCP 每档 3 轮取中位。数据实读自 `/tmp/mm-bench/out-wave4-final/compare.md`（Wave4 即 v1.0.0）。空载内存（`smaps_rollup`）受文件系统影响：`/tmp`（tmpfs）的文件映射页计入 `Pss_Shmem`/`Private_Dirty`，`/home`（btrfs）计入 `Pss_File`，两种口径需分别记录、不可混用。
 
 ### TCP 吞吐（MB/s）
 
