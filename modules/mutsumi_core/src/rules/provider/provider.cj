@@ -9,13 +9,15 @@ package mutsumi_core.rules.provider
 // 3. MarshalJSON（RESTFUL API）暂不实现（api 层未移植）。
 
 import std.collection.{ArrayList, HashMap}
-import std.sync.AtomicReference
+import std.sync.{AtomicInt64, AtomicReference, Mutex}
 import std.time.DateTime
 
 import mutsumi_base.common.io
+import mutsumi_base.common.mmap.MMapRegion
 import mutsumi_schema.common.json
 import mutsumi_schema.common.yaml
 import mutsumi_core.component.resource.Fetcher
+import mutsumi_core.rules.mrule.{RegionBacked, TryLoadOrBuildImage}
 import mutsumi_contract.constant
 import mutsumi_contract.constant.provider as P
 import mutsumi_core.rules.common
@@ -70,22 +72,113 @@ public let MrsMagicBytes: Array<Byte> = [b'M', b'R', b'S', 0x01]
 // 约束是 `T <: Object`，接口值不能直接作实参——实测 AtomicReference<RuleStrategy>、
 // AtomicOptionReference<RuleStrategy>、AtomicReference<Any> 三种写法都被编译器拒掉
 // （`'Interface-...' is not a subtype of 'Class-Object'`）。
+private let NodeRefMask: Int64 = (Int64(1) << 62) - 1
+private let NodeRetiredBit: Int64 = Int64(1) << 62
+
 class StrategyNode {
     let v: RuleStrategy
+    private let regionOpt: Option<MMapRegion>
+    private let state: AtomicInt64 = AtomicInt64(1)
+    private let finalized: AtomicInt64 = AtomicInt64(0)
 
     init(v: RuleStrategy) {
         this.v = v
+        var r: Option<MMapRegion> = None
+        if (v is RegionBacked) {
+            r = (v as RegionBacked).getOrThrow().ImageRegion()
+        }
+        this.regionOpt = r
+    }
+
+    func TryPin(): Bool {
+        while (true) {
+            let cur = state.load()
+            if ((cur & NodeRetiredBit) != 0) {
+                return false
+            }
+            if (state.compareAndSwap(cur, cur + 1)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func Unpin(): Unit {
+        while (true) {
+            let cur = state.load()
+            if ((cur & NodeRefMask) == 0) {
+                return
+            }
+            let next = cur - 1
+            if (state.compareAndSwap(cur, next)) {
+                if ((next & NodeRetiredBit) != 0 && (next & NodeRefMask) == 0) {
+                    finalize()
+                }
+                return
+            }
+        }
+        return
+    }
+
+    func RetireOwner(): Unit {
+        while (true) {
+            let cur = state.load()
+            if ((cur & NodeRetiredBit) != 0) {
+                return
+            }
+            let next = (cur | NodeRetiredBit) - 1
+            if (state.compareAndSwap(cur, next)) {
+                if ((next & NodeRefMask) == 0) {
+                    finalize()
+                }
+                return
+            }
+        }
+        return
+    }
+
+    private func finalize(): Unit {
+        if (!finalized.compareAndSwap(0, 1)) {
+            return
+        }
+        if (let Some(r) <- regionOpt) {
+            r.Retire()
+        }
     }
 }
 
-// StrategyHolder：onUpdate 回调中可变策略的持有者（绕开闭包捕获 this 字段限制）。
-// 重构 Step2-③（任务 #81）：原先是裸 `var v: RuleStrategy`——写侧在 fetcher 线程
-// （init 的 payload 分支与 onUpdate 回调），读侧在数据面（Count/Match/Strategy），
-// 跨线程却零同步：既可能读到半构造的策略对象，也可能被合法地把旧值缓存在寄存器里
-// 永远看不到刷新。改成「不可变节点 + 原子指针」后，单次读必得到一个构造完整的节点，
-// 且换指针本身是原子的（AtomicReference.load/store，实测 load 返回 T 而非 Option）。
+class EmptyRuleStrategy <: RuleStrategy {
+    private let behaviorV: P.RuleBehavior
+
+    init(behavior: P.RuleBehavior) {
+        this.behaviorV = behavior
+    }
+
+    public func Behavior(): P.RuleBehavior {
+        return behaviorV
+    }
+
+    public func Match(_: constant.Metadata, _: constant.RuleMatchHelper): Bool {
+        return false
+    }
+
+    public func Count(): Int64 {
+        return 0
+    }
+
+    public func Reset(): Unit {
+    }
+
+    public func Insert(_: String): Unit {
+    }
+
+    public func FinishInsert(): Unit {
+    }
+}
+
 class StrategyHolder {
     private let ref: AtomicReference<StrategyNode>
+    private let writeMu: Mutex = Mutex()
 
     init(v: RuleStrategy) {
         this.ref = AtomicReference<StrategyNode>(StrategyNode(v))
@@ -95,8 +188,40 @@ class StrategyHolder {
         return ref.load().v
     }
 
+    func withCurrent<T>(f: (RuleStrategy) -> T): T {
+        while (true) {
+            let node = ref.load()
+            if (node.TryPin()) {
+                try {
+                    return f(node.v)
+                } finally {
+                    node.Unpin()
+                }
+            }
+        }
+        throw IllegalStateException("unreachable strategy holder loop")
+    }
+
     func set(v: RuleStrategy): Unit {
-        ref.store(StrategyNode(v))
+        writeMu.lock()
+        try {
+            let old = ref.load()
+            ref.store(StrategyNode(v))
+            old.RetireOwner()
+        } finally {
+            writeMu.unlock()
+        }
+    }
+
+    func retireCurrent(behavior: P.RuleBehavior): Unit {
+        writeMu.lock()
+        try {
+            let old = ref.load()
+            ref.store(StrategyNode(EmptyRuleStrategy(behavior)))
+            old.RetireOwner()
+        } finally {
+            writeMu.unlock()
+        }
     }
 }
 
@@ -128,7 +253,17 @@ public class RuleSetProvider <: P.RuleProvider {
         let selfHolder = SelfHolder()
         this.fetcherV = Fetcher<RuleStrategy>(name, interval, vehicle, None,
             { buf: Array<Byte> =>
-                RulesParse(buf, NewStrategy(behavior, parse), format)
+                match (TryLoadOrBuildImage(name, behavior, format, vehicle, buf)) {
+                    case Some(img) =>
+                        if (behavior == P.RuleBehavior.Domain) {
+                            let ds: RuleStrategy = DomainImageStrategy(img)
+                            return ds
+                        }
+                        let ips: RuleStrategy = IPCidrImageStrategy(img)
+                        return ips
+                    case None =>
+                        return RulesParse(buf, NewStrategy(behavior, parse), format)
+                }
             },
             { strategy: RuleStrategy =>
                 holderLocal.set(strategy)
@@ -159,11 +294,11 @@ public class RuleSetProvider <: P.RuleProvider {
     }
 
     public func Count(): Int64 {
-        return holder.get().Count()
+        return holder.withCurrent<Int64>({ s: RuleStrategy => s.Count() })
     }
 
     public func Match(metadata: constant.Metadata, helper: constant.RuleMatchHelper): Bool {
-        return holder.get().Match(metadata, helper)
+        return holder.withCurrent<Bool>({ s: RuleStrategy => s.Match(metadata, helper) })
     }
 
     public func Strategy(): Any {
@@ -197,6 +332,8 @@ public class RuleSetProvider <: P.RuleProvider {
 
     public func Close(): Unit {
         fetcherV.Close()
+        fetcherV.AwaitStopped()
+        holder.retireCurrent(behaviorV)
     }
 
     public func Closed(): Bool {

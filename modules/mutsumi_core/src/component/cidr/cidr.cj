@@ -29,15 +29,25 @@ public class IpCidrSet <: constant.IpMatcher {
         if (!r.IsValid()) {
             return Some(IllegalArgumentException("not valid ipcidr range: ${ipCidr}"))
         }
+        materializeLocked()
         rr.add(r)
-        cachedSet = None
         return None
     }
 
     // AddRange 供二进制读入路径（ReadIpCidrSet）添加原始区间；Go 侧无对应导出面。
     public func AddRange(r: IPRange): Unit {
+        materializeLocked()
         rr.add(r)
-        cachedSet = None
+    }
+
+    // Merge 后只保留归一化 IPSet 一份常驻；继续 Add 时再按需回填。
+    private func materializeLocked(): Unit {
+        if (let Some(s) <- cachedSet) {
+            for (r in s.Ranges()) {
+                rr.add(r)
+            }
+            cachedSet = None
+        }
     }
 
     public func IsContainForString(ipString: String): Bool {
@@ -71,27 +81,33 @@ public class IpCidrSet <: constant.IpMatcher {
 
     // Merge 归一化（排序 + 合并重叠/相邻）并缓存二分查询集合。
     public func Merge(): Option<Exception> {
+        if (cachedSet.isSome()) {
+            return None
+        }
         let builder = IPSetBuilder()
         for (r in rr) {
             builder.AddRange(r)
         }
         let s = builder.Build()
         cachedSet = Some(s)
-        let normalized = ArrayList<IPRange>()
-        for (r in s.Ranges()) {
-            normalized.add(r)
-        }
-        rr = normalized
+        rr = ArrayList<IPRange>()
         return None
     }
 
     public func IsEmpty(): Bool {
+        if (let Some(s) <- cachedSet) {
+            return s.IsEmpty()
+        }
         return rr.size == 0
     }
 
     // Foreach 遍历集合覆盖的所有前缀；f 返回 false 提前终止。
     public func Foreach(f: (Prefix) -> Bool): Unit {
-        for (r in rr) {
+        let ranges: Array<IPRange> = match (cachedSet) {
+            case Some(s) => s.Ranges()
+            case None => rr.toArray()
+        }
+        for (r in ranges) {
             for (p in r.Prefixes()) {
                 if (!f(p)) {
                     return
@@ -102,24 +118,29 @@ public class IpCidrSet <: constant.IpMatcher {
 
     // Ranges 暴露底层区间（Mrs 写入/调试用）。
     public func Ranges(): Array<IPRange> {
+        match (cachedSet) {
+            case Some(s) => return s.Ranges()
+            case None => return rr.toArray()
+        }
         return rr.toArray()
     }
 
     // === 二进制序列化（mrs）===
 
     public func WriteBin(w: Writer): Option<Exception> {
+        let ranges: Array<IPRange> = Ranges()
         // version
         let e0 = w.Write([1], 0, 1)
         if (e0[1].isSome()) {
             return e0[1]
         }
         // rr 数量
-        let cnt = putInt64be(rr.size)
+        let cnt = putInt64be(ranges.size)
         let e1 = w.Write(cnt, 0, 8)
         if (e1[1].isSome()) {
             return e1[1]
         }
-        for (r in rr) {
+        for (r in ranges) {
             let f = r.From().As16()
             let e2 = w.Write(f, 0, 16)
             if (e2[1].isSome()) {

@@ -13,7 +13,7 @@ package mutsumi_core.component.resource
 
 import std.collection.HashMap
 import std.fs
-import std.sync.Mutex
+import std.sync.{AtomicInt64, Mutex}
 import std.time.DateTime
 
 import mutsumi_base.common.context.{Context, Background, WithCancel, CancelContext}
@@ -186,6 +186,8 @@ public class Fetcher<V> {
     private let onUpdateV: Option<(V) -> Unit>
     private let loadBufMutex: Mutex = Mutex()
     private var backoffV: Backoff
+    private let loopStartedFlag = AtomicInt64(0)
+    private let stoppedFlag = AtomicInt64(0)
 
     public init(name: String, interval: Duration, vehicle: P.Vehicle, bundleFile: Option<BundleFile>,
         parser: Parser<V>, onUpdate: (V) -> Unit) {
@@ -289,6 +291,22 @@ public class Fetcher<V> {
         ctxCancel()
     }
 
+    // AwaitStopped 等待拉取纤程真正退出；未启动循环视为已停。
+    public func AwaitStopped(): Bool {
+        if (loopStartedFlag.load() == 0) {
+            return true
+        }
+        var waited: Int64 = 0
+        while (stoppedFlag.load() == 0) {
+            if (waited >= 3000) {
+                return false
+            }
+            sleep(Duration.millisecond * 5)
+            waited += 5
+        }
+        return true
+    }
+
     // Closed：只读探针，供 Provider.Closed() 转发（任务 #114）。语义同 HealthCheck.closed——
     // true 表示 pullLoop 已被请求终止（它在下一轮 ctx.Done() 检查时退出），不等于"纤程已回收"。
     public func Closed(): Bool {
@@ -339,36 +357,55 @@ public class Fetcher<V> {
             Debugln("[Provider] ${nameV}: file vehicle auto-reload disabled (fswatch unavailable)")
             return
         }
-        if (intervalV > Duration.Zero) {
+        if (intervalV > Duration.Zero && !ctx.Done()) {
             let fetcher = this
+            loopStartedFlag.store(1)
             spawn {
                 fetcher.pullLoop(forceUpdate)
             }
         }
     }
 
-    private func pullLoop(forceUpdate: Bool): Unit {
-        if (forceUpdate) {
-            Warnln("[Provider] ${nameV} not updated for a long time, force refresh")
-            updateWithLog()
+    private func sleepInterruptible(d: Duration): Unit {
+        var rem = d
+        let step = Duration.millisecond * 50
+        while (rem > Duration.Zero && !ctx.Done()) {
+            let cur = if (rem > step) {
+                step
+            } else {
+                rem
+            }
+            sleep(cur)
+            rem = rem - cur
         }
-        while (!ctx.Done()) {
-            var iv = intervalV
-            let attempt = backoffV.Attempt()
-            if (attempt > 0.0) {
-                let d = backoffV.forAttempt(attempt)
-                if (d < iv) {
-                    iv = d
+    }
+
+    private func pullLoop(forceUpdate: Bool): Unit {
+        try {
+            if (forceUpdate) {
+                Warnln("[Provider] ${nameV} not updated for a long time, force refresh")
+                updateWithLog()
+            }
+            while (!ctx.Done()) {
+                var iv = intervalV
+                let attempt = backoffV.Attempt()
+                if (attempt > 0.0) {
+                    let d = backoffV.forAttempt(attempt)
+                    if (d < iv) {
+                        iv = d
+                    }
                 }
+                if (iv < Duration.millisecond * 100) {
+                    iv = Duration.millisecond * 100
+                }
+                sleepInterruptible(iv)
+                if (ctx.Done()) {
+                    return
+                }
+                updateWithLog()
             }
-            if (iv < Duration.millisecond * 100) {
-                iv = Duration.millisecond * 100
-            }
-            sleep(iv)
-            if (ctx.Done()) {
-                return
-            }
-            updateWithLog()
+        } finally {
+            stoppedFlag.store(1)
         }
     }
 

@@ -41,19 +41,21 @@ public class DomainSet {
         }
         // 非 ASCII 键归一化：集合以 rune 反转构建，仅 ASCII 时与字节反转一致。
         // 归一化为 ToLower(Reverse(key)) 再字节反转，使 revLowerAt 读到不变。
-        var kb = key.toArray()
+        // ASCII 热路径直接按 String 字节索引读取，不再分配 key.toArray()。
+        let keyLen = key.size
         var hasNonAscii = false
-        for (i in 0..kb.size) {
-            if (kb[i] >= 0x80) {
+        for (i in 0..keyLen) {
+            if (key[i] >= 0x80) {
                 hasNonAscii = true
                 break
             }
         }
+        var kbOpt: Option<Array<Byte>> = None
         if (hasNonAscii) {
             let lowered = utils.Reverse(key).toLower()
-            kb = byteReverseBytes(lowered.toArray())
+            kbOpt = Some(byteReverseBytes(lowered.toArray()))
         }
-        let keyLen = kb.size
+        let useStr = !hasNonAscii
         var nodeId: Int64 = 0
         var bmIdx: Int64 = 0
         let stack = ArrayList<(Int64, Int64)>() // (bmIdx, index)
@@ -62,7 +64,11 @@ public class DomainSet {
             var restart = true
             while (restart) {
                 restart = false
-                let c = revLowerAt(kb, i)
+                let c = if (useStr) {
+                    revLowerAtStr(key, i)
+                } else {
+                    revLowerAt(kbOpt.getOrThrow(), i)
+                }
                 // 标签扫描：对齐 Go `for ; ; bmIdx++`
                 while (true) {
                     if (getBit(labelBitmap, bmIdx) != 0) {
@@ -74,7 +80,15 @@ public class DomainSet {
                             // 回退 wildcard，找下一节点
                             let nextNodeId = countZeros(labelBitmap, ranks, cur[0] + 1)
                             var j = cur[1]
-                            while (j < keyLen && revLowerAt(kb, j) != DOMAIN_STEP_BYTE) {
+                            while (j < keyLen) {
+                                let cj = if (useStr) {
+                                    revLowerAtStr(key, j)
+                                } else {
+                                    revLowerAt(kbOpt.getOrThrow(), j)
+                                }
+                                if (cj == DOMAIN_STEP_BYTE) {
+                                    break
+                                }
                                 j += 1
                             }
                             if (j == keyLen) {
@@ -313,6 +327,14 @@ func buildDomainSet(keysIn: Array<String>, onTerminal: Option<(String) -> Unit>)
 // 让 Has 无需物化反转 key 即可回向遍历。
 func revLowerAt(kb: Array<Byte>, i: Int64): Byte {
     var c = kb[kb.size - 1 - i]
+    if (c >= 65 && c <= 90) {
+        c = c + 32
+    }
+    return c
+}
+
+func revLowerAtStr(key: String, i: Int64): Byte {
+    var c = key[key.size - 1 - i]
     if (c >= 65 && c <= 90) {
         c = c + 32
     }

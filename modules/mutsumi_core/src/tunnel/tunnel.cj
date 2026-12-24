@@ -24,6 +24,7 @@ import std.sync.{Mutex, AtomicReference, Condition}
 
 import mutsumi_base.common.atomic
 import mutsumi_base.common.context
+import mutsumi_base.common.mmap.MRuleRegistry
 import mutsumi_base.common.net
 import mutsumi_base.common.netip
 import mutsumi_base.common.utils
@@ -448,6 +449,15 @@ public func UpdateRules(newRules: Array<constant.Rule>, newSubRule: HashMap<Stri
     publishSnapshot(snap)
 }
 
+// ClearRuleProviders 仅清空规则 provider 表（停止路径用，不重置规则/其它 globals）。
+public func ClearRuleProviders(): Unit {
+    configMux.lock()
+    state.ruleProviders = HashMap<String, P.RuleProvider>()
+    let snap = snapNowLocked(state)
+    configMux.unlock()
+    publishSnapshot(snap)
+}
+
 func ProxiesFn(): HashMap<String, constant.Proxy> {
     return currentSnapshot().proxiesMap()
 }
@@ -645,6 +655,15 @@ func baseName(p: String): String {
 // 查表 + matchRules 里 scanOnce 每轮一次），Rematch 重扫还会把取锁次数乘上轮数。
 // 一致性收益顺带：一次选路不会跨代（旧路径中途 reload 会让 mode 与 proxies 来自不同代）。
 public func ResolveMetadata(metadata: constant.Metadata): (Option<constant.Proxy>, Option<constant.Rule>, Option<Exception>) {
+    let pinned = MRuleRegistry.PinAll()
+    try {
+        return resolveMetadataInner(metadata)
+    } finally {
+        MRuleRegistry.UnpinAll(pinned)
+    }
+}
+
+func resolveMetadataInner(metadata: constant.Metadata): (Option<constant.Proxy>, Option<constant.Rule>, Option<Exception>) {
     let snap = currentSnapshot()
     if (metadata.SpecialProxy != "") {
         let pOpt = snap.lookupProxy(metadata.SpecialProxy)

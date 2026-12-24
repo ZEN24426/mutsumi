@@ -44,6 +44,15 @@ public struct Addr <: Equatable<Addr> & Hashable & Comparable<Addr> & ToString {
         return zone
     }
 
+    // 零分配读取内部 128 位表示：v4 值为 RawLo() 低 32 位；v6/4in6 为 (RawHi, RawLo)。
+    public func RawHi(): UInt64 {
+        return hi
+    }
+
+    public func RawLo(): UInt64 {
+        return lo
+    }
+
     public func BitLen(): Int64 {
         if (z == 4) {
             return 32

@@ -204,6 +204,7 @@ public class PathHelper {
     private var configFile: String
     private let allowUnsafePath: Bool
     private let safePaths: Array<String>
+    private var ruleCacheDir: String = ""
 
     init(homeDir: String, configFile: String, allowUnsafePath: Bool, safePaths: Array<String>) {
         this.homeDir = homeDir
@@ -270,6 +271,22 @@ public class PathHelper {
         let hash = utils.MakeHash(name.toArray())
         let filename = hash.toString()
         return pathJoin(pathJoin(homeDir, prefix), filename)
+    }
+
+    public func SetRuleCacheDir(dir: String): Unit {
+        ruleCacheDir = dir
+    }
+
+    public func RuleCacheDir(): String {
+        if (ruleCacheDir.size > 0) {
+            return trimTrailingSlash(ruleCacheDir)
+        }
+        return pathJoin(homeDir, "mrule")
+    }
+
+    public func RuleCachePath(identity: String): String {
+        let filename = utils.MakeHash(identity.toArray()).toString()
+        return pathJoin(RuleCacheDir(), filename)
     }
 
     // sortedHomeFileNames：homeDir 下非目录条目名，按上游 os.ReadDir 的语义升序返回
