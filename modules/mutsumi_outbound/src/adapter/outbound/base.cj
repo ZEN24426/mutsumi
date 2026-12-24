@@ -14,6 +14,7 @@ package mutsumi_outbound.adapter.outbound
 
 import std.collection.ArrayList
 
+import mutsumi_base.common.pool.RawSlab
 import mutsumi_base.common.buf
 import mutsumi_base.common.context
 import mutsumi_schema.common.json
@@ -292,14 +293,17 @@ public class BasicOption {
 
 // ==== conn / packetConn 包装（对照 base.go 末段）====
 
-class conn <: constant.Conn {
+class conn <: constant.Conn & net.SlabConn & net.WriteCloser {
     private let ext: net.ExtendedConn
+    // 本层只做目的地址/链路归属的记录，字节纯透传，故可直通堆外快路径。
+    private let slabInner: Option<net.SlabConn>
     private let chainV: constant.Chain
     private let pdChainV: constant.Chain
     private let adapterAddr: String
 
     init(c: net.Conn, a: constant.ProxyAdapter) {
         this.ext = net.NewExtendedConn(c)
+        this.slabInner = net.SlabChain(c)
         this.chainV = constant.Chain()
         this.pdChainV = constant.Chain()
         this.adapterAddr = a.Addr()
@@ -373,8 +377,62 @@ class conn <: constant.Conn {
         ext.SetWriteDeadline(t)
     }
 
+    public func CloseWrite(): Unit {
+        match (ext as net.WriteCloser) {
+            case Some(w) =>
+                w.CloseWrite()
+            case None =>
+                Close()
+        }
+    }
+
     public func Upstream(): Any {
         return ext
+    }
+
+    public func ReadSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        match (slabInner) {
+            case Some(s) =>
+                return s.ReadSlab(slab)
+            case None =>
+                return (0, Some(Exception("outbound: conn is not slab capable")))
+        }
+    }
+
+    public func WriteSlab(slab: RawSlab, length: Int64): Option<Exception> {
+        match (slabInner) {
+            case Some(s) =>
+                return s.WriteSlab(slab, length)
+            case None =>
+                return Some(Exception("outbound: conn is not slab capable"))
+        }
+    }
+
+    public func PendingSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        match (slabInner) {
+            case Some(s) =>
+                return s.PendingSlab(slab)
+            case None =>
+                return (0, None)
+        }
+    }
+
+    public func OnSpliced(n: Int64, asRead: Bool): Unit {
+        match (slabInner) {
+            case Some(s) =>
+                s.OnSpliced(n, asRead)
+            case None =>
+                let _ = 1
+        }
+    }
+
+    public func NativePeer(): Option<net.NativeTcpConn> {
+        match (slabInner) {
+            case Some(s) =>
+                return s.NativePeer()
+            case None =>
+                return None
+        }
     }
 
     public func ReaderReplaceable(): Bool {

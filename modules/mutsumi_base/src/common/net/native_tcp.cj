@@ -7,9 +7,10 @@ package mutsumi_base.common.net
 //     不调用任何运行时 fd 等待原语，也不 sleep 轮询；
 //   - fd 注册/关闭各一次 epoll_ctl（edge-triggered），关闭先 EPOLL_CTL_DEL、
 //     置 closed、递增 gen 并 notifyAll，再 close(fd)；
-//   - 读写暂存全部走堆外 RawSlab（pool.DefaultRawSlabPool），兼容接口
-//     Read/Write(Array<Byte>) 只做指针逐字节拷贝，绝不触碰托管数组裸指针，
-//     绕开 std.net 的移动 GC 崩溃；
+//   - 读写暂存全部走堆外 RawSlab（中继用分片池 pool.RelaySlabPool），兼容接口
+//     Read/Write(Array<Byte>) 只做 pool.CopyRaw* 的 8 字节宽拷贝，绝不触碰托管
+//     数组裸指针（那是 std.net 移动 GC 崩溃源），绕开 acquireArrayRawData；
+//   - ReadRaw/WriteRaw 直接吃 CPointer<UInt8>，供中继与协议层零托管中转搬运；
 //   - deadline 变更经槽位 WakeAll（递增 gen + notifyAll）唤醒等待者重算超时。
 //
 // 平台隔离：本文件只用 Linux libc 稳定的 POSIX 接口，常量取 asm-generic 值
@@ -20,7 +21,7 @@ import std.sync.Mutex
 import std.time.DateTime
 
 import mutsumi_base.common.netip
-import mutsumi_base.common.pool.{RawSlab, DefaultRawSlabPool}
+import mutsumi_base.common.pool.{RawSlab, DefaultRawSlabPool, RelaySlabPool, CopyArrayToRaw, CopyRawToArray}
 
 // ---------------------------------------------------------------------------
 // libc / 运行时 FFI
@@ -486,7 +487,7 @@ public func NtcEnableTransparent(fd: Int32): Unit {
 // NativeTcpConn <: Conn & WriteCloser
 // ---------------------------------------------------------------------------
 
-public class NativeTcpConn <: Conn & WriteCloser {
+public class NativeTcpConn <: Conn & WriteCloser & SlabConn {
     private var fd: Int32
     private let slot: EpollSlot
     private let localAddr: UDPAddr
@@ -512,7 +513,7 @@ public class NativeTcpConn <: Conn & WriteCloser {
         return v
     }
 
-    private func readOnce(slab: RawSlab, want: Int64): (Int64, Option<Exception>) {
+    private func readAt(ptr: CPointer<UInt8>, want: Int64): (Int64, Option<Exception>) {
         if (want <= 0) {
             return (0, None)
         }
@@ -525,7 +526,7 @@ public class NativeTcpConn <: Conn & WriteCloser {
             let fdNow = fd
             let gen = slot.ReadGen()
             let dl = readDeadlineMs
-            let rc = unsafe { recv(fdNow, slab.ptr, UIntNative(want), 0) }
+            let rc = unsafe { recv(fdNow, ptr, UIntNative(want), 0) }
             let eno = if (rc < 0) { ntcErrno() } else { Int32(0) }
             stateMu.unlock()
             if (rc > 0) {
@@ -555,7 +556,7 @@ public class NativeTcpConn <: Conn & WriteCloser {
         return (0, None)
     }
 
-    private func writeAll(slab: RawSlab, length: Int64): (Int64, Option<Exception>) {
+    private func writeAll(ptr: CPointer<UInt8>, length: Int64): (Int64, Option<Exception>) {
         if (length <= 0) {
             return (0, None)
         }
@@ -570,7 +571,7 @@ public class NativeTcpConn <: Conn & WriteCloser {
             let gen = slot.WriteGen()
             let dl = writeDeadlineMs
             let rc = unsafe {
-                send(fdNow, slab.ptr + sent, UIntNative(length - sent), ntcMsgNosignal)
+                send(fdNow, ptr + sent, UIntNative(length - sent), ntcMsgNosignal)
             }
             let eno = if (rc < 0) { ntcErrno() } else { Int32(0) }
             stateMu.unlock()
@@ -609,7 +610,7 @@ public class NativeTcpConn <: Conn & WriteCloser {
     public func ReadSlab(slab: RawSlab): (Int64, Option<Exception>) {
         readMu.lock()
         try {
-            return readOnce(slab, slab.size)
+            return readAt(slab.ptr, slab.size)
         } finally {
             readMu.unlock()
         }
@@ -621,7 +622,7 @@ public class NativeTcpConn <: Conn & WriteCloser {
         }
         writeMu.lock()
         try {
-            let (n, err) = writeAll(slab, length)
+            let (n, err) = writeAll(slab.ptr, length)
             if (err.isSome()) {
                 return err
             }
@@ -634,6 +635,194 @@ public class NativeTcpConn <: Conn & WriteCloser {
         }
     }
 
+    // 堆外直读：把至多 maxLen 字节收进 ptr 指向的堆外缓冲区。
+    // ptr 必须是调用方持有、且在返回前不被 GC 移动/释放的堆外地址
+    // （本仓唯一来源是 RawSlab.ptr，见 pool/slab.cj）。
+    // 返回实际读取字节数；EOF 以 Some(EOFException) 表达，与 Read 一致。
+    public func ReadRaw(ptr: CPointer<UInt8>, maxLen: Int64): (Int64, Option<Exception>) {
+        if (maxLen <= 0) {
+            return (0, Some(Exception("native tcp: invalid raw read length ${maxLen}")))
+        }
+        readMu.lock()
+        try {
+            return readAt(ptr, maxLen)
+        } finally {
+            readMu.unlock()
+        }
+    }
+
+    // 堆外直写：把 len 字节全部发出（内部按 EAGAIN 挂 epoll 续传），
+    // 只在整段完成或出错时返回，短写视为错误。
+    public func WriteRaw(ptr: CPointer<UInt8>, len: Int64): Option<Exception> {
+        if (len < 0) {
+            return Some(Exception("native tcp: invalid raw write length ${len}"))
+        }
+        writeMu.lock()
+        try {
+            let (n, err) = writeAll(ptr, len)
+            if (err.isSome()) {
+                return err
+            }
+            if (n != len) {
+                return Some(Exception("native tcp: short raw write ${n}/${len}"))
+            }
+            return None
+        } finally {
+            writeMu.unlock()
+        }
+    }
+
+    // splice 零拷贝搬运：本 conn -> 堆外管道 -> dst，字节全程不进用户态内存，
+    // 也不产生托管对象。等待仍然复用本文件已验证的 epoll 协议（读侧等 src 可读、
+    // 排空侧等 dst 可写），绝不在 OS 线程上阻塞、绝不 sleep 轮询。
+    //
+    // 返回 (字节数, 错误, handled)。handled == false 表示前提不成立且**一个字节
+    // 都没动**（池已满、splice 不被支持等），调用方必须原样回退堆外 slab 路径。
+    public func SpliceInto(dst: NativeTcpConn): (Int64, Option<Exception>, Bool) {
+        // splice 没有 MSG_NOSIGNAL：对端已关时内核投 SIGPIPE，而本进程对 SIGPIPE
+        // 是默认动作（终止进程）。这一步是硬前提，失败就不启用 splice。
+        if (!SpliceIgnoreSigpipe()) {
+            return (0, None, false)
+        }
+        let pOpt = SplicePipes.Take()
+        if (pOpt.isNone()) {
+            return (0, None, false)
+        }
+        let p = pOpt.getOrThrow()
+        var total: Int64 = 0
+        var touched = false
+        var eof = false
+        var retErr: Option<Exception> = None
+        try {
+            while (true) {
+                // 1) 先把管内残留整段压给 dst：只要 inPipe > 0 就不许留着回池
+                var stop = false
+                while (p.inPipe > 0) {
+                    dst.stateMu.lock()
+                    if (dst.closed || dst.fd < 0) {
+                        dst.stateMu.unlock()
+                        p.dirty = true
+                        retErr = Some(ErrClosedException())
+                        stop = true
+                        break
+                    }
+                    let dfd = dst.fd
+                    let dgen = dst.slot.WriteGen()
+                    let ddl = dst.writeDeadlineMs
+                    let m = unsafe {
+                        splice(p.r, CPointer<Int64>(), dfd, CPointer<Int64>(),
+                            UIntNative(p.inPipe), spFlagMove | spFlagNonblock)
+                    }
+                    let me = if (m < 0) { ntcErrno() } else { Int32(0) }
+                    dst.stateMu.unlock()
+                    if (m > 0) {
+                        p.inPipe -= Int64(m)
+                        total += Int64(m)
+                        continue
+                    }
+                    if (me == ntcEINTR) {
+                        continue
+                    }
+                    if (me == ntcEAGAIN) {
+                        let werr = EpollWaitChange(dst.slot, dgen, true, ddl)
+                        if (werr.isSome()) {
+                            retErr = werr
+                            stop = true
+                            break
+                        }
+                        continue
+                    }
+                    p.dirty = true
+                    if (me == ntcEBADF || me == ntcENOTCONN) {
+                        retErr = Some(ErrClosedException())
+                    } else {
+                        retErr = Some(Exception("native tcp: splice drain failed errno=${me}"))
+                    }
+                    stop = true
+                }
+                if (stop || eof) {
+                    break
+                }
+                // 2) 从 src 灌一批进管道（与 readAt 同序：gen 与 syscall 同处锁内）
+                stateMu.lock()
+                if (closed || fd < 0) {
+                    stateMu.unlock()
+                    p.dirty = true
+                    retErr = Some(ErrClosedException())
+                    break
+                }
+                let sfd = fd
+                let sgen = slot.ReadGen()
+                let sdl = readDeadlineMs
+                let n = unsafe {
+                    splice(sfd, CPointer<Int64>(), p.w, CPointer<Int64>(),
+                        UIntNative(spChunk), spFlagMove | spFlagNonblock)
+                }
+                let ne = if (n < 0) { ntcErrno() } else { Int32(0) }
+                stateMu.unlock()
+                if (n > 0) {
+                    p.inPipe += Int64(n)
+                    touched = true
+                    continue
+                }
+                if (n == 0) {
+                    // 对端 FIN：数据面到此为止，管内存量由下一轮步骤 1 排空
+                    eof = true
+                    continue
+                }
+                if (ne == ntcEINTR) {
+                    continue
+                }
+                if (ne == ntcEAGAIN) {
+                    if (p.inPipe > 0) {
+                        // 管道满：先排空再灌，避免在"等可读"上空转
+                        continue
+                    }
+                    let werr = EpollWaitChange(slot, sgen, false, sdl)
+                    if (werr.isSome()) {
+                        retErr = werr
+                        break
+                    }
+                    continue
+                }
+                p.dirty = true
+                if (ne == ntcEBADF || ne == ntcENOTCONN) {
+                    retErr = Some(ErrClosedException())
+                } else {
+                    retErr = Some(Exception("native tcp: splice feed failed errno=${ne}"))
+                }
+                break
+            }
+            // 干净收尾：eof 时管内已排空，半关闭交给上层 Relay 的 closeWrite，
+            // 这里只报告结果，不碰任何一侧的 fd。
+            if (retErr.isNone()) {
+                return (total, None, true)
+            }
+            if (!touched && p.inPipe == 0) {
+                // 一字节未动 ⇒ 可以安全回退，且不算错误
+                return (0, None, false)
+            }
+            return (total, retErr, true)
+        } finally {
+            SplicePipes.Put(p)
+        }
+    }
+
+    public func NativePeer(): Option<NativeTcpConn> {
+        return Some(this)
+    }
+
+    // 原生层没有壳内预读，恒 0；接口统一提问，准入判断就不用区分层数。
+    public func PendingSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        let _ = slab
+        return (0, None)
+    }
+
+    public func OnSpliced(n: Int64, asRead: Bool): Unit {
+        let _ = n
+        let _ = asRead
+    }
+
     public func Read(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
         if (length == 0) {
             return (0, None)
@@ -643,20 +832,16 @@ public class NativeTcpConn <: Conn & WriteCloser {
         }
         readMu.lock()
         try {
-            let slab = DefaultRawSlabPool.Borrow()
+            let slab = RelaySlabPool.Borrow()
             try {
                 let want = if (length > slab.size) { slab.size } else { length }
-                let (n, err) = readOnce(slab, want)
+                let (n, err) = readAt(slab.ptr, want)
                 if (n > 0) {
-                    var i: Int64 = 0
-                    while (i < n) {
-                        buffer[offset + i] = unsafe { (slab.ptr + i).read() }
-                        i += 1
-                    }
+                    CopyRawToArray(slab.ptr, buffer, offset, n)
                 }
                 return (n, err)
             } finally {
-                DefaultRawSlabPool.Release(slab)
+                RelaySlabPool.Release(slab)
             }
         } finally {
             readMu.unlock()
@@ -672,17 +857,13 @@ public class NativeTcpConn <: Conn & WriteCloser {
         }
         writeMu.lock()
         try {
-            let slab = DefaultRawSlabPool.Borrow()
+            let slab = RelaySlabPool.Borrow()
             try {
                 var written: Int64 = 0
                 while (written < length) {
                     let chunk = ntcMin64(length - written, slab.size)
-                    var i: Int64 = 0
-                    while (i < chunk) {
-                        unsafe { (slab.ptr + i).write(buffer[offset + written + i]) }
-                        i += 1
-                    }
-                    let (n, err) = writeAll(slab, chunk)
+                    CopyArrayToRaw(buffer, offset + written, slab.ptr, chunk)
+                    let (n, err) = writeAll(slab.ptr, chunk)
                     written += n
                     if (err.isSome()) {
                         return (written, err)
@@ -693,7 +874,7 @@ public class NativeTcpConn <: Conn & WriteCloser {
                 }
                 return (written, None)
             } finally {
-                DefaultRawSlabPool.Release(slab)
+                RelaySlabPool.Release(slab)
             }
         } finally {
             writeMu.unlock()

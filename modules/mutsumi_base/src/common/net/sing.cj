@@ -79,7 +79,7 @@ public func Relay(leftConn: Conn, rightConn: Conn): Unit {
     wg.Add(1)
     spawn {
         try {
-            let (_, err) = Copy(leftConn, rightConn)
+            let (_, err) = CopyDir(leftConn, rightConn)
             if (err.isSome()) {
                 throw err.getOrThrow()
             }
@@ -94,7 +94,7 @@ public func Relay(leftConn: Conn, rightConn: Conn): Unit {
         wg.Done()
     }
     try {
-        let (_, err) = Copy(rightConn, leftConn)
+        let (_, err) = CopyDir(rightConn, leftConn)
         if (err.isSome()) {
             throw err.getOrThrow()
         }

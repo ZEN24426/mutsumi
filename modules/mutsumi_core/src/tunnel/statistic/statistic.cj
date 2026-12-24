@@ -18,6 +18,7 @@ import mutsumi_base.common.atomic
 import mutsumi_base.common.buf
 import mutsumi_base.common.context
 import mutsumi_base.common.net
+import mutsumi_base.common.pool.RawSlab
 import mutsumi_base.common.utils
 import mutsumi_base.common.xsync
 import mutsumi_core.component.memory
@@ -261,17 +262,88 @@ class TrafficAcc {
 
 // ---- TCP tracker ----
 
-public class TCPTracker <: Tracker & constant.Conn {
+public class TCPTracker <: Tracker & constant.Conn & net.SlabConn & net.WriteCloser {
     let conn: constant.Conn
     let info: TrackerInfo
     let manager: Manager
     let acc: TrafficAcc
+    // 内层整链都堆外合格才走快路径；记账仍在本层，绝不因提速丢掉流量统计。
+    let slabInner: Option<net.SlabConn>
 
     init(conn: constant.Conn, manager: Manager, info: TrackerInfo, pushToManager: Bool) {
         this.conn = conn
         this.manager = manager
         this.info = info
         this.acc = TrafficAcc(manager, info, pushToManager)
+        this.slabInner = net.SlabChain(conn)
+    }
+
+    // 半关闭透传：Relay 每个方向结束时只关写半边，不透传就会退化成整条 Close，
+    // 把对向仍在跑的字节流一起掐断（实测 256 并发下载因此挂死）。
+    public func CloseWrite(): Unit {
+        match (conn as net.WriteCloser) {
+            case Some(w) =>
+                w.CloseWrite()
+            case None =>
+                Close()
+        }
+    }
+
+    public func PendingSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        match (slabInner) {
+            case Some(x) =>
+                let (n, err) = x.PendingSlab(slab)
+                if (n > 0) {
+                    acc.addDown(n)
+                }
+                return (n, err)
+            case None =>
+                return (0, None)
+        }
+    }
+
+    // splice 整段绕过 ReadSlab/WriteSlab，字节数必须在这里补记，否则流量统计与
+    // traffic 规则（quota / 明细）会因为看不见零拷贝流量而失准。
+    public func OnSpliced(n: Int64, asRead: Bool): Unit {
+        if (n <= 0) {
+            return
+        }
+        if (asRead) {
+            acc.addDown(n)
+        } else {
+            acc.addUp(n)
+        }
+    }
+
+    public func NativePeer(): Option<net.NativeTcpConn> {
+        match (slabInner) {
+            case Some(s) =>
+                return s.NativePeer()
+            case None =>
+                return None
+        }
+    }
+
+    public func ReadSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        match (slabInner) {
+            case Some(s) =>
+                let (n, err) = s.ReadSlab(slab)
+                acc.addDown(n)
+                return (n, err)
+            case None =>
+                return (0, Some(Exception("tcp tracker: inner is not slab-capable")))
+        }
+    }
+
+    public func WriteSlab(slab: RawSlab, length: Int64): Option<Exception> {
+        match (slabInner) {
+            case Some(s) =>
+                let err = s.WriteSlab(slab, length)
+                acc.addUp(length)
+                return err
+            case None =>
+                return Some(Exception("tcp tracker: inner is not slab-capable"))
+        }
     }
 
     public func ID(): String {

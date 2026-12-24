@@ -1,6 +1,7 @@
 package mutsumi_base.common.net
 
 import mutsumi_base.common.buf
+import mutsumi_base.common.pool.{RawSlab, CopyArrayToRaw}
 
 private func min64(a: Int64, b: Int64): Int64 {
     if (a < b) {
@@ -61,6 +62,18 @@ public class BufferedReader <: Reader {
 
     public func Buffered(): Int64 {
         return w - r
+    }
+
+    // 把已缓冲但未消费的字节按原序倒进堆外块（至多 slab.size 字节）。
+    // 缓冲为空时沿用 Read 的粘性错误语义：有历史错误就报出并清除，否则 (0, None)。
+    public func DrainRaw(slab: RawSlab): (Int64, Option<Exception>) {
+        if (r >= w) {
+            return (0, readErr())
+        }
+        let n = min64(w - r, slab.size)
+        CopyArrayToRaw(buf, r, slab.ptr, n)
+        r += n
+        return (n, None)
     }
 
     public func Read(p: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
@@ -193,15 +206,68 @@ public class BufferedReader <: Reader {
     }
 }
 
-public class BufferedConn <: ExtendedConn {
+public class BufferedConn <: ExtendedConn & SlabConn & WriteCloser {
     private let conn: Conn
     private var r: BufferedReader
     private var peeked: Bool
+    // 建壳时就把内层链验一遍：合格才允许堆外直传，不合格整条方向回退托管路径。
+    private let slabInner: Option<SlabConn>
 
     init(conn: Conn, r: BufferedReader) {
         this.conn = conn
         this.r = r
         this.peeked = false
+        this.slabInner = SlabChain(conn)
+    }
+
+    public func NativePeer(): Option<NativeTcpConn> {
+        match (slabInner) {
+            case Some(s) =>
+                return s.NativePeer()
+            case None =>
+                return None
+        }
+    }
+
+    // 堆外读：先把本壳已预读未消费的字节按原序倒进 slab（可能多轮，因为
+    // Peek 会把内部缓冲扩到任意大），倒空后才转内层原生读。顺序不变、不丢尾。
+    public func PendingSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        let (pending, _) = r.DrainRaw(slab)
+        return (pending, None)
+    }
+
+    public func OnSpliced(n: Int64, asRead: Bool): Unit {
+        match (slabInner) {
+            case Some(s) =>
+                s.OnSpliced(n, asRead)
+            case None =>
+                let _ = 1
+        }
+    }
+
+    public func ReadSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        let (pending, derr) = r.DrainRaw(slab)
+        if (pending > 0) {
+            return (pending, None)
+        }
+        if (derr.isSome()) {
+            return (0, derr)
+        }
+        match (slabInner) {
+            case Some(s) =>
+                return s.ReadSlab(slab)
+            case None =>
+                return (0, Some(Exception("buffered conn: inner is not slab-capable")))
+        }
+    }
+
+    public func WriteSlab(slab: RawSlab, length: Int64): Option<Exception> {
+        match (slabInner) {
+            case Some(s) =>
+                return s.WriteSlab(slab, length)
+            case None =>
+                return Some(Exception("buffered conn: inner is not slab-capable"))
+        }
     }
 
     public func Reader(): BufferedReader {
@@ -243,6 +309,17 @@ public class BufferedConn <: ExtendedConn {
 
     public func Write(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
         return conn.Write(buffer, offset, length)
+    }
+
+    // 半关闭必须逐层透传：任一壳层漏掉 CloseWrite，Relay 收尾就会退化成整条 Close，
+    // 把另一方向还在跑的流量一并掐死。内层不支持时沿用原有"退化 Close"口径。
+    public func CloseWrite(): Unit {
+        match (conn as WriteCloser) {
+            case Some(w) =>
+                w.CloseWrite()
+            case None =>
+                Close()
+        }
     }
 
     public func Close(): Unit {
