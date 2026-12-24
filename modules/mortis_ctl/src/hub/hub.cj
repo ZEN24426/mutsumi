@@ -68,10 +68,7 @@ public func ApplyConfig(cfg: config.Config): Unit {
     executor.ApplyConfig(cfg, true)
 }
 
-func applyRoute(cfg: config.Config): Unit {
-    if (cfg.Controller.ExternalUI != "") {
-        route.SetUIPath(cfg.Controller.ExternalUI)
-    }
+func routeConfigOf(cfg: config.Config): route.Config {
     let rc = route.Config()
     rc.Addr = cfg.Controller.ExternalController
     rc.TLSAddr = cfg.Controller.ExternalControllerTLS
@@ -88,6 +85,18 @@ func applyRoute(cfg: config.Config): Unit {
     rc.IsDebug = cfg.General.LogLevel == log.LogLevel.DEBUG
     rc.Cors.AllowOrigins = cfg.Controller.Cors.AllowOrigins
     rc.Cors.AllowPrivateNetwork = cfg.Controller.Cors.AllowPrivateNetwork
+    return rc
+}
+
+func applyRoute(cfg: config.Config): Unit {
+    if (cfg.Controller.ExternalUI != "") {
+        route.SetUIPath(cfg.Controller.ExternalUI)
+    }
+    let rc = routeConfigOf(cfg)
+    if (let Some(e) <- route.ValidateControllerAuth(rc)) {
+        log.Errorln("External controller refused: ${e.message}")
+        return
+    }
     route.ReCreateServer(rc)
 }
 
@@ -105,6 +114,10 @@ public func Parse(configBytes: Array<Byte>,
     if (let Some(cfg) <- cfgOpt) {
         for (option in options) {
             option(cfg)
+        }
+        let rc = routeConfigOf(cfg)
+        if (let Some(e) <- route.ValidateControllerAuth(rc)) {
+            return Some(e)
         }
         ApplyConfig(cfg)
     }

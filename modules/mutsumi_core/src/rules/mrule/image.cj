@@ -3,7 +3,6 @@ package mutsumi_core.rules.mrule
 // .mrule 只读镜像对象：open → 严格校验（Header/段表/全量 CRC/视图形状）→ mmap。
 // 所有校验在构造视图或计算数据指针前完成；镜像内不含任何绝对指针。
 
-import std.fs
 import mutsumi_base.common.mmap.*
 import mutsumi_base.common.netip
 import mutsumi_core.component.cidr.{Ip4RangeView, Ip6RangeView}
@@ -13,17 +12,6 @@ import mutsumi_log.log.Warnln
 
 public interface RegionBacked {
     func ImageRegion(): Option<MMapRegion>
-}
-
-private func localFileSize(path: String): Int64 {
-    try {
-        let f = fs.File(path, fs.OpenMode.Read)
-        let sz = f.info.size
-        f.close()
-        return sz
-    } catch (e: Exception) {
-        return -1
-    }
 }
 
 private func reject(path: String, why: String): Unit {
@@ -120,9 +108,20 @@ public class MRuleImage {
 
     public static func OpenValidated(path: String, expectedBehavior: Option<P.RuleBehavior>,
         expectedHash: Option<UInt64>, expectedMtime: Option<Int64>): Option<MRuleImage> {
-        let fd = OpenRead(path)
+        let fd = OpenReadNoFollow(path)
         if (fd < 0) {
             reject(path, "open_read")
+            return None
+        }
+        let (statOk, isRegular, fileSize) = FstatFd(fd)
+        if (!statOk) {
+            reject(path, "fstat_failed")
+            CloseFd(fd)
+            return None
+        }
+        if (!isRegular) {
+            reject(path, "not_regular_file")
+            CloseFd(fd)
             return None
         }
         var hdr: Option<MRuleHeader> = None
@@ -167,9 +166,8 @@ public class MRuleImage {
             CloseFd(fd)
             return None
         }
-        let actualSize = localFileSize(path)
-        if (actualSize < h.imageSize) {
-            reject(path, "file_size_short")
+        if (fileSize != h.imageSize) {
+            reject(path, "file_size_mismatch")
             CloseFd(fd)
             return None
         }

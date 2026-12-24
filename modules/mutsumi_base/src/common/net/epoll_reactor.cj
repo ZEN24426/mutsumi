@@ -226,6 +226,7 @@ public class EpollShard {
     private let tableMu: Mutex = Mutex()
     private var started: Bool = false
     private var stopped: Bool = false
+    private var loopDone: Bool = false
     private var epfd: Int32 = -1
     private var eventFd: Int32 = -1
     private var seqCounter: Int64 = 0
@@ -377,6 +378,37 @@ public class EpollShard {
                 DefaultRawSlabPool.Release(slab)
             }
         }
+        // 等 reactorLoop 退出后再回收 epfd/eventFd，避免关闭与 epoll_wait 竞态。
+        var waited = 0
+        while (waited < 2000) {
+            startMu.lock()
+            let done = loopDone
+            startMu.unlock()
+            if (done) {
+                break
+            }
+            sleep(Duration.millisecond)
+            waited += 1
+        }
+        startMu.lock()
+        let done = loopDone
+        startMu.unlock()
+        if (!done) {
+            return
+        }
+        // 与 Register/Unregister 的 tableMu 互斥，避免 epoll_ctl 使用已关闭 fd。
+        tableMu.lock()
+        let ep = epfd
+        let efdClose = eventFd
+        epfd = -1
+        eventFd = -1
+        tableMu.unlock()
+        if (efdClose >= 0) {
+            let _ = unsafe { close(efdClose) }
+        }
+        if (ep >= 0) {
+            let _ = unsafe { close(ep) }
+        }
     }
 
     private func lookupSlot(fd: Int32, seq: Int64): Option<EpollSlot> {
@@ -444,6 +476,9 @@ public class EpollShard {
             }
         } finally {
             DefaultRawSlabPool.Release(slab)
+            startMu.lock()
+            loopDone = true
+            startMu.unlock()
         }
     }
 }

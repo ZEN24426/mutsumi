@@ -640,15 +640,20 @@ public func Shutdown(): Unit {
 
 // ShutdownRules 释放全部规则 provider 与 .mrule mmap 映射，返回超时后仍存活的映射数。
 public func ShutdownRules(): Int64 {
-    let old = tunnel.RuleProviders()
-    RP.SetRuleProviders(HashMap<String, P.RuleProvider>())
-    tunnel.ClearRuleProviders()
-    for ((name, pv) in old) {
-        try {
-            pv.Close()
-        } catch (e: Exception) {
-            log.Errorln("close rule provider ${name} failed: ${e.message}")
+    applyMux.lock()
+    try {
+        let old = tunnel.RuleProviders()
+        RP.SetRuleProviders(HashMap<String, P.RuleProvider>())
+        tunnel.ClearRuleProviders()
+        for ((name, pv) in old) {
+            try {
+                pv.Close()
+            } catch (e: Exception) {
+                log.Errorln("close rule provider ${name} failed: ${e.message}")
+            }
         }
+        return MRuleRegistry.DrainAll(2000)
+    } finally {
+        applyMux.unlock()
     }
-    return MRuleRegistry.DrainAll(2000)
 }

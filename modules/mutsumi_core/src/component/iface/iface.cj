@@ -167,37 +167,40 @@ func listIfaddrs(): (Array<rawIfEntry>, Option<Exception>) {
             return (Array<rawIfEntry>(0, { _ => rawIfEntry("", 0, None) }), Some(Exception("getifaddrs failed: ${rc}")))
         }
         let head = unsafe { pOut.read() }
-        let out = ArrayList<rawIfEntry>(0)
-        var ifa = head
-    while (ifa.isNotNull()) {
-        let rec = unsafe { ifa.read() } // struct 值拷贝，释放链表前完成所有读取
-        let name = unsafe { rec.ifa_name.toString() }
-        var prefix: Option<netip.Prefix> = None
-        if (rec.ifa_addr.isNotNull()) {
-            let family = Int64(readFFIByte(rec.ifa_addr, 0)) | (Int64(readFFIByte(rec.ifa_addr, 1)) << 8)
-            if (family == afInet) {
-                // sockaddr_in：port@2 / addr@4 起 4 字节
-                let ip = netip.AddrFrom4(readFFIBytes(rec.ifa_addr, 4, 4))
-                var bits = 32 // netmask 缺失（ptp）时 *net.IPAddr 语义：PrefixFrom(ip, ip.BitLen())
-                if (rec.ifa_netmask.isNotNull()) {
-                    bits = maskBits(rec.ifa_netmask, 4, 4)
+        try {
+            let out = ArrayList<rawIfEntry>(0)
+            var ifa = head
+            while (ifa.isNotNull()) {
+                let rec = unsafe { ifa.read() } // struct 值拷贝，释放链表前完成所有读取
+                let name = unsafe { rec.ifa_name.toString() }
+                var prefix: Option<netip.Prefix> = None
+                if (rec.ifa_addr.isNotNull()) {
+                    let family = Int64(readFFIByte(rec.ifa_addr, 0)) | (Int64(readFFIByte(rec.ifa_addr, 1)) << 8)
+                    if (family == afInet) {
+                        // sockaddr_in：port@2 / addr@4 起 4 字节
+                        let ip = netip.AddrFrom4(readFFIBytes(rec.ifa_addr, 4, 4))
+                        var bits = 32 // netmask 缺失（ptp）时 *net.IPAddr 语义：PrefixFrom(ip, ip.BitLen())
+                        if (rec.ifa_netmask.isNotNull()) {
+                            bits = maskBits(rec.ifa_netmask, 4, 4)
+                        }
+                        prefix = Some(netip.PrefixFrom(ip, bits))
+                    } else if (family == afInet6) {
+                        // sockaddr_in6：port@2 / flowinfo@4 / addr@8 起 16 字节
+                        let ip = netip.AddrFrom16(readFFIBytes(rec.ifa_addr, 8, 16))
+                        var bits = 128
+                        if (rec.ifa_netmask.isNotNull()) {
+                            bits = maskBits(rec.ifa_netmask, 8, 16)
+                        }
+                        prefix = Some(netip.PrefixFrom(ip, bits))
+                    }
                 }
-                prefix = Some(netip.PrefixFrom(ip, bits))
-            } else if (family == afInet6) {
-                // sockaddr_in6：port@2 / flowinfo@4 / addr@8 起 16 字节
-                let ip = netip.AddrFrom16(readFFIBytes(rec.ifa_addr, 8, 16))
-                var bits = 128
-                if (rec.ifa_netmask.isNotNull()) {
-                    bits = maskBits(rec.ifa_netmask, 8, 16)
-                }
-                prefix = Some(netip.PrefixFrom(ip, bits))
+                out.add(rawIfEntry(name, rec.ifa_flags, prefix))
+                ifa = rec.ifa_next
             }
+            return (out.toArray(), None)
+        } finally {
+            unsafe { freeifaddrs(head) }
         }
-        out.add(rawIfEntry(name, rec.ifa_flags, prefix))
-        ifa = rec.ifa_next
-        }
-        unsafe { freeifaddrs(head) }
-        return (out.toArray(), None)
     } finally {
         TinySlabPool.Release(slab)
     }

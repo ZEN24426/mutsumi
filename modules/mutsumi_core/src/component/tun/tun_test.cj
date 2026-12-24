@@ -3,7 +3,7 @@ package mutsumi_core.component.tun
 import std.unittest.*
 import std.unittest.testmacro.*
 import std.time.DateTime
-import mutsumi_base.common.pool.{TinySlabPool, CopyArrayToRaw, CopyRawToArray}
+import mutsumi_base.common.pool.{TinySlabPool, LargeSlabSize, CopyArrayToRaw, CopyRawToArray}
 
 func tunTestPipe(): (Int32, Int32) {
     let buf = Array<Byte>(pollFdSize, repeat: 0)
@@ -86,6 +86,36 @@ class FdTunTests {
         let (n, err) = tun.Read(out, 0, 4)
         @Assert(n == 0 && err.isSome())
         let _ = unsafe { close(rfd) }
+        let _ = unsafe { close(wfd) }
+    }
+}
+
+@Test
+class FdTunSafetyTests {
+    @TestCase
+    func invalidRangesAndOwnedCloseAfterInFlightRead() {
+        let (rfd, wfd) = tunTestPipe()
+        let tun = FdTun(rfd, owns: true)
+        let buf = Array<Byte>(4, repeat: 0)
+        let cases: Array<(Int64, Int64)> = [(-1, 1), (0, -1), (5, 0), (1, 4), (0, 5)]
+        for ((off, len) in cases) {
+            let (rn, rerr) = tun.Read(buf, off, len)
+            @Assert(rn == 0 && rerr.isSome())
+            let (wn, werr) = tun.Write(buf, off, len)
+            @Assert(wn == 0 && werr.isSome())
+        }
+        let huge = Array<Byte>(LargeSlabSize + 1, repeat: 0)
+        let (hn, herr) = tun.Write(huge, 0, huge.size)
+        @Assert(hn == 0 && herr.isSome())
+
+        let waitBuf = Array<Byte>(1, repeat: 0)
+        let fut = spawn { tun.Read(waitBuf, 0, 1) }
+        sleep(Duration.millisecond * 40)
+        tun.Close()
+        let (rn, rerr) = fut.get()
+        @Assert(rn == 0 && rerr.isSome())
+        @Assert(tun.Fd() == -1)
+        tun.Close()
         let _ = unsafe { close(wfd) }
     }
 }

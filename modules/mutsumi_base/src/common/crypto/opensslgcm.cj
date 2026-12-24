@@ -69,13 +69,29 @@ func evpCipherForKey(keyLen: Int64): CPointer<Unit> {
     return CPointer<Unit>()
 }
 
-// evpGCMSeal：OpenSSL EVP AES-GCM 加密（nonce 12 字节）。
-func evpGCMSeal(key: Array<Byte>, nonce: Array<Byte>, plaintext: Array<Byte>, aad: Array<Byte>): Array<Byte> {
-    let cipher = evpCipherForKey(Int64(key.size))
+func checkEvpGcmKey(key: Array<Byte>): CPointer<Unit> {
+    let n = Int64(key.size)
+    if (n != 16 && n != 32) {
+        throw IllegalArgumentException("openssl: unsupported GCM key length")
+    }
+    let cipher = evpCipherForKey(n)
     if (cipher.isNull()) {
         throw IllegalArgumentException("openssl: unsupported GCM key length")
     }
-    if (Int64(plaintext.size) + 16 > LargeSlabSize || Int64(aad.size) > LargeSlabSize) {
+    return cipher
+}
+
+func checkEvpGcmNonce(nonce: Array<Byte>): Unit {
+    if (nonce.size != 12) {
+        throw IllegalArgumentException("openssl: GCM nonce must be 12 bytes")
+    }
+}
+
+// evpGCMSeal：OpenSSL EVP AES-GCM 加密（nonce 12 字节）。
+func evpGCMSeal(key: Array<Byte>, nonce: Array<Byte>, plaintext: Array<Byte>, aad: Array<Byte>): Array<Byte> {
+    let cipher = checkEvpGcmKey(key)
+    checkEvpGcmNonce(nonce)
+    if (Int64(plaintext.size) > LargeSlabSize - 16 || Int64(aad.size) > LargeSlabSize) {
         throw Exception("openssl: gcm payload too large")
     }
     let ctx = unsafe { EVP_CIPHER_CTX_new() }
@@ -117,11 +133,16 @@ func evpGCMSeal(key: Array<Byte>, nonce: Array<Byte>, plaintext: Array<Byte>, aa
 // evpGCMSealInto：密文直接写入 out[outOff..outOff+ptLen]，tag 紧随其后（无中间分配）。
 func evpGCMSealInto(key: Array<Byte>, nonce: Array<Byte>, plaintext: Array<Byte>, ptOff: Int64,
     ptLen: Int64, aad: Array<Byte>, out: Array<Byte>, outOff: Int64): Unit {
-    let cipher = evpCipherForKey(Int64(key.size))
-    if (cipher.isNull()) {
-        throw IllegalArgumentException("openssl: unsupported GCM key length")
+    let cipher = checkEvpGcmKey(key)
+    checkEvpGcmNonce(nonce)
+    if (ptOff < 0 || ptLen < 0 || ptOff > plaintext.size || ptLen > plaintext.size - ptOff) {
+        throw IllegalArgumentException("openssl: gcm plaintext range out of bounds")
     }
-    if (ptLen + 16 > LargeSlabSize || Int64(aad.size) > LargeSlabSize) {
+    if (outOff < 0 || outOff > out.size || ptLen > out.size - outOff - 16 ||
+        out.size - outOff < 16) {
+        throw IllegalArgumentException("openssl: gcm output range out of bounds")
+    }
+    if (ptLen > LargeSlabSize - 16 || Int64(aad.size) > LargeSlabSize) {
         throw Exception("openssl: gcm payload too large")
     }
     let ctx = unsafe { EVP_CIPHER_CTX_new() }
@@ -191,11 +212,18 @@ func sealRawGcm(ctx: CPointer<Unit>, cipher: CPointer<Unit>, kp: CPointer<UInt8>
 // evpGCMOpen：OpenSSL EVP AES-GCM 解密；tag 校验失败返回异常。
 func evpGCMOpen(key: Array<Byte>, nonce: Array<Byte>, ciphertext: Array<Byte>,
     aad: Array<Byte>): (Array<Byte>, Option<Exception>) {
+    if (nonce.size != 12) {
+        return (Array<Byte>(0, repeat: 0), Some(IllegalArgumentException("openssl: GCM nonce must be 12 bytes")))
+    }
+    let keyLen = Int64(key.size)
+    if (keyLen != 16 && keyLen != 32) {
+        return (Array<Byte>(0, repeat: 0), Some(IllegalArgumentException("openssl: unsupported GCM key length")))
+    }
     if (ciphertext.size < 16) {
         return (Array<Byte>(0, repeat: 0), Some(Exception("crypto/cipher: message authentication failed")))
     }
     let ctLen = Int64(ciphertext.size) - 16
-    let cipher = evpCipherForKey(Int64(key.size))
+    let cipher = evpCipherForKey(keyLen)
     if (cipher.isNull()) {
         return (Array<Byte>(0, repeat: 0), Some(Exception("openssl: unsupported GCM key length")))
     }

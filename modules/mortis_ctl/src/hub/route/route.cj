@@ -22,6 +22,7 @@ import mutsumi_schema.common.json.Tag
 import mutsumi_schema.common.json
 import std.fs
 import mutsumi_base.common.net
+import mutsumi_base.common.netip
 import mutsumi_core.component.tls
 import mutsumi_contract.constant
 import std.time.DateTime
@@ -312,22 +313,20 @@ func handleActualRequest(c: Cors, req: Request, w: ResponseWriter): Unit {
 
 // ===== 认证中间件 =====
 
-// safeEqual：常时比较（对照上游 crypto/subtle.ConstantTimeCompare；
-// Cangjie 无 subtle，普通逐字节比较——长度差异早退，语义等价非常时安全）。
-func safeEqual(a: String, b: String): Bool {
-    if (a.size != b.size) {
-        return false
-    }
+// safeEqual：真正常时比较（遍历最大长度并累积差异，无内容/长度早退）。
+public func safeEqual(a: String, b: String): Bool {
     let ab = a.toArray()
     let bb = b.toArray()
+    let maxLen = if (ab.size > bb.size) { ab.size } else { bb.size }
+    var diff: Int64 = Int64(ab.size ^ bb.size)
     var i: Int64 = 0
-    while (i < ab.size) {
-        if (ab[i] != bb[i]) {
-            return false
-        }
+    while (i < maxLen) {
+        let x: Int64 = if (i < ab.size) { Int64(ab[i]) } else { 0 }
+        let y: Int64 = if (i < bb.size) { Int64(bb[i]) } else { 0 }
+        diff = diff | (x ^ y)
         i += 1
     }
-    return true
+    return diff == 0
 }
 
 // authentication：Bearer 认证；WebSocket 请求允许 ?token= 查询参数。
@@ -362,6 +361,64 @@ func authentication(secret: String): Middleware {
             next(w, req)
         }
     }
+}
+
+// ===== 控制器监听鉴权校验（H-1：非回环监听必须配置非空 secret） =====
+
+func controllerListenHost(addr: String): String {
+    let s = trimSpace(addr)
+    if (s.startsWith("[")) {
+        match (s.indexOf("]")) {
+            case Some(e) =>
+                if (e > 1) {
+                    return s[1..e]
+                }
+            case None => ()
+        }
+        return s
+    }
+    var colons = 0
+    for (c in s) {
+        if (c == 58) {
+            colons += 1
+        }
+    }
+    if (colons == 1) {
+        match (s.indexOf(":")) {
+            case Some(i) => return s[0..i]
+            case None => ()
+        }
+    }
+    return s
+}
+
+func isLoopbackControllerAddr(addr: String): Bool {
+    let s = trimSpace(addr)
+    if (s == "") {
+        return false
+    }
+    let host = lowerASCII(trimSpace(controllerListenHost(s)))
+    if (host == "localhost") {
+        return true
+    }
+    if (host == "" || host == "*" || host == "0.0.0.0" || host == "::") {
+        return false
+    }
+    match (netip.ParseAddr(host)) {
+        case Some(a) => return a.IsLoopback()
+        case None => return false
+    }
+}
+
+// ValidateControllerAuth：非回环的 TCP/TLS 控制器监听必须配置非空白 secret，否则 fail-closed。
+public func ValidateControllerAuth(cfg: Config): Option<Exception> {
+    let secretBlank = trimSpace(cfg.Secret) == ""
+    let tcpExposed = trimSpace(cfg.Addr) != "" && !isLoopbackControllerAddr(cfg.Addr)
+    let tlsExposed = trimSpace(cfg.TLSAddr) != "" && !isLoopbackControllerAddr(cfg.TLSAddr)
+    if (secretBlank && (tcpExposed || tlsExposed)) {
+        return Some(Exception("external controller requires non-empty secret when listening on non-loopback address"))
+    }
+    return None
 }
 
 // ===== 路由装配 =====
@@ -475,6 +532,10 @@ func startAll(cfg: Config): Unit {
     unixServer = None
     unixListener = None
 
+    if (let Some(e) <- ValidateControllerAuth(cfg)) {
+        log.Errorln("External controller refused: ${e.message}")
+        return
+    }
     if (cfg.Addr != "") {
         startTCP(cfg)
     }
@@ -555,6 +616,10 @@ func newRouterFor(cfg: Config): Handler {
 
 // startTCP 启动/重建 TCP 服务器（上游 start）。
 func startTCP(cfg: Config): Unit {
+    if (let Some(e) <- ValidateControllerAuth(cfg)) {
+        log.Errorln("External controller refused: ${e.message}")
+        return
+    }
     let lc = inbound.NewListenConfig()
     lc.SetRouteMark(Int32(cfg.RoutingMark))
     let l: net.Listener = try {
@@ -574,6 +639,10 @@ func startTCP(cfg: Config): Unit {
 
 // startTLS 启动 TLS 控制器（证书/私钥来自全局 tls 配置）。
 func startTLS(cfg: Config): Unit {
+    if (let Some(e) <- ValidateControllerAuth(cfg)) {
+        log.Errorln("External controller TLS refused: ${e.message}")
+        return
+    }
     if (cfg.Certificate == "" || cfg.PrivateKey == "") {
         log.Errorln("External controller tls requires certificate and private-key")
         return

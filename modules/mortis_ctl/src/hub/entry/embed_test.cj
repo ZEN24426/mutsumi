@@ -126,6 +126,37 @@ class EmbedControllerTests {
         @Assert(embedTestCountFds() <= fdBefore)
         @Assert(c.Stop().isNone())
 
+        // M-1：Reload 与 Stop 并发必须被串行化：Stop 等 Reload 落定后收尾，
+        // Reload 要么完成要么被明确拒绝，最终状态 stopped 且规则映射归零。
+        for (_ in 0..3) {
+            @Assert(c.Start(configBytes: valid).isNone())
+            @Assert(c.WaitReady(3000))
+            @Assert(embedTestIsState(c.State(), "running"))
+            let rf = spawn { c.Reload(valid) }
+            let sf = spawn { c.Stop() }
+            let rerr = rf.get()
+            let serr = sf.get()
+            @Assert(serr.isNone())
+            @Assert(embedTestIsState(c.State(), "stopped"))
+            @Assert(MRuleRegistry.Live() == 0)
+            if (let Some(e) <- rerr) {
+                let msg = e.message
+                @Assert(msg.contains("Stop is in progress") || msg.contains("another operation") ||
+                    msg.contains("requires state Running"))
+            }
+        }
+
+        // M-1：并发双 Stop 幂等且不重复释放/崩溃。
+        @Assert(c.Start(configBytes: valid).isNone())
+        @Assert(c.WaitReady(3000))
+        let s1 = spawn { c.Stop() }
+        let s2 = spawn { c.Stop() }
+        @Assert(s1.get().isNone())
+        @Assert(s2.get().isNone())
+        @Assert(embedTestIsState(c.State(), "stopped"))
+        @Assert(MRuleRegistry.Live() == 0)
+        @Assert(MRuleRegistry.LiveFds().size == 0)
+
         var threw = false
         try {
             let _ = EmbedController()

@@ -6,7 +6,8 @@ import std.unittest.testmacro.*
 
 import mutsumi_base.common.net.{NativeTcp, NativeTcpConn, NativeTcpListener, UDPAddr}
 import mutsumi_base.common.netip
-import mutsumi_base.common.pool.{LargeSlabPool, RelaySlabPool, SmallSlabPool, TinySlabPool}
+import mutsumi_base.common.crypto.AEAD
+import mutsumi_base.common.pool.{LargeSlabPool, LargeSlabSize, RelaySlabPool, SmallSlabPool, TinySlabPool}
 
 func ssSlabDeadline(): Int64 {
     return DateTime.now().toUnixTimeStamp().toMilliseconds() + 10000
@@ -121,5 +122,72 @@ class ShadowAeadSlabConnTests {
         @Assert(SmallSlabPool.Live() == small0)
         @Assert(LargeSlabPool.Live() == large0)
         @Assert(RelaySlabPool.Live() == relay0)
+    }
+}
+
+class SsFixedSaltCipher <: AeadCipher {
+    private let size: Int64
+
+    init(size: Int64) {
+        this.size = size
+    }
+
+    public func KeySize(): Int64 {
+        return 32
+    }
+
+    public func SaltSize(): Int64 {
+        return this.size
+    }
+
+    public func Encrypter(salt: Array<Byte>): AEAD {
+        throw Exception("unexpected Encrypter for bad salt ${salt.size}")
+    }
+
+    public func Decrypter(salt: Array<Byte>): AEAD {
+        throw Exception("unexpected Decrypter for bad salt ${salt.size}")
+    }
+}
+
+@Test
+class ShadowAeadSaltBoundTests {
+    @TestCase
+    func invalidSaltSizeRejectedBeforeSlabCopy() {
+        let (lnOpt, lerr) = NativeTcp.Listen(netip.MustParseAddr("127.0.0.1"), UInt16(0), true, "", 0, 32)
+        @Assert(lerr.isNone())
+        let ln = lnOpt.getOrThrow()
+        var port: UInt16 = 0
+        match (ln.Addr()) {
+            case ua: UDPAddr => port = ua.Port
+            case _ => ()
+        }
+        @Assert(port != 0)
+        let serverFut = spawn {
+            let accepted = ln.Accept()
+            match (accepted) {
+                case x: NativeTcpConn => x
+                case _ => throw Exception("ss salt test: accept returned non-native conn")
+            }
+        }
+        let (dialOpt, derr) = NativeTcp.Dial(netip.MustParseAddr("127.0.0.1"), port, 5000, "", 0)
+        @Assert(derr.isNone())
+        let clientConn = dialOpt.getOrThrow()
+        let serverConn = serverFut.get()
+        let slab = SmallSlabPool.Borrow()
+        try {
+            let sizes: Array<Int64> = [0, -1, LargeSlabSize + 1]
+            for (size in sizes) {
+                let c = AeadConn(clientConn, SsFixedSaltCipher(size))
+                let (rn, rerr) = c.ReadSlab(slab)
+                @Assert(rn == 0 && rerr.isSome())
+                let werr = c.WriteSlab(slab, 1)
+                @Assert(werr.isSome())
+            }
+        } finally {
+            clientConn.Close()
+            serverConn.Close()
+            ln.Close()
+            SmallSlabPool.Release(slab)
+        }
     }
 }

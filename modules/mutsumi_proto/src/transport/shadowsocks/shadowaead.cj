@@ -792,23 +792,28 @@ public class AeadConn <: net.Conn & net.SlabConn & net.WithUpstream {
     }
 
     private func initReader(): Option<Exception> {
-        let salt = Array<Byte>(cipher.SaltSize(), repeat: 0)
+        let saltSize = cipher.SaltSize()
+        if (saltSize <= 0 || saltSize > LargeSlabSize) {
+            return Some(Exception("shadowsocks: invalid salt size ${saltSize}"))
+        }
+        let salt = Array<Byte>(saltSize, repeat: 0)
         let err: Option<Exception> = match (slabInner) {
             case Some(si) =>
-                let small = SmallSlabPool.Borrow()
+                let smallSlab = saltSize <= SmallSlabSize
+                let slab = if (smallSlab) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
                 try {
-                    let rerr = readFullSlabAt(si, small, 0, salt.size)
+                    let rerr = readFullSlabAt(si, slab, 0, saltSize)
                     if (rerr.isSome()) {
                         rerr
                     } else {
-                        CopyRawToArray(small.ptr, salt, 0, salt.size)
+                        CopyRawToArray(slab.ptr, salt, 0, saltSize)
                         None
                     }
                 } finally {
-                    SmallSlabPool.Release(small)
+                    if (smallSlab) { SmallSlabPool.Release(slab) } else { LargeSlabPool.Release(slab) }
                 }
             case None =>
-                let (_, e) = io.ReadFull(conn, salt, 0, salt.size)
+                let (_, e) = io.ReadFull(conn, salt, 0, saltSize)
                 e
         }
         if (err.isSome()) {
@@ -820,19 +825,24 @@ public class AeadConn <: net.Conn & net.SlabConn & net.WithUpstream {
     }
 
     private func initWriter(): Option<Exception> {
-        let salt = cryptoRand(cipher.SaltSize())
+        let saltSize = cipher.SaltSize()
+        if (saltSize <= 0 || saltSize > LargeSlabSize) {
+            return Some(Exception("shadowsocks: invalid salt size ${saltSize}"))
+        }
+        let salt = cryptoRand(saltSize)
         let aead = cipher.Encrypter(salt)
         let err: Option<Exception> = match (slabInner) {
             case Some(si) =>
-                let small = SmallSlabPool.Borrow()
+                let smallSlab = saltSize <= SmallSlabSize
+                let slab = if (smallSlab) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
                 try {
-                    CopyArrayToRaw(salt, 0, small.ptr, salt.size)
-                    si.WriteSlab(small, salt.size)
+                    CopyArrayToRaw(salt, 0, slab.ptr, saltSize)
+                    si.WriteSlab(slab, saltSize)
                 } finally {
-                    SmallSlabPool.Release(small)
+                    if (smallSlab) { SmallSlabPool.Release(slab) } else { LargeSlabPool.Release(slab) }
                 }
             case None =>
-                let (_, we) = conn.Write(salt, 0, salt.size)
+                let (_, we) = conn.Write(salt, 0, saltSize)
                 we
         }
         if (err.isSome()) {

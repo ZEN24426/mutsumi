@@ -6,7 +6,7 @@ import std.unittest.testmacro.*
 
 import mutsumi_base.common.net.{NativeTcp, NativeTcpConn, NativeTcpListener, UDPAddr}
 import mutsumi_base.common.netip
-import mutsumi_base.common.pool.{LargeSlabPool, RelaySlabPool, SmallSlabPool, TinySlabPool}
+import mutsumi_base.common.pool.{LargeSlabPool, LargeSlabSize, RelaySlabPool, SmallSlabPool, TinySlabPool}
 
 func tlsTestDeadline(): Int64 {
     return DateTime.now().toUnixTimeStamp().toMilliseconds() + 10000
@@ -168,6 +168,120 @@ func tlsTestSlabClient(port: UInt16, expect: Int64, seed: Int64): Bool {
         c.Close()
         RelaySlabPool.Release(wslab)
         SmallSlabPool.Release(rslab)
+    }
+}
+
+
+func tlsTestRangeServer(ln: NativeTcpListener, cert: String, key: String): Bool {
+    let accepted = ln.Accept()
+    let conn = match (accepted) {
+        case x: NativeTcpConn => x
+        case _ => throw Exception("tls range test: accept returned non-native conn")
+    }
+    conn.SetDeadline(tlsTestDeadline())
+    let cfg = TLSConfig()
+    cfg.CertificatePem = cert
+    cfg.KeyPem = key
+    cfg.DisableSessionTickets = true
+    let (sOpt, serr) = Server(conn, cfg)
+    if (serr.isSome()) {
+        conn.Close()
+        return false
+    }
+    let s = sOpt.getOrThrow()
+    s.Close()
+    return true
+}
+
+func tlsTestRangeClient(port: UInt16): Bool {
+    let (opt, derr) = NativeTcp.Dial(netip.MustParseAddr("127.0.0.1"), port, 5000, "", 0)
+    if (derr.isSome()) {
+        return false
+    }
+    let conn = opt.getOrThrow()
+    conn.SetDeadline(tlsTestDeadline())
+    let cfg = TLSConfig()
+    cfg.InsecureSkipVerify = true
+    cfg.ServerName = "localhost"
+    cfg.DisableSessionTickets = true
+    let (cOpt, cerr) = Client(conn, cfg)
+    if (cerr.isSome()) {
+        conn.Close()
+        return false
+    }
+    let c = cOpt.getOrThrow()
+    try {
+        let buf = Array<Byte>(8, repeat: 0x5a)
+        let cases: Array<(Int64, Int64)> = [(-1, 1), (0, -1), (9, 0), (1, 8), (0, 9)]
+        for ((off, len) in cases) {
+            let (rn, rerr) = c.Read(buf, off, len)
+            if (rn != 0 || rerr.isNone()) {
+                return false
+            }
+            let (wn, werr) = c.Write(buf, off, len)
+            if (wn != 0 || werr.isNone()) {
+                return false
+            }
+        }
+        let (zn, zerr) = c.Read(buf, 0, 0)
+        if (zn != 0 || zerr.isSome()) {
+            return false
+        }
+        let (zwn, zwerr) = c.Write(buf, 0, 0)
+        if (zwn != 0 || zwerr.isSome()) {
+            return false
+        }
+        return true
+    } finally {
+        c.Close()
+    }
+}
+
+@Test
+class TlsBoundaryTests {
+    @TestCase
+    func negativeRangesAndOversizedPemRejected() {
+        let big = String.fromUtf8(Array<Byte>(LargeSlabSize + 1, repeat: 65))
+        let nullCtx = CPointer<Unit>()
+        @Assert(loadCaPem(nullCtx, big).isSome())
+        @Assert(useCertKey(nullCtx, big, "x").isSome())
+        @Assert(useCertKey(nullCtx, "x", big).isSome())
+
+        var threw = false
+        try {
+            let _ = pinned(Array<Byte>(LargeSlabSize + 1, repeat: 0), { _: CPointer<UInt8> => true })
+        } catch (_) {
+            threw = true
+        }
+        @Assert(threw)
+
+        let tiny0 = TinySlabPool.Live()
+        let small0 = SmallSlabPool.Live()
+        let large0 = LargeSlabPool.Live()
+        let relay0 = RelaySlabPool.Live()
+        let (lnOpt, lerr) = NativeTcp.Listen(netip.MustParseAddr("127.0.0.1"), UInt16(0), true, "", 0, 32)
+        @Assert(lerr.isNone())
+        let ln = lnOpt.getOrThrow()
+        var port: UInt16 = 0
+        match (ln.Addr()) {
+            case ua: UDPAddr => port = ua.Port
+            case _ => ()
+        }
+        @Assert(port != 0)
+        let portVal = port
+        let cert = tlsTestCertPem()
+        let key = tlsTestKeyPem()
+        let server = spawn { tlsTestRangeServer(ln, cert, key) }
+        let client = spawn { tlsTestRangeClient(portVal) }
+        let srvOk = server.get()
+        let cliOk = client.get()
+        ln.Close()
+        @Assert(srvOk)
+        @Assert(cliOk)
+        @Assert(TinySlabPool.Live() == tiny0)
+        @Assert(SmallSlabPool.Live() == small0)
+        @Assert(LargeSlabPool.Live() == large0)
+        @Assert(RelaySlabPool.Live() == relay0)
     }
 }
 

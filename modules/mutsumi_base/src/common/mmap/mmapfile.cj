@@ -48,6 +48,13 @@ foreign func unlink(path: CString): Int32
 foreign func getpid(): Int32
 
 @C
+foreign func statx(dirfd: Int32, pathname: CString, flags: Int32, mask: UInt32,
+    statxbuf: CPointer<UInt8>): Int32
+
+@C
+foreign func flock(fd: Int32, operation: Int32): Int32
+
+@C
 foreign func free(p: CString): Unit
 
 public let FdOpenReadOnly: Int32 = 0
@@ -56,6 +63,15 @@ public let FdOpenReadWrite: Int32 = 2
 public let FdOpenCreate: Int32 = 0x40
 public let FdOpenExclusive: Int32 = 0x80
 public let FdOpenTruncate: Int32 = 0x200
+public let FdOpenNoFollow: Int32 = 0x20000
+public let FdOpenCloexec: Int32 = 0x80000
+
+private let AtEmptyPath: Int32 = 0x1000
+private let StatxType: UInt32 = 0x1
+private let StatxSize: UInt32 = 0x200
+private let StatxRegularMask: Int64 = 0xf000
+private let StatxRegularFile: Int64 = 0x8000
+private let FlockExclusiveNbOp: Int32 = 2 | 4
 
 public let MapProtRead: Int32 = 1
 public let MapProtWrite: Int32 = 2
@@ -103,23 +119,81 @@ private func checkPtr(p: CPointer<UInt8>): CPointer<UInt8> {
 
 public func OpenRead(path: String): Int32 {
     let cs = unsafe { LibC.mallocCString(path) }
-    let fd = unsafe { open(cs, FdOpenReadOnly, 0) }
+    let fd = unsafe { open(cs, FdOpenReadOnly | FdOpenCloexec, 0) }
+    unsafe { free(cs) }
+    return fd
+}
+
+public func OpenReadNoFollow(path: String): Int32 {
+    let cs = unsafe { LibC.mallocCString(path) }
+    let fd = unsafe { open(cs, FdOpenReadOnly | FdOpenNoFollow | FdOpenCloexec, 0) }
     unsafe { free(cs) }
     return fd
 }
 
 public func OpenCreateReadWrite(path: String): Int32 {
     let cs = unsafe { LibC.mallocCString(path) }
-    let fd = unsafe { open(cs, FdOpenReadWrite | FdOpenCreate | FdOpenExclusive | FdOpenTruncate, 0x180) }
+    let fd = unsafe { open(cs, FdOpenReadWrite | FdOpenCreate | FdOpenExclusive | FdOpenTruncate | FdOpenCloexec, 0x180) }
     unsafe { free(cs) }
     return fd
 }
 
 public func OpenCreateWriteExclusive(path: String): Int32 {
     let cs = unsafe { LibC.mallocCString(path) }
-    let fd = unsafe { open(cs, FdOpenWriteOnly | FdOpenCreate | FdOpenExclusive, 0x180) }
+    let fd = unsafe { open(cs, FdOpenWriteOnly | FdOpenCreate | FdOpenExclusive | FdOpenCloexec, 0x180) }
     unsafe { free(cs) }
     return fd
+}
+
+public func OpenCreateLockFile(path: String): Int32 {
+    let cs = unsafe { LibC.mallocCString(path) }
+    let fd = unsafe { open(cs, FdOpenReadWrite | FdOpenCreate | FdOpenCloexec, 0x180) }
+    unsafe { free(cs) }
+    return fd
+}
+
+public func FlockExclusiveNb(fd: Int32): Bool {
+    return unsafe { flock(fd, FlockExclusiveNbOp) } == 0
+}
+
+// FstatFd：对已打开 fd 做一次 statx(AT_EMPTY_PATH)，返回 (是否成功, 是否常规文件, 精确字节数)。
+public func FstatFd(fd: Int32): (Bool, Bool, Int64) {
+    let buf = MapAnon(256)
+    if (buf.isNull()) {
+        return (false, false, 0)
+    }
+    let cs = unsafe { LibC.mallocCString("") }
+    let rc = unsafe { statx(fd, cs, AtEmptyPath, StatxType | StatxSize, buf) }
+    unsafe { free(cs) }
+    if (rc != 0) {
+        UnmapRegion(buf, 256)
+        return (false, false, 0)
+    }
+    var mask: Int64 = 0
+    var mode: Int64 = 0
+    var size: Int64 = 0
+    unsafe {
+        var i: Int64 = 0
+        while (i < 4) {
+            mask = mask | (Int64((buf + i).read()) << (i * 8))
+            i += 1
+        }
+        i = 0
+        while (i < 2) {
+            mode = mode | (Int64((buf + 28 + i).read()) << (i * 8))
+            i += 1
+        }
+        i = 0
+        while (i < 8) {
+            size = size | (Int64((buf + 40 + i).read()) << (i * 8))
+            i += 1
+        }
+    }
+    UnmapRegion(buf, 256)
+    if ((mask & Int64(StatxType)) == 0 || (mask & Int64(StatxSize)) == 0) {
+        return (false, false, 0)
+    }
+    return (true, (mode & StatxRegularMask) == StatxRegularFile, size)
 }
 
 public func CloseFd(fd: Int32): Int32 {

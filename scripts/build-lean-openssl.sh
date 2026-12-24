@@ -25,15 +25,50 @@ PREFIX="${PREFIX:-$OUT/install}"
 JOBS="${JOBS:-$(nproc)}"
 MAKE_BIN="${MAKE:-make}"
 
-case "$OUT" in
-  /|/usr|/usr/*|/lib|/lib32|/lib64|/etc|/var)
-    echo "refusing unsafe OUT_DIR: $OUT" >&2
-    exit 1
-    ;;
-esac
-case "$PREFIX" in
-  /usr|/usr/*|/lib|/lib32|/lib64)
-    echo "refusing unsafe PREFIX: $PREFIX" >&2
+if [ -z "${OUT:-}" ]; then
+  echo "refusing empty OUT_DIR" >&2
+  exit 1
+fi
+if [ -z "${PREFIX:-}" ]; then
+  echo "refusing empty PREFIX" >&2
+  exit 1
+fi
+
+canon_dir() {
+  if command -v realpath >/dev/null 2>&1; then
+    realpath -m -- "$1" 2>/dev/null || printf '%s\n' "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+is_dangerous_dir() {
+  local p="$1"
+  [ -n "$p" ] || return 0
+  local c
+  c="$(canon_dir "$p")"
+  case "$c" in
+    /|/usr|/usr/*|/lib|/lib32|/lib64|/lib/*|/lib32/*|/lib64/*|/etc|/etc/*|/var|/var/*|/home|/home/*|/root|/root/*|/bin|/bin/*|/sbin|/sbin/*|/boot|/boot/*|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*|/opt|/opt/*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+if is_dangerous_dir "$OUT"; then
+  echo "refusing unsafe OUT_DIR: $OUT" >&2
+  exit 1
+fi
+if is_dangerous_dir "$PREFIX"; then
+  echo "refusing unsafe PREFIX: $PREFIX" >&2
+  exit 1
+fi
+OUT_CANON="$(canon_dir "$OUT")"
+PREFIX_CANON="$(canon_dir "$PREFIX")"
+case "$PREFIX_CANON" in
+  "$OUT_CANON"|"$OUT_CANON"/*) ;;
+  *)
+    echo "refusing PREFIX outside OUT_DIR: $PREFIX (OUT_DIR=$OUT)" >&2
     exit 1
     ;;
 esac

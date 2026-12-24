@@ -294,6 +294,7 @@ private func buildKeyIndex(out: HashMap<String, String>, data: HashMap<String, A
 
 public class Decoder {
     private let option: Option
+    private var decodeDepth: Int64 = 0
 
     public init(option: Option) {
         this.option = option
@@ -311,7 +312,21 @@ public class Decoder {
         return decodeValue("", data, target)
     }
 
+    private let MaxDecodeDepth: Int64 = 64
+
     private func decodeValue(name: String, data: Any, target: TypeInfo): Any {
+        if (this.decodeDepth >= this.MaxDecodeDepth) {
+            throw IllegalArgumentException("structure: decode nesting too deep (max ${this.MaxDecodeDepth})")
+        }
+        this.decodeDepth += 1
+        try {
+            return this.decodeValueInner(name, data, target)
+        } finally {
+            this.decodeDepth -= 1
+        }
+    }
+
+    private func decodeValueInner(name: String, data: Any, target: TypeInfo): Any {
         if (data is JsonNull) {
             // 对齐 Go encoding/json：JSON null 解到 slice/map/interface/pointer 时
             // 将目标设为 nil（Cangjie 集合无 nil，近似为空集合）；

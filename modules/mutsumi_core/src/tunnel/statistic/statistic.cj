@@ -339,7 +339,9 @@ public class TCPTracker <: Tracker & constant.Conn & net.SlabConn & net.WriteClo
         match (slabInner) {
             case Some(s) =>
                 let err = s.WriteSlab(slab, length)
-                acc.addUp(length)
+                if (err.isNone()) {
+                    acc.addUp(length)
+                }
                 return err
             case None =>
                 return Some(Exception("tcp tracker: inner is not slab-capable"))

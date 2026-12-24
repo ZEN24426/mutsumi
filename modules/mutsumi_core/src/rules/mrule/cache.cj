@@ -107,12 +107,11 @@ public func TryLoadOrBuildImage(providerName: String, behavior: P.RuleBehavior, 
     }
 
     let lockPath = cachePath + ".lock"
-    let lockFd = OpenCreateWriteExclusive(lockPath)
-    var gotLock = lockFd >= 0
-    if (gotLock) {
-        CloseFd(lockFd)
-    }
-    if (!gotLock) {
+    let lockFd = OpenCreateLockFile(lockPath)
+    if (lockFd < 0 || !FlockExclusiveNb(lockFd)) {
+        if (lockFd >= 0) {
+            CloseFd(lockFd)
+        }
         // 另一个进程正在编译：再试一次缓存；仍无则降级
         return tryOpen(cachePath, behavior, bufHash, sourceMtime)
     }
@@ -125,6 +124,7 @@ public func TryLoadOrBuildImage(providerName: String, behavior: P.RuleBehavior, 
         let ok = CompileRuleImage(sourcePath, behavior, sourceSize, bufHash, sourceMtime, tmpPath, cachePath)
         if (!ok) {
             UnlinkFile(tmpPath)
+            Warnln("[Provider] ${providerName} mrule build rejected (source=${sourceSize} bytes, limits exceeded or compile error)")
             return None
         }
         return tryOpen(cachePath, behavior, bufHash, sourceMtime)
@@ -133,6 +133,7 @@ public func TryLoadOrBuildImage(providerName: String, behavior: P.RuleBehavior, 
         return None
     } finally {
         UnlinkFile(lockPath)
+        CloseFd(lockFd)
     }
     return None
 }

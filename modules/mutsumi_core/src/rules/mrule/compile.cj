@@ -15,6 +15,12 @@ import mutsumi_core.component.trie.{COMPLEX_WILDCARD_BYTE, DOMAIN_STEP_BYTE, WIL
 import mutsumi_contract.constant.provider as P
 
 private let ReadChunkBytes: Int64 = 256 * 1024
+private let MaxRuleSourceBytes: Int64 = 64 * 1024 * 1024
+private let MaxRuleLineBytes: Int64 = 64 * 1024
+private let MaxDomainLines: Int64 = 4_000_000
+private let MaxDomainIndexEntries: Int64 = 4_000_000
+private let MaxDomainArenaBytes: Int64 = 192 * 1024 * 1024 + 64 * 1024
+private let MaxIpLines: Int64 = 2_000_000
 
 private func isAsciiWs(b: UInt8): Bool {
     return b == 32 || (b >= 9 && b <= 13)
@@ -43,22 +49,9 @@ private func scanTextLines(path: String, onLine: (CPointer<UInt8>, Int64) -> Uni
     var ok = true
     while (true) {
         if (used == cap) {
-            let ncap = cap * 2
-            let nb = MapAnon(ncap)
-            if (nb.isNull()) {
-                ok = false
-                break
-            }
-            unsafe {
-                var k: Int64 = 0
-                while (k < used) {
-                    (nb + k).write((buf + k).read())
-                    k += 1
-                }
-            }
-            UnmapRegion(buf, cap)
-            buf = nb
-            cap = ncap
+            // 单行超过读缓冲上限，拒绝继续翻倍分配。
+            ok = false
+            break
         }
         let want = cap - used
         let got = unsafe { PreadExact(fd, buf + used, want, fileOff) }
@@ -109,6 +102,7 @@ class DomainBuildCtx {
     let idxCap: Int64
     var idxCount: Int64 = 0
     var accepted: Int64 = 0
+    var lines: Int64 = 0
     var failed: Bool = false
 
     init(arena: CPointer<UInt8>, arenaCap: Int64, idx: CPointer<UInt32>, idxCap: Int64) {
@@ -320,6 +314,15 @@ class DomainBuildCtx {
 
     func processLine(raw: CPointer<UInt8>, rawLen: Int64): Unit {
         if (failed || rawLen <= 0) {
+            return
+        }
+        if (rawLen > MaxRuleLineBytes) {
+            failed = true
+            return
+        }
+        lines += 1
+        if (lines > MaxDomainLines) {
+            failed = true
             return
         }
         unsafe {
@@ -600,15 +603,17 @@ private func writeHeaderAndSeal(w: ImageWriter, sourceHash: UInt64,
 
 private func compileDomainTmp(sourcePath: String, finalPath: String, tmpPath: String,
     sourceSize: Int64, sourceHash: UInt64, sourceMtimeNs: Int64): Bool {
-    if (sourceSize > 512 * 1024 * 1024) {
+    if (sourceSize <= 0 || sourceSize > MaxRuleSourceBytes) {
         return false
     }
-    let arenaCap = RoundUpPage(sourceSize * 3 + 4096)
+    let rawArenaCap = sourceSize * 3 + 4096
+    let arenaCap = RoundUpPage(if (rawArenaCap > MaxDomainArenaBytes) { MaxDomainArenaBytes } else { rawArenaCap })
     let arena = MapAnon(arenaCap)
     if (arena.isNull()) {
         return false
     }
-    let idxCap = sourceSize * 2 + 16
+    let rawIdxCap = sourceSize * 2 + 16
+    let idxCap = if (rawIdxCap > MaxDomainIndexEntries) { MaxDomainIndexEntries } else { rawIdxCap }
     let idxBytes = RoundUpPage(idxCap * 4)
     let idxMap = MapAnon(idxBytes)
     if (idxMap.isNull()) {
@@ -850,10 +855,20 @@ class IpBuildCtx {
     let b4: IPSetBuilder = IPSetBuilder()
     let b6: IPSetBuilder = IPSetBuilder()
     var accepted: Int64 = 0
+    var lines: Int64 = 0
     var failed: Bool = false
 
     func processLine(raw: CPointer<UInt8>, rawLen: Int64): Unit {
         if (failed || rawLen <= 0) {
+            return
+        }
+        if (rawLen > MaxRuleLineBytes) {
+            failed = true
+            return
+        }
+        lines += 1
+        if (lines > MaxIpLines) {
+            failed = true
             return
         }
         unsafe {
@@ -902,7 +917,10 @@ class IpBuildCtx {
 }
 
 private func compileIpTmp(sourcePath: String, finalPath: String, tmpPath: String,
-    sourceHash: UInt64, sourceMtimeNs: Int64): Bool {
+    sourceSize: Int64, sourceHash: UInt64, sourceMtimeNs: Int64): Bool {
+    if (sourceSize <= 0 || sourceSize > MaxRuleSourceBytes) {
+        return false
+    }
     let ctx = IpBuildCtx()
     let scanOk = scanTextLines(sourcePath, { p: CPointer<UInt8>, len: Int64 => ctx.processLine(p, len) })
     if (!scanOk || ctx.failed) {
@@ -962,7 +980,7 @@ public func CompileRuleImage(sourcePath: String, behavior: P.RuleBehavior, sourc
         return compileDomainTmp(sourcePath, finalPath, tmpPath, sourceSize, sourceHash, sourceMtimeNs)
     }
     if (behavior == P.RuleBehavior.IPCIDR) {
-        return compileIpTmp(sourcePath, finalPath, tmpPath, sourceHash, sourceMtimeNs)
+        return compileIpTmp(sourcePath, finalPath, tmpPath, sourceSize, sourceHash, sourceMtimeNs)
     }
     return false
 }

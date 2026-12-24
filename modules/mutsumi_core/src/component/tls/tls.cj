@@ -284,11 +284,11 @@ public class TlsConn <: net.Conn & net.SlabConn & net.WithUpstream {
             if (closed) {
                 return (0, Some(net.ErrClosedException()))
             }
+            if (length < 0 || offset < 0 || offset > buffer.size || length > buffer.size - offset) {
+                return (0, Some(IllegalArgumentException("tls: read buffer out of range")))
+            }
             if (length == 0) {
                 return (0, None)
-            }
-            if (offset < 0 || offset + length > buffer.size) {
-                return (0, Some(IllegalArgumentException("tls: read buffer out of range")))
             }
             while (true) {
                 var rc: Int32 = 0
@@ -345,7 +345,7 @@ public class TlsConn <: net.Conn & net.SlabConn & net.WithUpstream {
             if (closed) {
                 return (0, Some(net.ErrClosedException()))
             }
-            if (offset < 0 || offset + length > buffer.size) {
+            if (length < 0 || offset < 0 || offset > buffer.size || length > buffer.size - offset) {
                 return (0, Some(IllegalArgumentException("tls: write buffer out of range")))
             }
             if (length == 0) {
@@ -796,16 +796,28 @@ public func Client(conn: net.Conn, config: TLSConfig): (Option<TlsConn>, Option<
     // SNI + 校验主机名
     if (config.ServerName != "") {
         let sni = toCString(config.ServerName)
-        let _ = unsafe { SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, sni) }
+        try {
+            let _ = unsafe { SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, sni) }
+        } finally {
+            freeCString(sni)
+        }
     }
     if (fpPin.isSome()) {
         // 指纹模式不做 hostname 预校验（握手后按链验证）
     } else if (config.NameCertVerify != "") {
         let host = toCString(config.NameCertVerify)
-        let _ = unsafe { SSL_set1_host(ssl, host) }
+        try {
+            let _ = unsafe { SSL_set1_host(ssl, host) }
+        } finally {
+            freeCString(host)
+        }
     } else if (config.ServerName != "" && !config.InsecureSkipVerify) {
         let host = toCString(config.ServerName)
-        let _ = unsafe { SSL_set1_host(ssl, host) }
+        try {
+            let _ = unsafe { SSL_set1_host(ssl, host) }
+        } finally {
+            freeCString(host)
+        }
     }
     return finishSetup(ctx, ssl, conn, false, verifyFp: fpPin,
         handshakeTimeoutMs: config.HandshakeTimeoutMs)
@@ -994,7 +1006,11 @@ func verifyFingerprint(ssl: CPointer<Unit>, pin: FingerprintPin): Option<Excepti
                 let param = unsafe { X509_STORE_CTX_get0_param(vctx) }
                 if (!param.isNull()) {
                     let name = toCString(pin.dnsName)
-                    let _ = unsafe { X509_VERIFY_PARAM_set1_host(param, name, 0) }
+                    try {
+                        let _ = unsafe { X509_VERIFY_PARAM_set1_host(param, name, 0) }
+                    } finally {
+                        freeCString(name)
+                    }
                 }
             }
             ok = unsafe { X509_verify_cert(vctx) } == 1
@@ -1067,6 +1083,9 @@ func finishSetup(ctx: CPointer<Unit>, ssl: CPointer<Unit>, conn: net.Conn,
 // 自定义 CA PEM → X509_STORE（支持多证书 PEM 连续装载）
 func loadCaPem(ctx: CPointer<Unit>, caPem: String): Option<Exception> {
     let bytes = caPem.toArray()
+    if (Int64(bytes.size) > LargeSlabSize) {
+        return Some(Exception("tls: CA PEM too large (${bytes.size} > ${LargeSlabSize})"))
+    }
     let ok = pinned(bytes, { p =>
         let bio = unsafe { BIO_new_mem_buf(p, Int32(bytes.size)) }
         if (bio.isNull()) {
@@ -1106,6 +1125,9 @@ class CertUseState {
 func useCertKey(ctx: CPointer<Unit>, certPem: String, keyPem: String): Option<Exception> {
     // 证书
     let cb = certPem.toArray()
+    if (Int64(cb.size) > LargeSlabSize) {
+        return Some(Exception("tls: certificate PEM too large (${cb.size} > ${LargeSlabSize})"))
+    }
     let st = CertUseState()
     let certOk = pinned(cb, { p =>
         let bio = unsafe { BIO_new_mem_buf(p, Int32(cb.size)) }
@@ -1138,6 +1160,9 @@ func useCertKey(ctx: CPointer<Unit>, certPem: String, keyPem: String): Option<Ex
     }
     // 私钥
     let kb = keyPem.toArray()
+    if (Int64(kb.size) > LargeSlabSize) {
+        return Some(Exception("tls: key PEM too large (${kb.size} > ${LargeSlabSize})"))
+    }
     let keyOk = pinned(kb, { p =>
         let bio = unsafe { BIO_new_mem_buf(p, Int32(kb.size)) }
         if (bio.isNull()) {

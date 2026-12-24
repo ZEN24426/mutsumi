@@ -10,8 +10,15 @@ import mutsumi_base.common.netip
 import mutsumi_core.component.cidr.IpCidrSet
 import mutsumi_core.component.resource.FileVehicle
 import mutsumi_core.component.trie.{DomainSet, DomainSetBuilder}
+
 import mutsumi_contract.constant
 import mutsumi_contract.constant.provider as P
+
+@C
+foreign func symlink(target: CString, linkpath: CString): Int32
+
+@C
+foreign func free(p: CString): Unit
 
 func testPutU32(a: Array<Byte>, off: Int64, v: UInt32): Unit {
     var i: Int64 = 0
@@ -355,6 +362,115 @@ class MRuleEngineTests {
         }
         @Assert(testCountFds() <= fdBound)
         @Assert(!testMapsHas(p))
+    }
+
+    @TestCase
+    func compileRejectsOversizedSourceAndLineWithoutResidue() {
+        let dir = testTempDir("limits")
+        let srcPath = "${dir}/small.txt"
+        let smallBuf = testWriteText(srcPath, "ok.example\n")
+        let tmpPath = "${dir}/small.tmp"
+        let finalPath = "${dir}/small.mrule"
+        let maxSource: Int64 = 64 * 1024 * 1024
+        @Assert(!CompileRuleImage(srcPath, P.RuleBehavior.Domain, maxSource + 1, UInt64(42), 99,
+            tmpPath, finalPath))
+        @Assert(!fs.exists(tmpPath))
+        @Assert(!fs.exists(finalPath))
+        @Assert(!CompileRuleImage(srcPath, P.RuleBehavior.IPCIDR, maxSource + 1, UInt64(77), 123,
+            tmpPath, finalPath))
+        @Assert(!fs.exists(tmpPath))
+        @Assert(!fs.exists(finalPath))
+
+        let tooLong = String.fromUtf8(Array<Byte>(64 * 1024 + 1, repeat: 97)) + "\n"
+        let longPath = "${dir}/long.txt"
+        let longBuf = testWriteText(longPath, tooLong)
+        @Assert(!CompileRuleImage(longPath, P.RuleBehavior.Domain, longBuf.size, UInt64(42), 99,
+            tmpPath, finalPath))
+        @Assert(!fs.exists(tmpPath))
+        @Assert(!fs.exists(finalPath))
+        @Assert(!CompileRuleImage(longPath, P.RuleBehavior.IPCIDR, longBuf.size, UInt64(77), 123,
+            tmpPath, finalPath))
+        @Assert(!fs.exists(tmpPath))
+        @Assert(!fs.exists(finalPath))
+        @Assert(MRuleRegistry.Live() == 0)
+
+        // 小输入仍可编译，确认限制没有误伤正常路径。
+        @Assert(CompileRuleImage(srcPath, P.RuleBehavior.Domain, smallBuf.size, UInt64(42), 99,
+            tmpPath, finalPath))
+        let img = MRuleImage.OpenValidated(finalPath, Some(P.RuleBehavior.Domain), Some(UInt64(42)), Some(99)).getOrThrow()
+        @Assert(img.ruleCount == 1)
+        img.Release()
+        @Assert(MRuleRegistry.Live() == 0)
+    }
+
+    @TestCase
+    func symlinkDirectoryAndSizeMismatchRejected() {
+        let dir = testTempDir("toctou")
+        let lines: Array<String> = ["safe.example", "*.safe.example"]
+        let (goodPath, _) = testCompileDomain(dir, "good", lines)
+
+        let linkPath = "${dir}/link.mrule"
+        let targetCs = unsafe { LibC.mallocCString(goodPath) }
+        let linkCs = unsafe { LibC.mallocCString(linkPath) }
+        let rc = unsafe { symlink(targetCs, linkCs) }
+        unsafe { free(targetCs) }
+        unsafe { free(linkCs) }
+        @Assert(rc == 0)
+        @Assert(fs.exists(linkPath))
+
+        let fdBound = testCountFds()
+        @Assert(MRuleImage.OpenValidated(linkPath, None, None, None).isNone())
+        @Assert(MRuleImage.OpenValidated(dir, None, None, None).isNone())
+        @Assert(MRuleRegistry.Live() == 0)
+        @Assert(testCountFds() <= fdBound)
+
+        let good = fs.File.readFrom(goodPath)
+        let extra = Array<Byte>(good.size + 1, repeat: 0)
+        extra[0..good.size] = good
+        extra[good.size] = 0
+        let extraPath = "${dir}/extra.mrule"
+        fs.File.writeTo(extraPath, extra)
+        @Assert(MRuleImage.OpenValidated(extraPath, None, None, None).isNone())
+        @Assert(MRuleRegistry.Live() == 0)
+        @Assert(testCountFds() <= fdBound)
+    }
+
+    @TestCase
+    func staleLockFileRecoveredAfterCrash() {
+        let dir = testTempDir("stale-lock")
+        constant.Path.SetRuleCacheDir("${dir}/cache")
+        let srcPath = "${dir}/rules.txt"
+        let buf = testWriteText(srcPath, "stale.example\n*.stale.example\n")
+        let v = FileVehicle(srcPath)
+        let identity = "prov-stale-1|${P.RuleBehavior.Domain.toString()}|${P.RuleFormat.TextRule.toString()}|${v.Url()}"
+        let cachePath = constant.Path.RuleCachePath(identity)
+        let lockPath = cachePath + ".lock"
+        try {
+            fs.Directory.create("${dir}/cache", recursive: true)
+            // 模拟上次进程崩溃遗留的锁文件：旧实现会永久降级。
+            testWriteText(lockPath, "stale-pid-999999\n")
+            let fdBound = testCountFds()
+            let r1 = TryLoadOrBuildImage("prov-stale-1", P.RuleBehavior.Domain, P.RuleFormat.TextRule, v, buf)
+            @Assert(r1.isSome())
+            @Assert(r1.getOrThrow().DomainContains("stale.example"))
+            r1.getOrThrow().Release()
+            @Assert(MRuleRegistry.Live() == 0)
+            @Assert(!fs.exists(lockPath))
+            @Assert(testCountFds() <= fdBound)
+
+            // 缓存损坏 + 遗留锁：应接管锁并重建，结束后同样清理锁文件。
+            testWriteText(cachePath, "broken-cache")
+            testWriteText(lockPath, "stale-pid-999998\n")
+            let r2 = TryLoadOrBuildImage("prov-stale-1", P.RuleBehavior.Domain, P.RuleFormat.TextRule, v, buf)
+            @Assert(r2.isSome())
+            @Assert(r2.getOrThrow().DomainContains("x.stale.example"))
+            r2.getOrThrow().Release()
+            @Assert(MRuleRegistry.Live() == 0)
+            @Assert(!fs.exists(lockPath))
+            @Assert(testCountFds() <= fdBound)
+        } finally {
+            constant.Path.SetRuleCacheDir("")
+        }
     }
 
     @TestCase

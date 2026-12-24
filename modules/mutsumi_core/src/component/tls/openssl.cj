@@ -22,6 +22,9 @@ package mutsumi_core.component.tls
 import mutsumi_base.common.pool.{RawSlab, SmallSlabPool, LargeSlabPool, SmallSlabSize,
     LargeSlabSize, CopyArrayToRaw}
 
+@C
+foreign func free(p: CString): Unit
+
 // ===== libssl =====
 
 @C
@@ -238,11 +241,16 @@ let TLS1_2_VERSION_HEX: IntNative = 0x0303
 
 // ===== 底层辅助 =====
 
-// String → C 字符串（NUL 结尾；LibC.mallocCString 分配，交给 SSL_ctrl 内部
-// 复制后由调用方负责生命周期——OpenSSL SET_TLSEXT_HOSTNAME 会 strdup，本层
-// 不释放亦可；显式 free 见 freeCString）
+// String → C 字符串（NUL 结尾；LibC.mallocCString 分配，交给 SSL_ctrl/SSL_set1_host
+// 内部复制后由调用方在 finally 中 freeCString 释放）。
 func toCString(s: String): CString {
     return unsafe { LibC.mallocCString(s) }
+}
+
+func freeCString(p: CString): Unit {
+    if (!p.isNull()) {
+        unsafe { free(p) }
+    }
 }
 
 // CPointer<UInt8> 前 n 字节 → String（ALPN 等短串）

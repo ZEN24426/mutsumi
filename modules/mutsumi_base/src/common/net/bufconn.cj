@@ -232,8 +232,11 @@ public class BufferedConn <: ExtendedConn & SlabConn & WriteCloser {
     // 堆外读：先把本壳已预读未消费的字节按原序倒进 slab（可能多轮，因为
     // Peek 会把内部缓冲扩到任意大），倒空后才转内层原生读。顺序不变、不丢尾。
     public func PendingSlab(slab: RawSlab): (Int64, Option<Exception>) {
-        let (pending, _) = r.DrainRaw(slab)
-        return (pending, None)
+        let (pending, derr) = r.DrainRaw(slab)
+        if (pending > 0) {
+            return (pending, None)
+        }
+        return (pending, derr)
     }
 
     public func OnSpliced(n: Int64, asRead: Bool): Unit {

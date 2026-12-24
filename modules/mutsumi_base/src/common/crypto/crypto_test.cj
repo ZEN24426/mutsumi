@@ -4,6 +4,8 @@ import std.collection.ArrayList
 import std.unittest.*
 import std.unittest.testmacro.*
 
+import mutsumi_base.common.pool.LargeSlabSize
+
 func testHexVal(c: Byte): Int64 {
     let v = Int64(c)
     if (v >= 48 && v <= 57) {
@@ -204,6 +206,81 @@ class CryptoRandAndEvpTests {
             threwNonce = true
         }
         @Assert(threwNonce)
+    }
+
+    @TestCase
+    func evpGcmInternalValidatesKeyNonceAndRanges() {
+        let key = Array<Byte>(16, repeat: 7)
+        let key32 = Array<Byte>(32, repeat: 9)
+        let nonce = Array<Byte>(12, repeat: 1)
+        let empty = Array<Byte>(0, repeat: 0)
+        let pt = testFromHex("001122334455")
+
+        let badKeys = [0, 1, 15, 17, 23, 24, 33, 64]
+        for (n in badKeys) {
+            var threw = false
+            try {
+                let _ = evpGCMSeal(Array<Byte>(n, repeat: 0), nonce, pt, empty)
+            } catch (_) {
+                threw = true
+            }
+            @Assert(threw)
+        }
+        for (n in [0, 1, 11, 13, 16]) {
+            var threw = false
+            try {
+                let _ = evpGCMSeal(key, Array<Byte>(n, repeat: 0), pt, empty)
+            } catch (_) {
+                threw = true
+            }
+            @Assert(threw)
+        }
+
+        let ct = evpGCMSeal(key, nonce, pt, empty)
+        @Assert(ct.size == pt.size + 16)
+        let (plain, oerr) = evpGCMOpen(key, nonce, ct, empty)
+        @Assert(oerr.isNone() && testToHex(plain) == testToHex(pt))
+        let (_, errKey) = evpGCMOpen(Array<Byte>(15, repeat: 0), nonce, ct, empty)
+        @Assert(errKey.isSome())
+        let (_, errNonce) = evpGCMOpen(key, Array<Byte>(11, repeat: 0), ct, empty)
+        @Assert(errNonce.isSome())
+
+        // SealInto：输入/输出范围越界与超大 payload 均在触碰 EVP 前拒绝。
+        let out = Array<Byte>(pt.size + 16, repeat: 0)
+        let badRanges: Array<(Int64, Int64, Int64)> = [(-1, 1, 0), (0, -1, 0),
+            (pt.size + 1, 0, 0), (pt.size, 1, 0), (0, pt.size, -1),
+            (0, pt.size, out.size), (0, pt.size, out.size - 1)]
+        for ((ptOff, ptLen, outOff) in badRanges) {
+            var threw = false
+            try {
+                evpGCMSealInto(key, nonce, pt, ptOff, ptLen, empty, out, outOff)
+            } catch (_) {
+                threw = true
+            }
+            @Assert(threw)
+        }
+        let huge = Array<Byte>(LargeSlabSize, repeat: 0)
+        let hugeOut = Array<Byte>(LargeSlabSize + 16, repeat: 0)
+        var threwHuge = false
+        try {
+            evpGCMSealInto(key, nonce, huge, 0, huge.size, empty, hugeOut, 0)
+        } catch (_) {
+            threwHuge = true
+        }
+        @Assert(threwHuge)
+        var threwAad = false
+        try {
+            let _ = evpGCMSeal(key, nonce, pt, Array<Byte>(LargeSlabSize + 1, repeat: 0))
+        } catch (_) {
+            threwAad = true
+        }
+        @Assert(threwAad)
+
+        // 合法 SealInto 往返。
+        let out2 = Array<Byte>(pt.size + 16, repeat: 0)
+        evpGCMSealInto(key32, nonce, pt, 0, pt.size, empty, out2, 0)
+        let (plain2, oerr2) = evpGCMOpen(key32, nonce, out2, empty)
+        @Assert(oerr2.isNone() && testToHex(plain2) == testToHex(pt))
     }
 
     @TestCase

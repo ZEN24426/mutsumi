@@ -52,6 +52,7 @@ public class EmbedController {
     // 内部用字符串记账（Cangjie 简单枚举不支持 ==/插值），对外以 EmbedState 呈现。
     private var state: String = "idle"
     private var busy = false
+    private var stopPending = false
     private var lastError: Option<String> = None
 
     public init() {
@@ -105,7 +106,7 @@ public class EmbedController {
     public func Start(configBytes!: Array<Byte> = Array<Byte>(0, repeat: 0),
         options!: Array<(config.Config) -> Unit> = Array<(config.Config) -> Unit>()): Option<Exception> {
         this.mux.lock()
-        let allowed = this.state == "idle" || this.state == "stopped" // stopped：B-3 允许但按冷启对待
+        let allowed = (this.state == "idle" || this.state == "stopped") && !this.stopPending
         if (!allowed || this.busy) {
             let s = this.state
             let b = this.busy
@@ -120,6 +121,7 @@ public class EmbedController {
         }
         this.state = "starting"
         this.busy = true
+        this.stopPending = false
         this.lastError = None
         this.mux.unlock()
         let bytes = configBytes
@@ -144,10 +146,14 @@ public class EmbedController {
     /// 失败不改写运行态：状态保持 Running，原因记入 LastError。
     public func Reload(configBytes: Array<Byte>): Option<Exception> {
         this.mux.lock()
-        if (this.state != "running" || this.busy) {
+        if (this.state != "running" || this.busy || this.stopPending) {
             let s = this.state
             let b = this.busy
+            let sp = this.stopPending
             this.mux.unlock()
+            if (sp) {
+                return Some(Exception("embed: Stop is in progress"))
+            }
             if (b) {
                 return Some(Exception("embed: another operation is in flight"))
             }
@@ -192,31 +198,48 @@ public class EmbedController {
     /// Stop 执行收尾清单并返回收据：None = 可证项全部证毕；Some = 有未证/失败项
     /// （外部 fd 与内核状态均不受影响，可复查 LastError）。幂等：非运行态调用直接成功。
     public func Stop(releaseRules!: Bool = true): Option<Exception> {
-        this.mux.lock()
-        let live = this.state == "running" || this.state == "failed"
-        if (!live) {
-            if (this.state == "starting") {
+        // 等待并发 Stop / 在途 Reload 落定：Stop 期间置 stopPending 阻止新 Reload，
+        // 直到 busy 清零后再原子切到 stopping。
+        while (true) {
+            this.mux.lock()
+            let st = this.state
+            if (st == "starting") {
                 // 装配在途：拒绝并发 Stop，宿主等 WaitReady 再停
                 this.mux.unlock()
                 return Some(Exception("embed: Stop rejected while assembling; wait for WaitReady first (B-8)"))
             }
-            let st = this.state
-            this.mux.unlock()
-            // Stop(releaseRules:false) 之后仍允许再一次默认 Stop() 补做规则映射释放。
-            if (st == "stopped" && releaseRules) {
-                try {
-                    let remaining = executor.ShutdownRules()
-                    if (remaining > 0) {
-                        return Some(Exception("rule mmap regions still live after stop: ${remaining}"))
-                    }
-                } catch (e: Exception) {
-                    return Some(Exception("rule shutdown: ${e.message}"))
-                }
+            if (st == "stopping") {
+                this.mux.unlock()
+                sleep(Duration.millisecond * 5)
+                continue
             }
-            return None // idle/stopping/stopped：幂等空操作
+            let live = st == "running" || st == "failed"
+            if (!live) {
+                this.mux.unlock()
+                // Stop(releaseRules:false) 之后仍允许再一次默认 Stop() 补做规则映射释放。
+                if (st == "stopped" && releaseRules) {
+                    try {
+                        let remaining = executor.ShutdownRules()
+                        if (remaining > 0) {
+                            return Some(Exception("rule mmap regions still live after stop: ${remaining}"))
+                        }
+                    } catch (e: Exception) {
+                        return Some(Exception("rule shutdown: ${e.message}"))
+                    }
+                }
+                return None // idle/stopped：幂等空操作
+            }
+            if (this.busy) {
+                this.stopPending = true
+                this.mux.unlock()
+                sleep(Duration.millisecond * 5)
+                continue
+            }
+            this.stopPending = false
+            this.state = "stopping"
+            this.mux.unlock()
+            break
         }
-        this.state = "stopping"
-        this.mux.unlock()
         var problems = ArrayList<String>()
         // ① TUN：外部 fd 场景的唯一"证明退出"路径（G-1/G-3）；不关宿主 fd。
         try {
@@ -251,6 +274,8 @@ public class EmbedController {
         }
         this.mux.lock()
         this.state = "stopped"
+        this.stopPending = false
+        this.busy = false
         if (problems.size > 0) {
             var joined = ""
             for (p in problems) {

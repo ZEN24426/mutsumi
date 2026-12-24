@@ -79,21 +79,27 @@ public func FindProcessName(network: String, srcIP: netip.Addr, srcPort: Int64):
 // readLink：readlink(2)。失败返回 ("", false)。
 func readLink(path: String): (String, Bool) {
     let slab = SmallSlabPool.Borrow()
-    let cs = unsafe { LibC.mallocCString(path) }
     try {
-        let n = unsafe { readlink(cs, slab.ptr, 4096) }
-        var out = ""
-        if (n > 0) {
-            let len = Int64(n)
-            let raw = Array<UInt8>(len, { _ => UInt8(0) })
-            for (i in 0..len) {
-                raw[i] = unsafe { slab.ptr.read(i) }
-            }
-            out = String.fromUtf8(raw)
+        let cs = unsafe { LibC.mallocCString(path) }
+        if (cs.isNull()) {
+            return ("", false)
         }
-        return (out, n > 0)
+        try {
+            let n = unsafe { readlink(cs, slab.ptr, 4096) }
+            var out = ""
+            if (n > 0) {
+                let len = Int64(n)
+                let raw = Array<UInt8>(len, { _ => UInt8(0) })
+                for (i in 0..len) {
+                    raw[i] = unsafe { slab.ptr.read(i) }
+                }
+                out = String.fromUtf8(raw)
+            }
+            return (out, n > 0)
+        } finally {
+            unsafe { free(cs) }
+        }
     } finally {
-        unsafe { free(cs) }
         SmallSlabPool.Release(slab)
     }
 }

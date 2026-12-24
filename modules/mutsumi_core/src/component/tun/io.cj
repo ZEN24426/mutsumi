@@ -134,14 +134,14 @@ func pollReady(fd: Int32, wakeR: Int32): (Bool, Option<Exception>) {
 
 // FdTun：基于文件描述符的 TUN 连接。
 public class FdTun <: TunIO {
-    private let fd: Int32
     private let owns: Bool
+    private var fd: Int32
     private let wmux = Mutex()
     private var closed: Bool = false
     private var wakeR: Int32 = -1
     private var wakeW: Int32 = -1
-    private var activeReaders: Int64 = 0
-    private var wakeFdsClosed: Bool = false
+    private var activeIO: Int64 = 0
+    private var fdsClosed: Bool = false
 
     // 复用外部 fd（如鸿蒙 VPN 扩展传入；owns=false 时 Close 不关闭 fd，
     // 阻塞中的 Read 由唤醒管道秒级退出，见 gaps G-3）。
@@ -191,29 +191,29 @@ public class FdTun <: TunIO {
         return this.fd
     }
 
-    // beginRead/endRead 成对出现：Close 据此判断"是否还有读者挂在 poll 上"，
-    // 只有最后一个读者退出后才回收唤醒管道 fd，避免关 fd 与并发 poll 竞态。
-    func beginRead(): Bool {
+    // beginIO/endIO 成对出现：所有可能触碰 fd/唤醒管道的读写都计入在途数，
+    // Close 后主 fd 与唤醒管道只在最后一个在途操作退出后才真正关闭。
+    func beginIO(): Bool {
         this.wmux.lock()
         if (this.closed) {
             this.wmux.unlock()
             return false
         }
-        this.activeReaders = this.activeReaders + 1
+        this.activeIO = this.activeIO + 1
         this.wmux.unlock()
         return true
     }
 
-    func endRead(): Unit {
+    func endIO(): Unit {
         this.wmux.lock()
-        this.activeReaders = this.activeReaders - 1
-        if (this.closed && !this.wakeFdsClosed && this.activeReaders == 0) {
-            this.closeWakeLocked()
+        this.activeIO = this.activeIO - 1
+        if (this.closed && !this.fdsClosed && this.activeIO == 0) {
+            this.closeFdsLocked()
         }
         this.wmux.unlock()
     }
 
-    func closeWakeLocked(): Unit {
+    func closeFdsLocked(): Unit {
         if (this.wakeR >= 0) {
             let _ = unsafe { close(this.wakeR) }
             this.wakeR = -1
@@ -222,21 +222,36 @@ public class FdTun <: TunIO {
             let _ = unsafe { close(this.wakeW) }
             this.wakeW = -1
         }
-        this.wakeFdsClosed = true
+        // owns=false（外部注入 fd）：绝不关闭宿主的 fd——唤醒只靠唤醒管道字节。
+        if (this.owns && this.fd >= 0) {
+            let _ = unsafe { close(this.fd) }
+            this.fd = -1
+        }
+        this.fdsClosed = true
+    }
+
+    func validRange(b: Array<Byte>, offset: Int64, length: Int64): Bool {
+        if (offset < 0 || length < 0 || offset > b.size) {
+            return false
+        }
+        return length <= b.size - offset
     }
 
     public func Read(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
-        if (length <= 0 || this.closed) {
+        if (!this.validRange(b, offset, length)) {
+            return (0, Some(IllegalArgumentException("tun: read buffer out of range")))
+        }
+        if (length == 0) {
             return (0, Some(io.EOFException()))
         }
-        // 无唤醒管道（pipe() 失败兜底）：保持旧版纯阻塞 read 语义。
-        if (this.wakeR < 0) {
-            return this.rawRead(b, offset, length)
-        }
-        if (!this.beginRead()) {
+        if (!this.beginIO()) {
             return (0, Some(io.EOFException()))
         }
         try {
+            // 无唤醒管道（pipe() 失败兜底）：保持旧版纯阻塞 read 语义。
+            if (this.wakeR < 0) {
+                return this.rawRead(b, offset, length)
+            }
             let (ready, perr) = pollReady(this.fd, this.wakeR)
             if (perr.isSome()) {
                 return (0, perr)
@@ -246,7 +261,7 @@ public class FdTun <: TunIO {
             }
             return this.rawRead(b, offset, length)
         } finally {
-            this.endRead()
+            this.endIO()
         }
     }
 
@@ -273,7 +288,10 @@ public class FdTun <: TunIO {
     }
 
     public func Write(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
-        if (length <= 0 || this.closed) {
+        if (!this.validRange(b, offset, length)) {
+            return (0, Some(IllegalArgumentException("tun: write buffer out of range")))
+        }
+        if (length == 0) {
             return (0, Some(Exception("tun: write on closed")))
         }
         if (length > LargeSlabSize) {
@@ -283,15 +301,25 @@ public class FdTun <: TunIO {
         let slab = if (small) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
         try {
             CopyArrayToRaw(b, offset, slab.ptr, length)
-            this.wmux.lock()
+            if (!this.beginIO()) {
+                return (0, Some(Exception("tun: write on closed")))
+            }
             try {
-                let n = unsafe { write(this.fd, slab.ptr, IntNative(length)) }
-                if (n < 0) {
-                    return (0, Some(Exception("tun: write failed")))
+                this.wmux.lock()
+                try {
+                    if (this.closed) {
+                        return (0, Some(Exception("tun: write on closed")))
+                    }
+                    let n = unsafe { write(this.fd, slab.ptr, IntNative(length)) }
+                    if (n < 0) {
+                        return (0, Some(Exception("tun: write failed")))
+                    }
+                    return (Int64(n), None)
+                } finally {
+                    this.wmux.unlock()
                 }
-                return (Int64(n), None)
             } finally {
-                this.wmux.unlock()
+                this.endIO()
             }
         } finally {
             if (small) { SmallSlabPool.Release(slab) } else { LargeSlabPool.Release(slab) }
@@ -305,18 +333,14 @@ public class FdTun <: TunIO {
             return
         }
         this.closed = true
-        // 先写唤醒字节让挂在 poll 上的读纤程毫秒级退出；唤醒管道 fd 的回收
-        // 推迟到最后一个读者退出之后（避免"关 fd 与并发 poll"的 UB 竞态）。
+        // 先写唤醒字节让挂在 poll 上的读纤程毫秒级退出；主 fd 与唤醒管道 fd
+        // 的回收推迟到最后一个在途读写退出之后（避免"关 fd 与并发 poll/read/write"竞态）。
         if (this.wakeW >= 0) {
             writeWakeByte(this.wakeW)
         }
-        if (this.activeReaders == 0) {
-            this.closeWakeLocked()
+        if (this.activeIO == 0) {
+            this.closeFdsLocked()
         }
         this.wmux.unlock()
-        // owns=false（外部注入 fd）：绝不关闭宿主的 fd——唤醒只靠上面的管道字节。
-        if (this.owns) {
-            let _ = unsafe { close(this.fd) }
-        }
     }
 }

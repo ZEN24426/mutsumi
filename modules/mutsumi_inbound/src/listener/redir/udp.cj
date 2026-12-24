@@ -14,7 +14,7 @@ import std.sync.Mutex
 import mutsumi_inbound.adapter.inbound
 import mutsumi_base.common.net
 import mutsumi_base.common.netip
-import mutsumi_base.common.pool.{TinySlabPool, SmallSlabPool, LargeSlabPool, SmallSlabSize, CopyArrayToRaw, CopyRawToArray}
+import mutsumi_base.common.pool.{TinySlabPool, SmallSlabPool, LargeSlabPool, SmallSlabSize, LargeSlabSize, CopyArrayToRaw, CopyRawToArray}
 import mutsumi_contract.constant
 
 // ===== libc FFI =====
@@ -247,6 +247,12 @@ class TproxyUdpPacket <: constant.UDPPacket {
     }
 
     public func WriteBack(b: Array<Byte>, _: net.Addr): (Int64, Option<Exception>) {
+        if (b.size == 0) {
+            return (0, None)
+        }
+        if (b.size < 0 || Int64(b.size) > LargeSlabSize) {
+            return (0, Some(Exception("tproxy udp: reply payload too large")))
+        }
         this.reply(b)
         return (b.size, None)
     }
@@ -268,6 +274,7 @@ public class UdpListener <: constant.Listener {
     private let lock: Mutex = Mutex()
     private let replyLock: Mutex = Mutex()
     private let replyFds: HashMap<String, Int32> = HashMap<String, Int32>()
+    private var replyClosed: Bool = false
     private var fd: Int32 = -1
     private var running: Bool = true
     private var epSlot: Option<net.EpollSlot> = None
@@ -342,6 +349,7 @@ public class UdpListener <: constant.Listener {
         }
         replyLock.lock()
         try {
+            replyClosed = true
             for ((_, f) in replyFds) {
                 let _ = unsafe { close(f) }
             }
@@ -351,47 +359,83 @@ public class UdpListener <: constant.Listener {
         }
     }
 
-    private func replyFd(key: String, dstIp: Array<UInt8>, dstPort: Int64): Int32 {
+    // replyFdLocked：调用方必须持有 replyLock。返回的 fd 在整个临界区外仍可能
+    // 被 sendto 使用，因此 sendReply 会把 sendto 一并放在同一把锁内，
+    // 避免 Close/淘汰并发关闭正在发送的 socket。
+    private func replyFdLocked(key: String, dstIp: Array<UInt8>, dstPort: Int64): Int32 {
+        if (replyClosed) {
+            return -1
+        }
+        if (let Some(f) <- replyFds.get(key)) {
+            return f
+        }
+        let s = unsafe { socket(afInet, sockDgram | sockNonBlock | sockCloexec, 0) }
+        if (s < 0) {
+            return -1
+        }
+        let meta = TinySlabPool.Borrow()
+        var br: Int32 = -1
+        try {
+            writeU32LERaw(meta.ptr, 0, 1)
+            let _ = unsafe { setsockopt(s, solIp, ipTransparent, meta.ptr, 4) }
+            let saPtr = unsafe { meta.ptr + 32 }
+            writeSockaddrV4Raw(dstIp, dstPort, saPtr)
+            br = unsafe { bind(s, saPtr, 16) }
+        } finally {
+            TinySlabPool.Release(meta)
+        }
+        if (br != 0) {
+            let _ = unsafe { close(s) }
+            return -1
+        }
+        if (replyFds.size >= 512) {
+            // 简单上限：逐出任意一条，避免无界增长。
+            var victim = ""
+            for ((k, _) in replyFds) {
+                victim = k
+                break
+            }
+            if (victim != "") {
+                if (let Some(vf) <- replyFds.get(victim)) {
+                    let _ = unsafe { close(vf) }
+                }
+                let _ = replyFds.remove(victim)
+            }
+        }
+        replyFds.add(key, s)
+        return s
+    }
+
+    private func sendReply(key: String, dstIp: Array<UInt8>, dstPort: Int64,
+        clientSa: Array<UInt8>, b: Array<Byte>): Unit {
+        if (b.size <= 0 || Int64(b.size) > LargeSlabSize) {
+            return
+        }
         replyLock.lock()
         try {
-            if (let Some(f) <- replyFds.get(key)) {
-                return f
+            let f = replyFdLocked(key, dstIp, dstPort)
+            if (f < 0) {
+                return
             }
-            let s = unsafe { socket(afInet, sockDgram, 0) }
-            if (s < 0) {
-                return -1
-            }
-            let meta = TinySlabPool.Borrow()
-            var br: Int32 = -1
+            let bSmall = Int64(b.size) <= SmallSlabSize
+            let bSlab = if (bSmall) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
+            let t = TinySlabPool.Borrow()
             try {
-                writeU32LERaw(meta.ptr, 0, 1)
-                let _ = unsafe { setsockopt(s, solIp, ipTransparent, meta.ptr, 4) }
-                let saPtr = unsafe { meta.ptr + 32 }
-                writeSockaddrV4Raw(dstIp, dstPort, saPtr)
-                br = unsafe { bind(s, saPtr, 16) }
-            } finally {
-                TinySlabPool.Release(meta)
-            }
-            if (br != 0) {
-                let _ = unsafe { close(s) }
-                return -1
-            }
-            if (replyFds.size >= 512) {
-                // 简单上限：逐出任意一条，避免无界增长。
-                var victim = ""
-                for ((k, _) in replyFds) {
-                    victim = k
-                    break
-                }
-                if (victim != "") {
-                    if (let Some(vf) <- replyFds.get(victim)) {
-                        let _ = unsafe { close(vf) }
+                CopyArrayToRaw(b, 0, bSlab.ptr, Int64(b.size))
+                var i: Int64 = 0
+                while (i < 16) {
+                    if (i < clientSa.size) {
+                        unsafe { (t.ptr + i).write(UInt8(clientSa[i])) }
+                    } else {
+                        unsafe { (t.ptr + i).write(UInt8(0)) }
                     }
-                    let _ = replyFds.remove(victim)
+                    i += 1
                 }
+                let _ = unsafe { sendto(f, bSlab.ptr, UIntNative(b.size), 0, t.ptr, 16) }
+            } finally {
+                TinySlabPool.Release(t)
+                if (bSmall) { SmallSlabPool.Release(bSlab) } else { LargeSlabPool.Release(bSlab) }
             }
-            replyFds.add(key, s)
-            return s
         } finally {
             replyLock.unlock()
         }
@@ -470,29 +514,7 @@ public class UdpListener <: constant.Listener {
                 let dKey = dstKey
                 let self = this
                 let reply = { b: Array<Byte> =>
-                    let f = self.replyFd(dKey, dIp, dPort)
-                    if (f < 0 || b.size == 0) {
-                        return
-                    }
-                    let bSmall = Int64(b.size) <= SmallSlabSize
-                    let bSlab = if (bSmall) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
-                    let t = TinySlabPool.Borrow()
-                    try {
-                        CopyArrayToRaw(b, 0, bSlab.ptr, Int64(b.size))
-                        var i: Int64 = 0
-                        while (i < 16) {
-                            if (i < clientSa.size) {
-                                unsafe { (t.ptr + i).write(UInt8(clientSa[i])) }
-                            } else {
-                                unsafe { (t.ptr + i).write(UInt8(0)) }
-                            }
-                            i += 1
-                        }
-                        let _ = unsafe { sendto(f, bSlab.ptr, UIntNative(b.size), 0, t.ptr, 16) }
-                    } finally {
-                        TinySlabPool.Release(t)
-                        if (bSmall) { SmallSlabPool.Release(bSlab) } else { LargeSlabPool.Release(bSlab) }
-                    }
+                    self.sendReply(dKey, dIp, dPort, clientSa, b)
                 }
                 let clientAddr = net.UDPAddr(netip.AddrFromSlice(clientIp).getOrThrow(), UInt16(clientPort))
                 let pkt = TproxyUdpPacket(payload, reply, clientAddr)
